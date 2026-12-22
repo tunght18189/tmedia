@@ -3,8 +3,8 @@
 Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm hứng từ các tính năng của JRiver Media Center. Trọng tâm: DSD (.dsf, .dff) và PCM bit-perfect. Trả lời người dùng bằng tiếng Việt, ngắn gọn. Lộ trình: `docs/ROADMAP.md`.
 
 ## Tech stack
-(Cập nhật lại theo `Cargo.toml` thật sau khi dựng khung.)
-- Rust 2024, MSVC. Giao diện: eframe/egui 0.38 (cần Rust >= 1.95)
+Đã có trong `Cargo.toml`: eframe 0.38, serde/serde_json, anyhow (dev: tempfile). Các crate dưới đây thêm khi tới giai đoạn cần.
+- Rust 2024, MSVC. Giao diện: eframe/egui 0.38 (cần Rust >= 1.95). `impl App` dùng `fn ui(&mut self, ui, frame)`, không còn `update`
 - Giải mã PCM: symphonia 0.6 (FLAC, MP3, AAC, ALAC, WAV, OGG). Symphonia KHÔNG đọc DSD.
 - DSD: dsd-reader 0.4 (DSF/DFF/raw; không hỗ trợ DST; DFF chỉ mono/stereo). Không có hàm seek công khai: phải tự seek theo data offset và block size
 - Đầu ra: wasapi 0.28 (Shared và Exclusive). ASIO để sau.
@@ -19,10 +19,11 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 - `src/engine/player.rs`: máy trạng thái phát, hàng đợi, gapless
 - `src/library/`: quét thư mục, SQLite, playlist
 - `src/ui/`: giao diện egui, không chứa logic âm thanh
+- `src/app.rs` (vòng đời cửa sổ), `src/paths.rs` (portable/APPDATA/TEMP), `src/crash.rs`, `src/settings.rs`
 
 ## Lệnh
 - Kiểm nhanh: `cargo check -q 2>&1 | tail -40`
-- Trước commit: `cargo fmt`, `cargo test -q`, `cargo clippy -- -D warnings`
+- Trước commit: `cargo fmt`, `cargo test -q`, `cargo clippy --all-targets -- -D warnings`
 - Chạy: `cargo run --release -- "duong-dan\bai.dsf"`
 
 ## Quy tắc âm thanh (không được phá)
@@ -52,10 +53,11 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 
 ## Phát hành
 - Hỏi và chờ đồng ý cho TỪNG lần `git push` và TỪNG bản phát hành.
-- Nâng `version` trong `Cargo.toml`, tạo `.github/release-notes/v<ver>.md` (có bảng "Tải về"). CI tạo tag và release 4 file: exe, Portable.exe, Portable.zip, Setup.exe.
+- Nâng `version` trong `Cargo.toml`, tạo `.github/release-notes/v<ver>.md` (có bảng "Tải về"). CI tạo tag và release 4 file: exe, Portable.exe, Portable.zip, Setup.exe. `TMedia.pdb` chỉ là artifact riêng, không vào release.
+- `ci.yml` chạy fmt/check/test/clippy mỗi lần push; `build-windows.yml` chỉ chạy trên main và tag.
 
 ## Tiến độ bàn giao hiện tại
-- Tech stack: chưa dựng, xem trên.
-- Đã hoàn thành: chưa có.
-- Đang làm dở: giai đoạn 0 (dựng khung).
+- Tech stack: khung đã dựng (xem trên).
+- Đã hoàn thành: giai đoạn 0 trên nhánh `feat/khung` (chờ CI xanh).
+- Đang làm dở: chưa có. Kế tiếp: giai đoạn 1 (phát PCM).
 - Lỗi tồn đọng và hướng đã thử: chưa có.
