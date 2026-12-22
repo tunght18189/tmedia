@@ -176,10 +176,10 @@ fn run(
     };
     match result {
         Ok(()) => {}
-        Err(OutputError::DeviceLost) => shared.device_lost.store(true, Ordering::Release),
-        Err(_) => shared.failed.store(true, Ordering::Release),
+        Err(OutputError::DeviceLost) => shared.mark_device_lost(),
+        Err(_) => shared.mark_failed(),
     }
-    shared.finished.store(true, Ordering::Release);
+    shared.mark_finished();
 }
 
 struct Stream {

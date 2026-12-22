@@ -191,6 +191,18 @@ impl OutputShared {
     pub fn finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
     }
+    /// Luồng output (thật hoặc giả) gọi khi thoát vì mất thiết bị.
+    pub fn mark_device_lost(&self) {
+        self.device_lost.store(true, Ordering::Release);
+    }
+    /// Luồng output gọi khi thoát vì lỗi khác.
+    pub fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+    /// Luồng output gọi cuối cùng, sau `mark_*` nếu có.
+    pub fn mark_finished(&self) {
+        self.finished.store(true, Ordering::Release);
+    }
     /// Đặt lại cờ kết thúc trước khi mở một output mới trên cùng `OutputShared`.
     pub fn clear_output_flags(&self) {
         self.device_lost.store(false, Ordering::Release);
