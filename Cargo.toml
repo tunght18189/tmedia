@@ -1,0 +1,27 @@
+[package]
+name = "tmedia"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "TMedia - trình phát nhạc hi-res (DSD, PCM bit-perfect) cho Windows"
+
+[[bin]]
+name = "TMedia"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+eframe = "0.38"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# Giữ bảng số dòng để backtrace trong crash.log có tên file/dòng; TMedia.pdb tách riêng.
+debug = "line-tables-only"
+panic = "unwind"
