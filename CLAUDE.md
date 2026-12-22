@@ -3,12 +3,13 @@
 Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm hứng từ các tính năng của JRiver Media Center. Trọng tâm: DSD (.dsf, .dff) và PCM bit-perfect. Trả lời người dùng bằng tiếng Việt, ngắn gọn. Lộ trình: `docs/ROADMAP.md`.
 
 ## Tech stack
-Đã có trong `Cargo.toml`: eframe 0.38, serde/serde_json, anyhow (dev: tempfile). Các crate dưới đây thêm khi tới giai đoạn cần.
+Đã có trong `Cargo.toml`: eframe 0.38, serde/serde_json, anyhow, symphonia 0.6.1, wasapi 0.28, rtrb 0.4, windows-sys (dev: tempfile). Các crate dưới đây thêm khi tới giai đoạn cần.
 - Rust 2024, MSVC. Giao diện: eframe/egui 0.38 (cần Rust >= 1.95). `impl App` dùng `fn ui(&mut self, ui, frame)`, không còn `update`
-- Giải mã PCM: symphonia 0.6 (FLAC, MP3, AAC, ALAC, WAV, OGG). Symphonia KHÔNG đọc DSD.
+- Giải mã PCM: symphonia 0.6 (FLAC, MP3, AAC, ALAC, WAV, OGG; bật thêm id3v1/id3v2 để mở MP3 có thẻ). Symphonia KHÔNG đọc DSD.
 - DSD: dsd-reader 0.4 (DSF/DFF/raw; không hỗ trợ DST; DFF chỉ mono/stereo). Không có hàm seek công khai: phải tự seek theo data offset và block size
 - Đầu ra: wasapi 0.28 (Shared và Exclusive). ASIO để sau.
-- Resample: rubato 5. Hàng đợi luồng âm thanh: rtrb 0.3
+- Resample: rubato 5. Hàng đợi luồng âm thanh: rtrb 0.4 (`push_partial_slice`/`pop_partial_slice`; luôn đẩy/lấy frame trọn vẹn)
+- windows-sys (chỉ `cfg(windows)`, feature Win32_System_Threading): MMCSS "Pro Audio" cho luồng output; gọi lỗi vẫn phát
 - Thẻ nhạc: lofty 0.26 (PCM), tag ID3 từ dsd-reader (DSD). Thư viện: rusqlite 0.44 (bundled)
 
 ## Cấu trúc
