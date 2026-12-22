@@ -8,6 +8,10 @@ use super::OutputShared;
 /// Thời gian ramp âm lượng (pause/resume, đổi volume, sau flush) để tránh tiếng "bụp".
 pub const RAMP_MS: u32 = 5;
 
+/// Sau khi mở và sau flush: phát im lặng (không tính underrun) tới khi ring có ít nhất
+/// chừng này dữ liệu, hoặc nguồn đã eof (bài ngắn vẫn phát hết).
+pub const PRIME_MS: u32 = 100;
+
 /// Trạng thái riêng của luồng output giữa các lần lấp.
 #[derive(Debug)]
 pub struct FillState {
@@ -19,6 +23,9 @@ pub struct FillState {
     acked_epoch: u32,
     /// Số frame im lặng đã ghi kể từ frame thật cuối cùng (để biết thiết bị còn mẫu thật không).
     silence_after_real: u64,
+    /// Đang chờ dữ liệu (sau khi mở hoặc flush).
+    priming: bool,
+    prime_frames: usize,
 }
 
 /// Kết quả một lần lấp.
@@ -28,12 +35,24 @@ pub struct FillReport {
     pub frames_from_ring: usize,
     pub underrun: bool,
     pub flushed: bool,
+    /// Vẫn đang chờ đủ dữ liệu sau lần lấp này.
+    pub priming: bool,
 }
 
 impl FillState {
     /// `shared` dùng để nhận số hiệu flush hiện tại: output mới không bỏ nhầm mẫu của luồng mới,
     /// nhưng vẫn xử lý một yêu cầu flush còn đang chờ.
     pub fn new(channels: u16, sample_rate: u32, shared: &OutputShared) -> Self {
+        Self::with_prime_ms(channels, sample_rate, shared, PRIME_MS)
+    }
+
+    /// Như [`Self::new`] nhưng chọn ngưỡng chờ dữ liệu (0 = phát ngay khi có mẫu).
+    pub fn with_prime_ms(
+        channels: u16,
+        sample_rate: u32,
+        shared: &OutputShared,
+        prime_ms: u32,
+    ) -> Self {
         let ramp_frames = (u64::from(sample_rate) * u64::from(RAMP_MS) / 1000).max(1);
         Self {
             channels: usize::from(channels.max(1)),
@@ -41,7 +60,13 @@ impl FillState {
             ramp_step: 1.0 / ramp_frames as f32,
             acked_epoch: shared.flush_ack.load(Ordering::Acquire),
             silence_after_real: 0,
+            priming: true,
+            prime_frames: (u64::from(sample_rate) * u64::from(prime_ms) / 1000) as usize,
         }
+    }
+
+    pub fn is_priming(&self) -> bool {
+        self.priming
     }
 
     pub fn gain(&self) -> f32 {
@@ -83,6 +108,7 @@ pub fn fill(
         shared.frames_played.store(0, Ordering::Release);
         st.gain = 0.0;
         st.silence_after_real = 0;
+        st.priming = true;
         st.acked_epoch = req;
         shared.flush_ack.store(req, Ordering::Release);
     }
@@ -92,8 +118,20 @@ pub fn fill(
     // eof đọc TRƯỚC khi xem ring (cặp với Release của decode).
     let eof = shared.eof.load(Ordering::Acquire);
 
+    // Chờ dữ liệu: ngưỡng không vượt dung lượng ring để không bao giờ kẹt.
+    if st.priming {
+        let need = st.prime_frames.min(rx.buffer().capacity() / ch).max(1);
+        if eof || rx.slots() / ch >= need {
+            st.priming = false;
+        }
+    }
+
     // 2. Lấy frame trọn vẹn. Khi pause chỉ lấy đủ để ramp xuống 0, phần còn lại giữ trong ring.
-    let mut take = (rx.slots() / ch).min(wanted);
+    let mut take = if st.priming {
+        0
+    } else {
+        (rx.slots() / ch).min(wanted)
+    };
     if paused {
         // +1 bù sai số cộng dồn của f32, để chắc chắn về đúng 0.
         let ramp_left = if st.gain > 0.0 {
@@ -120,7 +158,7 @@ pub fn fill(
     let missing = wanted - take;
 
     // 3. Thống kê và drained.
-    let underrun = missing > 0 && !paused && !eof && !flushed;
+    let underrun = missing > 0 && !paused && !eof && !flushed && !st.priming;
     if underrun {
         shared.underruns.fetch_add(1, Ordering::Relaxed);
     }
@@ -145,6 +183,7 @@ pub fn fill(
         frames_from_ring: take,
         underrun,
         flushed,
+        priming: st.priming,
     }
 }
 
@@ -167,9 +206,102 @@ mod tests {
         std::sync::Arc<OutputShared>,
     ) {
         let shared = OutputShared::new();
+        // Các test cũ đo hành vi khác, nên tắt chờ dữ liệu; test riêng bên dưới.
+        let st = FillState::with_prime_ms(ch, RATE, &shared, 0);
+        let (tx, rx) = rtrb::RingBuffer::new(cap_frames * usize::from(ch));
+        (st, tx, rx, shared)
+    }
+
+    /// Như `setup` nhưng giữ ngưỡng chờ dữ liệu mặc định (100 ms = 4800 frame ở 48 kHz).
+    fn setup_primed(
+        ch: u16,
+        cap_frames: usize,
+    ) -> (
+        FillState,
+        rtrb::Producer<f32>,
+        rtrb::Consumer<f32>,
+        std::sync::Arc<OutputShared>,
+    ) {
+        let shared = OutputShared::new();
         let st = FillState::new(ch, RATE, &shared);
         let (tx, rx) = rtrb::RingBuffer::new(cap_frames * usize::from(ch));
         (st, tx, rx, shared)
+    }
+
+    const PRIME: usize = (RATE * PRIME_MS / 1000) as usize;
+
+    #[test]
+    fn waits_for_100ms_before_playing_without_underrun() {
+        let (mut st, mut tx, mut rx, sh) = setup_primed(2, 20_000);
+        let mut out = vec![9.0; 480 * 2];
+        // Ring rỗng rồi có 50 ms: im lặng, không lấy mẫu, không underrun.
+        for frames in [0, PRIME / 2] {
+            push_frames(&mut tx, &ones(frames, 2), 2);
+            let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+            assert!(r.priming);
+            assert!(!r.underrun);
+            assert_eq!(r.frames_from_ring, 0);
+            assert!(out.iter().all(|&s| s == 0.0));
+        }
+        assert_eq!(sh.underruns(), 0);
+        assert_eq!(sh.frames_played(), 0);
+        // Đủ 100 ms: bắt đầu phát.
+        push_frames(&mut tx, &ones(PRIME - PRIME / 2, 2), 2);
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert!(!r.priming);
+        assert_eq!(r.frames_from_ring, 480);
+        // Từ đây ring rỗng khi chưa eof mới là underrun.
+        let mut big = vec![0.0; PRIME * 2 * 2];
+        let r = fill(&mut st, &mut rx, &sh, &mut big, 0);
+        assert!(r.underrun);
+        assert_eq!(sh.underruns(), 1);
+    }
+
+    #[test]
+    fn short_track_under_100ms_plays_fully_and_drains() {
+        let (mut st, mut tx, mut rx, sh) = setup_primed(1, 20_000);
+        let n = PRIME / 3;
+        push_frames(&mut tx, &ones(n, 1), 1);
+        let mut out = vec![0.0; 256];
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert!(r.priming, "chưa eof: còn chờ");
+        sh.set_eof();
+        let mut played = 0;
+        for _ in 0..100 {
+            played += fill(&mut st, &mut rx, &sh, &mut out, 0).frames_from_ring;
+            if sh.drained() {
+                break;
+            }
+        }
+        assert_eq!(played, n);
+        assert!(sh.drained());
+        assert_eq!(sh.underruns(), 0);
+    }
+
+    #[test]
+    fn primes_again_after_flush() {
+        let (mut st, mut tx, mut rx, sh) = setup_primed(1, 20_000);
+        push_frames(&mut tx, &ones(PRIME, 1), 1);
+        let mut out = vec![0.0; 100];
+        assert!(!fill(&mut st, &mut rx, &sh, &mut out, 0).priming);
+        sh.request_flush();
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert!(r.flushed && r.priming);
+        push_frames(&mut tx, &ones(10, 1), 1);
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert!(r.priming && !r.underrun && r.frames_from_ring == 0);
+        assert_eq!(sh.underruns(), 0);
+    }
+
+    #[test]
+    fn small_ring_never_blocks_priming() {
+        // Ring chỉ 20 ms < 100 ms: đầy ring là đủ.
+        let (mut st, mut tx, mut rx, sh) = setup_primed(2, PRIME / 5);
+        push_frames(&mut tx, &ones(PRIME, 2), 2);
+        let mut out = vec![0.0; 64 * 2];
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert!(!r.priming);
+        assert_eq!(r.frames_from_ring, 64);
     }
 
     fn ones(frames: usize, ch: usize) -> Vec<f32> {

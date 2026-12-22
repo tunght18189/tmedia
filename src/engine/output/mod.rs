@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 mod fill;
 mod wasapi_out;
 
-pub use fill::{FillReport, FillState, RAMP_MS, fill};
+pub use fill::{FillReport, FillState, PRIME_MS, RAMP_MS, fill};
 
 /// Một thiết bị phát, lấy lúc chạy từ Windows. Không viết cứng tên thiết bị trong code.
 #[derive(Clone, Debug, PartialEq, Eq)]
