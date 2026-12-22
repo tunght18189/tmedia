@@ -8,7 +8,7 @@ Mỗi giai đoạn một nhánh, một phiên Claude Code, và chỉ sang giai �
 | 0. Khung | Cấu trúc thư mục, cửa sổ egui trống, crash.log, CI | `cargo run` mở cửa sổ; CI xanh |
 | 1. Phát PCM | symphonia + WASAPI Shared, play/pause/seek/volume, chọn thiết bị | FLAC, MP3, WAV phát 10 phút không giật |
 | 2. DSD sang PCM | Đọc .dsf/.dff, lọc hạ mẫu, seek | DSD64 và DSD128 nghe sạch, đúng tốc độ, đúng kênh trái/phải |
-| 3. Bit-perfect | WASAPI Exclusive, đổi sample rate theo bài, DoP | Màn hình DAC báo đúng "DSD64/DSD128" |
+| 3. Bit-perfect | WASAPI Exclusive, đổi sample rate theo bài, DoP; nút "Thử DoP" phát đoạn ngắn, có cảnh báo vặn nhỏ âm lượng trước | Màn hình DAC báo đúng "DSD64/DSD128"; đã thử DSD64/128/256 trên cả hai thiết bị (ES9039, JCALLY AP98) |
 
 ## v0.2 - Dùng hằng ngày
 | Giai đoạn | Việc | Xong khi |
