@@ -55,6 +55,6 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 
 ## Tiến độ bàn giao hiện tại
 - Tech stack: khung đã dựng (xem trên).
-- Đã hoàn thành: giai đoạn 0 trên nhánh `feat/khung` (chờ CI xanh).
+- Đã hoàn thành: giai đoạn 0 (khung, CI, build Windows), đã merge vào main.
 - Đang làm dở: chưa có. Kế tiếp: giai đoạn 1 (phát PCM).
 - Lỗi tồn đọng và hướng đã thử: chưa có.
