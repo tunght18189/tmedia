@@ -1,0 +1,379 @@
+//! Lấp bộ đệm thiết bị từ ring: hàm thuần, không đụng WASAPI, không cấp phát, không khoá.
+//! Chạy trong luồng output; test được không cần phần cứng.
+
+use std::sync::atomic::Ordering;
+
+use super::OutputShared;
+
+/// Thời gian ramp âm lượng (pause/resume, đổi volume, sau flush) để tránh tiếng "bụp".
+pub const RAMP_MS: u32 = 5;
+
+/// Trạng thái riêng của luồng output giữa các lần lấp.
+#[derive(Debug)]
+pub struct FillState {
+    channels: usize,
+    /// Hệ số khuếch đại hiện tại, ramp dần tới đích.
+    gain: f32,
+    /// Bước thay đổi gain tối đa mỗi frame.
+    ramp_step: f32,
+    acked_epoch: u32,
+    /// Số frame im lặng đã ghi kể từ frame thật cuối cùng (để biết thiết bị còn mẫu thật không).
+    silence_after_real: u64,
+}
+
+/// Kết quả một lần lấp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FillReport {
+    /// Số frame lấy từ ring.
+    pub frames_from_ring: usize,
+    pub underrun: bool,
+    pub flushed: bool,
+}
+
+impl FillState {
+    /// `shared` dùng để nhận số hiệu flush hiện tại: output mới không bỏ nhầm mẫu của luồng mới,
+    /// nhưng vẫn xử lý một yêu cầu flush còn đang chờ.
+    pub fn new(channels: u16, sample_rate: u32, shared: &OutputShared) -> Self {
+        let ramp_frames = (u64::from(sample_rate) * u64::from(RAMP_MS) / 1000).max(1);
+        Self {
+            channels: usize::from(channels.max(1)),
+            gain: 0.0,
+            ramp_step: 1.0 / ramp_frames as f32,
+            acked_epoch: shared.flush_ack.load(Ordering::Acquire),
+            silence_after_real: 0,
+        }
+    }
+
+    pub fn gain(&self) -> f32 {
+        self.gain
+    }
+
+    #[inline]
+    fn step_gain(&mut self, target: f32) {
+        if self.gain < target {
+            self.gain = (self.gain + self.ramp_step).min(target);
+        } else if self.gain > target {
+            self.gain = (self.gain - self.ramp_step).max(target);
+        }
+    }
+}
+
+/// Lấp `out` (f32 xen kẽ, độ dài bội số của số kênh) từ ring.
+///
+/// `device_padding`: số frame thiết bị còn giữ chưa phát, đo ngay trước lần ghi này.
+pub fn fill(
+    st: &mut FillState,
+    rx: &mut rtrb::Consumer<f32>,
+    shared: &OutputShared,
+    out: &mut [f32],
+    device_padding: u32,
+) -> FillReport {
+    let ch = st.channels;
+    let wanted = out.len() / ch;
+    let out = &mut out[..wanted * ch];
+
+    // 1. Flush: bỏ hết mẫu cũ, đặt lại vị trí, rồi mới ack.
+    let req = shared.flush_req.load(Ordering::Acquire);
+    let flushed = req != st.acked_epoch;
+    if flushed {
+        let n = rx.slots();
+        if let Ok(chunk) = rx.read_chunk(n) {
+            chunk.commit_all();
+        }
+        shared.frames_played.store(0, Ordering::Release);
+        st.gain = 0.0;
+        st.silence_after_real = 0;
+        st.acked_epoch = req;
+        shared.flush_ack.store(req, Ordering::Release);
+    }
+
+    let paused = shared.paused.load(Ordering::Acquire);
+    let target = if paused { 0.0 } else { shared.volume() };
+    // eof đọc TRƯỚC khi xem ring (cặp với Release của decode).
+    let eof = shared.eof.load(Ordering::Acquire);
+
+    // 2. Lấy frame trọn vẹn. Khi pause chỉ lấy đủ để ramp xuống 0, phần còn lại giữ trong ring.
+    let mut take = (rx.slots() / ch).min(wanted);
+    if paused {
+        // +1 bù sai số cộng dồn của f32, để chắc chắn về đúng 0.
+        let ramp_left = if st.gain > 0.0 {
+            (st.gain / st.ramp_step).ceil() as usize + 1
+        } else {
+            0
+        };
+        take = take.min(ramp_left);
+    }
+    if take > 0 {
+        let (got, _) = rx.pop_partial_slice(&mut out[..take * ch]);
+        take = got.len() / ch;
+        for frame in out[..take * ch].chunks_exact_mut(ch) {
+            st.step_gain(target);
+            let g = st.gain;
+            if g != 1.0 {
+                for s in frame.iter_mut() {
+                    *s *= g;
+                }
+            }
+        }
+    }
+    out[take * ch..].fill(0.0);
+    let missing = wanted - take;
+
+    // 3. Thống kê và drained.
+    let underrun = missing > 0 && !paused && !eof && !flushed;
+    if underrun {
+        shared.underruns.fetch_add(1, Ordering::Relaxed);
+    }
+    if take > 0 {
+        shared
+            .frames_played
+            .fetch_add(take as u64, Ordering::Release);
+    }
+
+    let silence_in_device = st.silence_after_real.min(u64::from(device_padding));
+    let real_in_device = u64::from(device_padding) - silence_in_device + take as u64;
+    if take > 0 {
+        st.silence_after_real = missing as u64;
+    } else {
+        st.silence_after_real = st.silence_after_real.saturating_add(missing as u64);
+    }
+    if eof && rx.is_empty() && real_in_device == 0 {
+        shared.drained.store(true, Ordering::Release);
+    }
+
+    FillReport {
+        frames_from_ring: take,
+        underrun,
+        flushed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::push_frames;
+    use super::*;
+
+    const RATE: u32 = 48_000;
+    /// Số frame của một lần ramp ở 48 kHz.
+    const RAMP: usize = (RATE * RAMP_MS / 1000) as usize;
+
+    fn setup(
+        ch: u16,
+        cap_frames: usize,
+    ) -> (
+        FillState,
+        rtrb::Producer<f32>,
+        rtrb::Consumer<f32>,
+        std::sync::Arc<OutputShared>,
+    ) {
+        let shared = OutputShared::new();
+        let st = FillState::new(ch, RATE, &shared);
+        let (tx, rx) = rtrb::RingBuffer::new(cap_frames * usize::from(ch));
+        (st, tx, rx, shared)
+    }
+
+    fn ones(frames: usize, ch: usize) -> Vec<f32> {
+        vec![1.0; frames * ch]
+    }
+
+    #[test]
+    fn ramps_in_then_holds_volume() {
+        let (mut st, mut tx, mut rx, sh) = setup(2, 4096);
+        sh.set_volume(0.5);
+        push_frames(&mut tx, &ones(2000, 2), 2);
+        let mut out = vec![0.0; 2000 * 2];
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert_eq!(r.frames_from_ring, 2000);
+        // Tăng dần, không vượt bước ramp, không vượt đích.
+        let mut prev = 0.0;
+        for f in out.as_chunks::<2>().0 {
+            assert_eq!(f[0], f[1], "hai kênh cùng gain");
+            assert!(f[0] >= prev && f[0] - prev <= 1.0 / RAMP as f32 + 1e-6);
+            assert!(f[0] <= 0.5);
+            prev = f[0];
+        }
+        assert_eq!(*out.last().expect("out"), 0.5);
+        assert_eq!(sh.frames_played(), 2000);
+        assert_eq!(sh.underruns(), 0);
+    }
+
+    #[test]
+    fn full_volume_passes_samples_unchanged_after_ramp() {
+        let (mut st, mut tx, mut rx, sh) = setup(1, 4096);
+        push_frames(&mut tx, &ones(RAMP + 10, 1), 1);
+        let mut out = vec![0.0; RAMP + 10];
+        fill(&mut st, &mut rx, &sh, &mut out, 0);
+        let src: Vec<f32> = (0..100).map(|i| (i as f32 - 50.0) / 64.0).collect();
+        push_frames(&mut tx, &src, 1);
+        let mut out = vec![0.0; 100];
+        fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert_eq!(out, src, "volume 1.0: không đổi bit nào");
+    }
+
+    #[test]
+    fn pause_ramps_down_keeps_rest_and_resumes() {
+        let (mut st, mut tx, mut rx, sh) = setup(2, 8192);
+        push_frames(&mut tx, &ones(4000, 2), 2);
+        let mut out = vec![0.0; 1000 * 2];
+        fill(&mut st, &mut rx, &sh, &mut out, 0); // ramp lên xong
+        assert_eq!(st.gain(), 1.0);
+
+        sh.set_paused(true);
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        let ramped = r.frames_from_ring;
+        assert!(
+            (RAMP..=RAMP + 1).contains(&ramped),
+            "chỉ lấy đủ để ramp xuống"
+        );
+        assert!(!r.underrun);
+        assert_eq!(st.gain(), 0.0);
+        assert!(out[ramped * 2..].iter().all(|&s| s == 0.0));
+        assert!(out[0] > out[(RAMP - 1) * 2]);
+        let left = rx.slots();
+        assert_eq!(left, (3000 - ramped) * 2);
+
+        // Đang pause: không lấy thêm, không tính underrun.
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert_eq!(r.frames_from_ring, 0);
+        assert_eq!(rx.slots(), left);
+        assert_eq!(sh.underruns(), 0);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        sh.set_paused(false);
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert_eq!(r.frames_from_ring, 1000);
+        assert!(out[0] < 0.01, "resume cũng ramp lên");
+    }
+
+    #[test]
+    fn underrun_plays_silence_and_counts() {
+        let (mut st, mut tx, mut rx, sh) = setup(2, 1024);
+        push_frames(&mut tx, &ones(100, 2), 2);
+        let mut out = vec![9.0; 300 * 2];
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert!(r.underrun);
+        assert_eq!(r.frames_from_ring, 100);
+        assert!(out[200..].iter().all(|&s| s == 0.0));
+        assert_eq!(sh.underruns(), 1);
+        assert!(!sh.drained(), "chưa eof thì không drained");
+    }
+
+    #[test]
+    fn drained_only_after_device_plays_last_real_frame() {
+        let (mut st, mut tx, mut rx, sh) = setup(1, 1024);
+        push_frames(&mut tx, &ones(10, 1), 1);
+        sh.set_eof();
+        let mut out = vec![0.0; 32];
+        // Thiết bị rỗng; ghi 10 thật + 22 im lặng.
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert!(!r.underrun, "eof: thiếu mẫu không phải underrun");
+        assert!(!sh.drained());
+        // Thiết bị phát được 7 frame: còn 3 thật + 22 im lặng.
+        let mut out = vec![0.0; 7];
+        fill(&mut st, &mut rx, &sh, &mut out, 25);
+        assert!(!sh.drained());
+        // Thêm 3 frame được phát: chỉ còn im lặng.
+        let mut out = vec![0.0; 3];
+        fill(&mut st, &mut rx, &sh, &mut out, 29);
+        assert!(sh.drained());
+        assert_eq!(sh.underruns(), 0);
+    }
+
+    #[test]
+    fn not_drained_while_ring_has_data() {
+        let (mut st, mut tx, mut rx, sh) = setup(1, 1024);
+        push_frames(&mut tx, &ones(100, 1), 1);
+        sh.set_eof();
+        let mut out = vec![0.0; 10];
+        fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert!(!sh.drained());
+        sh.clear_stream_flags();
+        assert!(!sh.eof());
+    }
+
+    #[test]
+    fn flush_discards_resets_position_then_acks() {
+        let (mut st, mut tx, mut rx, sh) = setup(2, 1024);
+        push_frames(&mut tx, &ones(500, 2), 2);
+        let mut out = vec![0.0; 100 * 2];
+        fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert_eq!(sh.frames_played(), 100);
+
+        let epoch = sh.request_flush();
+        assert!(!sh.flush_acked(epoch));
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert!(r.flushed);
+        assert!(!r.underrun, "lần flush không tính underrun");
+        assert!(rx.is_empty());
+        assert_eq!(sh.frames_played(), 0);
+        assert!(sh.flush_acked(epoch));
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        // Mẫu mới sau ack được phát, ramp từ 0.
+        push_frames(&mut tx, &ones(50, 2), 2);
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert_eq!(r.frames_from_ring, 50);
+        assert_eq!(sh.frames_played(), 50);
+        assert!(out[0] < 0.01);
+    }
+
+    #[test]
+    fn new_output_handles_pending_flush_only() {
+        let sh = OutputShared::new();
+        let e = sh.request_flush();
+        // Output cũ chết trước khi ack; output mới tạo sau.
+        let mut st = FillState::new(2, RATE, &sh);
+        let (_tx, mut rx) = rtrb::RingBuffer::<f32>::new(64);
+        let mut out = vec![0.0; 8];
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert!(r.flushed);
+        assert!(sh.flush_acked(e));
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert!(!r.flushed);
+    }
+
+    #[test]
+    fn nearly_full_ring_never_shifts_channels() {
+        // Ring 7 frame, 3 kênh; đẩy và lấy xen kẽ những lượng lẻ.
+        let ch = 3usize;
+        let (mut st, mut tx, mut rx, sh) = setup(3, 7);
+        // Kênh k của frame i có giá trị (k+1) * 1000 + i, chia nhỏ để nằm trong [-1, 1).
+        let make_frames = |start: usize, n: usize| -> Vec<f32> {
+            (start..start + n)
+                .flat_map(|i| (0..ch).map(move |k| ((k + 1) * 1000 + i % 1000) as f32 / 4096.0))
+                .collect()
+        };
+        // Bỏ ramp cho dễ so: chạy qua ramp bằng dữ liệu rác trước.
+        let mut warm = vec![0.0; RAMP * ch];
+        for _ in 0..RAMP * 2 {
+            if st.gain() == 1.0 {
+                break;
+            }
+            push_frames(&mut tx, &make_frames(0, 1), 3);
+            fill(&mut st, &mut rx, &sh, &mut warm[..ch], 0);
+        }
+        assert_eq!(st.gain(), 1.0);
+
+        let mut next = 0usize;
+        let mut pending: Vec<f32> = Vec::new();
+        let mut played: Vec<f32> = Vec::new();
+        for round in 0..200 {
+            let want = 1 + (round * 5) % 6;
+            pending.extend(make_frames(next, want));
+            next += want;
+            let pushed = push_frames(&mut tx, &pending, 3);
+            assert_eq!(pushed % ch, 0);
+            pending.drain(..pushed);
+            let mut out = vec![0.0; (1 + round % 4) * ch];
+            let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+            played.extend_from_slice(&out[..r.frames_from_ring * ch]);
+        }
+        for (i, f) in played.chunks_exact(ch).enumerate() {
+            for (k, &s) in f.iter().enumerate() {
+                let v = ((k + 1) * 1000 + i % 1000) as f32 / 4096.0;
+                assert_eq!(s, v, "frame {i} kênh {k}");
+            }
+        }
+        assert!(played.len() > 100 * ch);
+    }
+}
