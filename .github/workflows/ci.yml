@@ -1,0 +1,33 @@
+# Kiểm tra mỗi lần push (mọi nhánh): fmt, check, test, clippy trên Windows.
+name: CI
+
+on:
+  push:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Check
+        run: cargo check --locked
+
+      - name: Test
+        run: cargo test -q --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
