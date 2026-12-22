@@ -433,3 +433,49 @@ fn random_commands_never_hang() {
         assert_eq!(ctl.alive.load(Ordering::SeqCst), 0);
     });
 }
+
+#[test]
+fn resync_failure_without_output_stops_with_error() {
+    with_timeout(10, || {
+        let (p, ctl) = new_player();
+        open(&p, "noseek.flac", true);
+        playing_past(&p, 1000);
+        p.send(Command::Stop);
+        wait_for(&p, "stop", |s| s.state == PlayState::Stopped);
+        // Play phải seek nguồn về 0 trước khi mở output; nguồn không seek được.
+        p.send(Command::Play);
+        let s = wait_for(&p, "báo lỗi", |s| s.error.is_some());
+        assert!(
+            matches!(s.error, Some(PlayerError::DecodeFailed(_))),
+            "{s:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+        let s = p.status();
+        assert_eq!(s.state, PlayState::Stopped, "không được kẹt ở Playing");
+        assert!(matches!(s.error, Some(PlayerError::DecodeFailed(_))));
+        assert_eq!(ctl.alive.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+fn seeking_back_from_end_never_underruns() {
+    with_timeout(60, || {
+        let (p, _ctl) = new_player();
+        open(&p, "a.flac", true);
+        playing_past(&p, 1000);
+        let r = u64::from(RATE);
+        for _ in 0..80 {
+            // Gần cuối bài 60 s: ring chứa hết phần còn lại nên decode đã đặt eof.
+            p.send(Command::Seek(59.0));
+            wait_for(&p, "gần cuối", |s| {
+                s.state == PlayState::Playing && s.position_frames > 59 * r + r / 10
+            });
+            p.send(Command::Seek(10.0));
+            wait_for(&p, "về giây 10", |s| {
+                s.state == PlayState::Playing
+                    && (10 * r + r / 10..20 * r).contains(&s.position_frames)
+            });
+        }
+        assert_eq!(p.status().underruns, 0);
+    });
+}

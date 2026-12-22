@@ -309,6 +309,10 @@ impl Worker {
             Err(e) => {
                 self.need_resync = false;
                 self.apply(Event::DecodeFailed(e.to_string()));
+                // Không có output để phát nốt và báo drained: dừng hẳn, giữ thông báo lỗi.
+                if self.out.is_none() && self.core.state() != PlayState::Stopped {
+                    self.apply(Event::Stop);
+                }
                 false
             }
         }
@@ -322,6 +326,9 @@ impl Worker {
         }
         match &self.out {
             Some(slot) => {
+                // Xoá eof cũ TRƯỚC khi flush, để output không thấy eof mà bỏ qua chờ dữ liệu.
+                // Vẫn xoá thêm lần nữa sau khi ack.
+                slot.shared.clear_stream_flags();
                 // Ngừng đẩy mẫu tới khi output ack.
                 let epoch = slot.shared.request_flush();
                 self.discard_block();

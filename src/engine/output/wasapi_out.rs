@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wasapi::{
     AudioClient, AudioRenderClient, Device, DeviceEnumerator, DeviceState, Direction, Handle,
@@ -27,6 +27,34 @@ const BUFFER_HNS: i64 = 500_000;
 const EVENT_TIMEOUT_MS: u32 = 200;
 /// Chờ luồng output báo kết quả mở.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Chờ luồng output thoát khi đóng; quá thì bỏ lại luồng (driver kẹt không được làm treo app).
+const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+/// Thời gian tối đa để ramp xuống và phát nốt bộ đệm trước khi dừng stream.
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Chờ luồng kết thúc tối đa `timeout`. Quá thì thả handle (luồng tự chạy tiếp tới khi thoát).
+fn join_bounded(handle: JoinHandle<()>, timeout: Duration) {
+    let t = Instant::now();
+    while !handle.is_finished() {
+        if t.elapsed() >= timeout {
+            return;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let _ = handle.join();
+}
+
+/// Luôn báo kết thúc cho decode, kể cả khi luồng output panic (khi đó báo thêm `failed`).
+struct FinishGuard(Arc<OutputShared>);
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.mark_failed();
+        }
+        self.0.mark_finished();
+    }
+}
 
 impl From<WasapiError> for OutputError {
     fn from(e: WasapiError) -> Self {
@@ -84,8 +112,9 @@ fn enumerate() -> Result<Vec<DeviceInfo>, OutputError> {
         .and_then(|d| d.get_id().ok());
     let mut out = Vec::new();
     for dev in &en.get_device_collection(Direction::Render)? {
-        let dev = dev?;
-        let id = dev.get_id()?;
+        // Một thiết bị lỗi không được làm hỏng cả danh sách.
+        let Ok(dev) = dev else { continue };
+        let Ok(id) = dev.get_id() else { continue };
         let name = dev.get_friendlyname().unwrap_or_else(|_| id.clone());
         out.push(DeviceInfo {
             is_default: default_id.as_deref() == Some(id.as_str()),
@@ -116,7 +145,7 @@ impl Drop for WasapiOutput {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            join_bounded(t, JOIN_TIMEOUT);
         }
     }
 }
@@ -142,7 +171,7 @@ pub(super) fn open(
             negotiated,
         })),
         Ok(Err(e)) => {
-            let _ = handle.join();
+            join_bounded(handle, JOIN_TIMEOUT);
             Err(e)
         }
         Err(_) => {
@@ -160,6 +189,7 @@ fn run(
     stop: Arc<AtomicBool>,
     ready: Ready,
 ) {
+    let _finish = FinishGuard(shared.clone());
     let _mmcss = Mmcss::register();
     let _ = wasapi::initialize_mta();
     let result = match Stream::setup(&req, &shared) {
@@ -179,7 +209,7 @@ fn run(
         Err(OutputError::DeviceLost) => shared.mark_device_lost(),
         Err(_) => shared.mark_failed(),
     }
-    shared.mark_finished();
+    // `_finish` đặt finished khi ra khỏi hàm.
 }
 
 struct Stream {
@@ -298,8 +328,16 @@ impl Stream {
         // Lấp đầy trước khi chạy để không bắt đầu bằng bộ đệm rỗng.
         self.write(self.buffer_frames, 0, rx, shared)?;
         self.client.start_stream()?;
+        let mut close_deadline: Option<Instant> = None;
         loop {
-            if stop.load(Ordering::Acquire) {
+            if close_deadline.is_none() && stop.load(Ordering::Acquire) {
+                // Ramp xuống 0 rồi chờ thiết bị phát hết trước khi stop_stream.
+                self.fill.begin_close();
+                close_deadline = Some(Instant::now() + CLOSE_TIMEOUT);
+            }
+            if let Some(d) = close_deadline
+                && (self.fill.close_done() || Instant::now() >= d)
+            {
                 return Ok(());
             }
             match self.event.wait_for_event(EVENT_TIMEOUT_MS) {
@@ -315,5 +353,49 @@ impl Stream {
             let free = self.buffer_frames.saturating_sub(padding);
             self.write(free, padding, rx, shared)?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panic_in_output_thread_marks_failed_and_finished() {
+        let shared = OutputShared::new();
+        let sh = shared.clone();
+        let h = thread::spawn(move || {
+            let _g = FinishGuard(sh);
+            panic!("giả lập panic trong luồng output");
+        });
+        assert!(h.join().is_err());
+        assert!(shared.failed());
+        assert!(shared.finished());
+        assert!(!shared.device_lost());
+    }
+
+    #[test]
+    fn normal_exit_marks_finished_only() {
+        let shared = OutputShared::new();
+        let sh = shared.clone();
+        thread::spawn(move || {
+            let _g = FinishGuard(sh);
+        })
+        .join()
+        .expect("join");
+        assert!(shared.finished());
+        assert!(!shared.failed());
+    }
+
+    #[test]
+    fn bounded_join_gives_up_on_stuck_thread() {
+        let stuck = thread::spawn(|| thread::sleep(Duration::from_secs(3)));
+        let t = Instant::now();
+        join_bounded(stuck, Duration::from_millis(100));
+        assert!(t.elapsed() < Duration::from_millis(1000));
+        let quick = thread::spawn(|| {});
+        let t = Instant::now();
+        join_bounded(quick, Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_secs(1));
     }
 }

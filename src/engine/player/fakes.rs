@@ -26,6 +26,7 @@ pub struct FakeSource {
     info: StreamInfo,
     pos: u64,
     fail_at: Option<u64>,
+    no_seek: bool,
     seeks: Arc<AtomicUsize>,
 }
 
@@ -59,6 +60,9 @@ impl Source for FakeSource {
 
     fn seek(&mut self, frame: u64) -> Result<u64, DecodeError> {
         self.seeks.fetch_add(1, Ordering::SeqCst);
+        if self.no_seek {
+            return Err(DecodeError::Corrupt("giả lập không seek được".into()));
+        }
         self.pos = frame.min(self.info.total_frames.unwrap_or(0));
         Ok(self.pos)
     }
@@ -164,7 +168,7 @@ fn open_fake_output(
 }
 
 /// Tên file quyết định nguồn giả: "missing" lỗi mở, "dsd" là DSD, "short" dài 0,05 s,
-/// "fail" hỏng ở giây thứ 1, còn lại dài [`TOTAL`].
+/// "fail" hỏng ở giây thứ 1, "noseek" không seek được, còn lại dài [`TOTAL`].
 fn open_fake_source(ctl: &Arc<FakeCtl>, path: &Path) -> Result<Box<dyn Source>, DecodeError> {
     let name = path.to_string_lossy();
     if name.contains("missing") {
@@ -193,6 +197,7 @@ fn open_fake_source(ctl: &Arc<FakeCtl>, path: &Path) -> Result<Box<dyn Source>, 
         },
         pos: 0,
         fail_at: name.contains("fail").then_some(u64::from(RATE)),
+        no_seek: name.contains("noseek"),
         seeks: ctl.source_seeks.clone(),
     }))
 }
