@@ -1,0 +1,37 @@
+{
+  "model": "sonnet",
+  "env": {
+    "BASH_MAX_OUTPUT_LENGTH": "12000"
+  },
+  "permissions": {
+    "allow": [
+      "Bash(cargo check:*)",
+      "Bash(cargo test:*)",
+      "Bash(cargo clippy:*)",
+      "Bash(cargo fmt:*)",
+      "Bash(cargo build:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)"
+    ],
+    "ask": [
+      "Bash(git commit:*)",
+      "Bash(git push:*)",
+      "Bash(gh release:*)"
+    ],
+    "deny": [
+      "Read(./target/**)",
+      "Read(./third_party/**)",
+      "Read(./testdata/**)",
+      "Read(./Cargo.lock)",
+      "Read(./.env)",
+      "Read(./**/*.exe)",
+      "Read(./**/*.dll)",
+      "Read(./**/*.dsf)",
+      "Read(./**/*.dff)",
+      "Read(./**/*.flac)",
+      "Read(./**/*.wav)",
+      "Read(./**/*.db)"
+    ]
+  }
+}

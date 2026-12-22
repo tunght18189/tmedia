@@ -1,0 +1,15 @@
+/target/
+/third_party/
+/testdata/
+/TMedia-data/
+*.dsf
+*.dff
+*.flac
+*.wav
+*.mp3
+*.db
+*.db-wal
+*.db-shm
+crash.log
+.env
+.claude/settings.local.json
