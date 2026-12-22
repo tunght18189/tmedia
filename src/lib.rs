@@ -1,0 +1,9 @@
+//! TMedia: trình phát nhạc hi-res cho Windows (DSD, PCM bit-perfect).
+
+pub mod app;
+pub mod crash;
+pub mod engine;
+pub mod library;
+pub mod paths;
+pub mod settings;
+pub mod ui;
