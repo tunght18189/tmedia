@@ -33,13 +33,10 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 - Im lặng khi phát DoP là mẫu DSD 0x69 kèm marker, không phải số 0. Giữ luồng này khi pause/seek/chuyển bài để tránh tiếng "bụp".
 - Trước khi thử nghe mã đầu ra mới: báo người dùng vặn nhỏ âm lượng ampli/tai nghe.
 - Không ghi vào file nhạc của người dùng cho tới khi giai đoạn sửa tag được duyệt.
-- Cấu hình đầu ra lưu riêng theo ID thiết bị: chế độ (Shared/Exclusive), DoP bật/tắt, mức DSD tối đa qua DoP. DoP mặc định tắt.
-- Windows nhận định dạng không có nghĩa DAC hiểu DoP. Tần số không được nhận thì chuyển sang PCM.
-- Rút thiết bị khi đang phát thì tạm dừng, không tự chuyển sang thiết bị khác.
-
-## Thiết bị thử
-- DAC chip ES9039.
-- Dongle JCALLY AP98 (CS43198, cầu USB CT7601PR). Chưa xác nhận AP98 có nhận DoP.
+- Không viết cứng tên DAC hay chip trong code. Khả năng thiết bị lấy bằng cách hỏi WASAPI lúc chạy (tần số, độ sâu bit ở chế độ Exclusive).
+- Cấu hình đầu ra lưu riêng theo ID thiết bị, kèm tên để đối chiếu khi ID đổi (ví dụ cắm sang cổng USB khác): chế độ, DoP bật/tắt, mức DSD tối đa qua DoP.
+- Thiết bị mới: mặc định PCM, DoP tắt. Windows nhận định dạng không có nghĩa DAC hiểu DoP, nên người dùng phải nghe thử và xác nhận.
+- Tần số không được nhận thì chuyển sang PCM. Rút thiết bị khi đang phát thì tạm dừng, không tự chuyển sang thiết bị khác.
 
 ## Quy ước và cạm bẫy
 - Không `unwrap()` ở UI và engine; lỗi file hỏng thì bỏ qua bài, báo nhẹ, phát bài kế.
