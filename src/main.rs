@@ -13,7 +13,10 @@ fn main() -> ExitCode {
     let settings_path = paths.settings_file();
     let settings = Settings::load(&settings_path);
 
-    match app::run(settings, settings_path) {
+    // Đối số đầu tiên (nếu có) là file cần mở và phát ngay.
+    let initial_file = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+
+    match app::run(settings, settings_path, initial_file) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = crash::write_crash(
