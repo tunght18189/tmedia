@@ -912,6 +912,22 @@ fn full_gain_never_leaks_under_random_switching() {
             });
             thread::sleep(Duration::from_millis(rnd(6)));
         }
+        // Máy chậm có thể dồn hết lệnh ở trên mà chưa kịp phát: chủ động phát trên từng thiết bị,
+        // chờ ghi được gain rồi mới kiểm tra.
+        for (dev, output, wire) in [
+            ("dac", set_dop(Some("dac"), Some(64)), EX_DOP),
+            ("loa", set_output(Some("loa"), false), SH_PCM),
+        ] {
+            p.send(output);
+            open(&p, "sacd.dsf", true);
+            p.send(Command::Play);
+            wait_for(&p, dev, |s| {
+                let seen = |(d, _): &(Option<String>, f32)| d.as_deref() == Some(dev);
+                s.state == PlayState::Playing
+                    && wire_of(s) == Some(wire)
+                    && ctl.gains.lock().expect("lock").iter().any(seen)
+            });
+        }
         drop(p);
         assert_gains(&ctl, "dac");
         assert!(!ctl.overload.load(Ordering::SeqCst));
