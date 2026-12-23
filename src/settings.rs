@@ -11,6 +11,12 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     pub window_width: f32,
     pub window_height: f32,
+    /// Vị trí thanh âm lượng 0..=1 (chưa qua đường cong).
+    pub volume: f32,
+    /// Thiết bị người dùng chọn. Cả hai `None`: mặc định của Windows (hoặc chưa từng chọn).
+    pub output_device_id: Option<String>,
+    /// Tên thiết bị, để tìm lại khi ID đổi (vd. cắm sang cổng USB khác).
+    pub output_device_name: Option<String>,
 }
 
 impl Default for Settings {
@@ -18,6 +24,9 @@ impl Default for Settings {
         Self {
             window_width: 1100.0,
             window_height: 700.0,
+            volume: 0.5,
+            output_device_id: None,
+            output_device_name: None,
         }
     }
 }
@@ -78,6 +87,17 @@ mod tests {
     }
 
     #[test]
+    fn old_file_gets_default_volume_and_device() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("settings.json");
+        fs::write(&p, r#"{ "window_width": 900.0, "window_height": 600.0 }"#).expect("write");
+        let s = Settings::load(&p);
+        assert_eq!(s.volume, 0.5, "lần chạy đầu: 50%");
+        assert_eq!(s.output_device_id, None);
+        assert_eq!(s.output_device_name, None);
+    }
+
+    #[test]
     fn broken_json_is_backed_up() {
         let dir = tempfile::tempdir().expect("tempdir");
         let p = dir.path().join("settings.json");
@@ -95,6 +115,9 @@ mod tests {
         let s = Settings {
             window_width: 1234.0,
             window_height: 567.0,
+            volume: 0.8,
+            output_device_id: Some("{id}".into()),
+            output_device_name: Some("Tai nghe".into()),
         };
         s.save(&p).expect("save");
         s.save(&p).expect("save đè file cũ");

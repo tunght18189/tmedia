@@ -3,22 +3,25 @@
 Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm hứng từ các tính năng của JRiver Media Center. Trọng tâm: DSD (.dsf, .dff) và PCM bit-perfect. Trả lời người dùng bằng tiếng Việt, ngắn gọn. Lộ trình: `docs/ROADMAP.md`.
 
 ## Tech stack
-Đã có trong `Cargo.toml`: eframe 0.38, serde/serde_json, anyhow (dev: tempfile). Các crate dưới đây thêm khi tới giai đoạn cần.
+Đã có trong `Cargo.toml`: eframe 0.38, serde/serde_json, anyhow, symphonia 0.6.1, wasapi 0.28, rtrb 0.4, rfd 0.18, windows-sys (dev: tempfile). Các crate dưới đây thêm khi tới giai đoạn cần.
 - Rust 2024, MSVC. Giao diện: eframe/egui 0.38 (cần Rust >= 1.95). `impl App` dùng `fn ui(&mut self, ui, frame)`, không còn `update`
-- Giải mã PCM: symphonia 0.6 (FLAC, MP3, AAC, ALAC, WAV, OGG). Symphonia KHÔNG đọc DSD.
+- Giải mã PCM: symphonia 0.6 (FLAC, MP3, AAC, ALAC, WAV, OGG; bật thêm id3v1/id3v2 để mở MP3 có thẻ). Symphonia KHÔNG đọc DSD.
 - DSD: dsd-reader 0.4 (DSF/DFF/raw; không hỗ trợ DST; DFF chỉ mono/stereo). Không có hàm seek công khai: phải tự seek theo data offset và block size
 - Đầu ra: wasapi 0.28 (Shared và Exclusive). ASIO để sau.
-- Resample: rubato 5. Hàng đợi luồng âm thanh: rtrb 0.3
+- Resample: rubato 5. Hàng đợi luồng âm thanh: rtrb 0.4 (`push_partial_slice`/`pop_partial_slice`; luôn đẩy/lấy frame trọn vẹn)
+- windows-sys (chỉ `cfg(windows)`, feature Win32_System_Threading): MMCSS "Pro Audio" cho luồng output; gọi lỗi vẫn phát
 - Thẻ nhạc: lofty 0.26 (PCM), tag ID3 từ dsd-reader (DSD). Thư viện: rusqlite 0.44 (bundled)
 
 ## Cấu trúc
-- `src/engine/decode/`: symphonia, DSD; trả về chung trait `Source`
+- `src/engine/decode/`: symphonia, DSD; trả về chung trait `Source` (1 frame = 1 mẫu mỗi kênh; DSD: 1 bit mỗi kênh)
+- `src/engine/convert.rs`: đổi mẫu int <-> f32 (24 bit quay vòng chính xác)
 - `src/engine/dsd2pcm.rs`: lọc và hạ mẫu DSD sang PCM
 - `src/engine/dop.rs`: đóng gói DSD over PCM
-- `src/engine/output/`: trait `Output`, WASAPI (sau này ASIO)
-- `src/engine/player.rs`: máy trạng thái phát, hàng đợi, gapless
+- `src/engine/output/`: trait `Output` (dùng qua `Box<dyn Output>`), `OutputShared` (chỉ atomic), `fill.rs` (lấp buffer thuần: volume/ramp, pause, chờ dữ liệu 100 ms, underrun, eof/drained, flush/ack), `wasapi_out.rs` (Shared; sau này Exclusive, DoP, ASIO)
+- `src/engine/player/`: `core.rs` (máy trạng thái thuần), `worker.rs` (luồng decode), `position.rs` (tính vị trí/seek), `mod.rs` (`Player`, `Command`, `PlayerStatus`, `Backends` để test bằng bản giả); sau này hàng đợi, gapless
 - `src/library/`: quét thư mục, SQLite, playlist
-- `src/ui/`: giao diện egui, không chứa logic âm thanh
+- `src/ui/`: giao diện egui, không chứa logic âm thanh; `draw_main` trả `UiAction`, app gửi lệnh sau khi vẽ. `devices.rs`: liệt kê thiết bị ở luồng nền, đối chiếu ID rồi tên
+- `examples/decode_check.rs` (giải mã thử file), `examples/output_check.rs` (liệt kê thiết bị, phát sin thử kênh/pause/flush/drained)
 - `src/app.rs` (vòng đời cửa sổ), `src/paths.rs` (portable/APPDATA/TEMP), `src/crash.rs`, `src/settings.rs`
 
 ## Lệnh
@@ -55,6 +58,7 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 
 ## Tiến độ bàn giao hiện tại
 - Tech stack: khung đã dựng (xem trên).
-- Đã hoàn thành: giai đoạn 0 (khung, CI, build Windows), đã merge vào main.
-- Đang làm dở: chưa có. Kế tiếp: giai đoạn 1 (phát PCM).
+- Đã hoàn thành: giai đoạn 0 (khung, CI, build Windows); giai đoạn 1 (phát PCM qua WASAPI Shared: play/pause/stop/seek/volume, chọn thiết bị, rút thiết bị thì tạm dừng, mở file qua dòng lệnh/hộp thoại/kéo thả). Đã nghe thử đạt trên HiBy FC4 (44.1/48/96 kHz, rút thiết bị). Đã merge vào main.
+- Đang làm dở: chưa có. Kế tiếp: giai đoạn 2 (DSD sang PCM): thêm nguồn DSD trả `Block::Dsd` trong `decode::open`, worker hiện từ chối `StreamKind::Dsd`.
+- Ghi chú cho giai đoạn sau: hợp đồng DoP đã ghi ở doc comment `WireFormat::Dop`; ring chở f32 (chính xác với nguồn <= 24 bit và DoP 24 bit); số underrun ở dòng định dạng là tạm thời.
 - Lỗi tồn đọng và hướng đã thử: chưa có.

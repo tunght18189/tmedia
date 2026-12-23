@@ -1,0 +1,211 @@
+//! Nguồn và output giả cho test player. Output giả chạy luồng riêng và dùng `fill()` thật,
+//! nên flush/ack, priming, eof/drained giống hệt output thật.
+
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use super::Backends;
+use crate::engine::decode::{Block, DecodeError, ReadStatus, Source, StreamInfo, StreamKind};
+use crate::engine::output::{
+    FillState, NegotiatedFormat, Output, OutputError, OutputRequest, OutputShared, ShareMode,
+    WireFormat, fill,
+};
+
+pub const RATE: u32 = 48_000;
+pub const CH: u16 = 2;
+/// Bài mặc định: 60 giây.
+pub const TOTAL: u64 = RATE as u64 * 60;
+/// Output giả lấy 480 frame (10 ms) mỗi ~1 ms: nhanh gấp ~10 lần thời gian thực.
+const FRAMES_PER_TICK: usize = 480;
+
+pub struct FakeSource {
+    info: StreamInfo,
+    pos: u64,
+    fail_at: Option<u64>,
+    no_seek: bool,
+    seeks: Arc<AtomicUsize>,
+}
+
+impl Source for FakeSource {
+    fn info(&self) -> &StreamInfo {
+        &self.info
+    }
+
+    fn read(&mut self, out: &mut Block) -> Result<ReadStatus, DecodeError> {
+        let buf = out.pcm_mut();
+        buf.clear();
+        if let Some(f) = self.fail_at
+            && self.pos >= f
+        {
+            return Err(DecodeError::Corrupt("giả lập hỏng".into()));
+        }
+        let total = self.info.total_frames.unwrap_or(0);
+        if self.pos >= total {
+            return Ok(ReadStatus::EndOfStream);
+        }
+        let n = (total - self.pos).min(1024);
+        for i in 0..n {
+            let v = ((self.pos + i) % 1000) as f32 / 2000.0;
+            for _ in 0..self.info.channels {
+                buf.push(v);
+            }
+        }
+        self.pos += n;
+        Ok(ReadStatus::Data)
+    }
+
+    fn seek(&mut self, frame: u64) -> Result<u64, DecodeError> {
+        self.seeks.fetch_add(1, Ordering::SeqCst);
+        if self.no_seek {
+            return Err(DecodeError::Corrupt("giả lập không seek được".into()));
+        }
+        self.pos = frame.min(self.info.total_frames.unwrap_or(0));
+        Ok(self.pos)
+    }
+}
+
+/// Điều khiển output giả. Các cờ `lose`/`fail`/`quit` dùng một lần.
+#[derive(Default)]
+pub struct FakeCtl {
+    pub alive: AtomicUsize,
+    pub opened: AtomicUsize,
+    pub stall: AtomicBool,
+    pub lose: AtomicBool,
+    pub fail: AtomicBool,
+    pub quit: AtomicBool,
+    pub refuse_open: AtomicBool,
+    pub last_device: Mutex<Option<Option<String>>>,
+    pub source_seeks: Arc<AtomicUsize>,
+}
+
+struct FakeOutput {
+    negotiated: NegotiatedFormat,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Output for FakeOutput {
+    fn negotiated(&self) -> &NegotiatedFormat {
+        &self.negotiated
+    }
+    fn stop(self: Box<Self>) {
+        drop(self);
+    }
+}
+
+impl Drop for FakeOutput {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn open_fake_output(
+    ctl: &Arc<FakeCtl>,
+    req: OutputRequest,
+    mut rx: rtrb::Consumer<f32>,
+    shared: Arc<OutputShared>,
+) -> Result<Box<dyn Output>, OutputError> {
+    if let Ok(mut d) = ctl.last_device.lock() {
+        *d = Some(req.device_id.clone());
+    }
+    if ctl.refuse_open.load(Ordering::SeqCst) {
+        return Err(OutputError::DeviceNotFound("giả".into()));
+    }
+    ctl.opened.fetch_add(1, Ordering::SeqCst);
+    ctl.alive.fetch_add(1, Ordering::SeqCst);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (c, s) = (ctl.clone(), stop.clone());
+    let ch = req.channels;
+    let thread = thread::spawn(move || {
+        let mut st = FillState::new(ch, req.sample_rate, &shared);
+        let mut buf = vec![0.0f32; FRAMES_PER_TICK * usize::from(ch)];
+        loop {
+            if s.load(Ordering::SeqCst) {
+                break;
+            }
+            if c.lose.swap(false, Ordering::SeqCst) {
+                shared.mark_device_lost();
+                break;
+            }
+            if c.fail.swap(false, Ordering::SeqCst) {
+                shared.mark_failed();
+                break;
+            }
+            if c.quit.swap(false, Ordering::SeqCst) {
+                break;
+            }
+            if !c.stall.load(Ordering::SeqCst) {
+                fill(&mut st, &mut rx, &shared, &mut buf, 0);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        shared.mark_finished();
+        c.alive.fetch_sub(1, Ordering::SeqCst);
+    });
+    Ok(Box::new(FakeOutput {
+        negotiated: NegotiatedFormat {
+            device_id: req.device_id.clone().unwrap_or_else(|| "mac-dinh".into()),
+            device_name: "Thiết bị giả".into(),
+            mode: ShareMode::Shared,
+            wire: WireFormat::Pcm,
+            sample_rate: req.sample_rate,
+            channels: req.channels,
+            bits_per_sample: 32,
+            float: true,
+            mixer_rate: req.sample_rate,
+            buffer_frames: FRAMES_PER_TICK as u32,
+        },
+        stop,
+        thread: Some(thread),
+    }))
+}
+
+/// Tên file quyết định nguồn giả: "missing" lỗi mở, "dsd" là DSD, "short" dài 0,05 s,
+/// "fail" hỏng ở giây thứ 1, "noseek" không seek được, còn lại dài [`TOTAL`].
+fn open_fake_source(ctl: &Arc<FakeCtl>, path: &Path) -> Result<Box<dyn Source>, DecodeError> {
+    let name = path.to_string_lossy();
+    if name.contains("missing") {
+        return Err(DecodeError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "không có file",
+        )));
+    }
+    let total = if name.contains("short") {
+        u64::from(RATE) / 20
+    } else {
+        TOTAL
+    };
+    Ok(Box::new(FakeSource {
+        info: StreamInfo {
+            kind: if name.contains("dsd") {
+                StreamKind::Dsd
+            } else {
+                StreamKind::Pcm
+            },
+            sample_rate: RATE,
+            channels: CH,
+            bits_per_sample: Some(24),
+            total_frames: Some(total),
+            codec: "giả".into(),
+        },
+        pos: 0,
+        fail_at: name.contains("fail").then_some(u64::from(RATE)),
+        no_seek: name.contains("noseek"),
+        seeks: ctl.source_seeks.clone(),
+    }))
+}
+
+pub fn backends(ctl: &Arc<FakeCtl>) -> Backends {
+    let (c1, c2) = (ctl.clone(), ctl.clone());
+    Backends {
+        open_source: Box::new(move |p| open_fake_source(&c1, p)),
+        open_output: Box::new(move |req, rx, sh| open_fake_output(&c2, req, rx, sh)),
+    }
+}

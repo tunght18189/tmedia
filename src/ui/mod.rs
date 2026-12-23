@@ -1,10 +1,410 @@
-//! Giao diện egui. Chỉ vẽ và gửi lệnh, không gọi engine trực tiếp.
+//! Giao diện egui. Chỉ vẽ và trả về [`UiAction`]; app gửi lệnh vào player sau khi vẽ xong.
+//! Không chứa logic âm thanh, không gọi engine trong lúc vẽ.
+
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-/// Màn hình chính (giai đoạn 0: trống).
-pub fn draw_main(ui: &mut egui::Ui) {
-    egui::CentralPanel::default().show(ui, |ui| {
-        ui.heading("TMedia");
+use crate::engine::output::DeviceInfo;
+use crate::engine::player::position::{format_time, fraction_of};
+use crate::engine::player::{Command, PlayState, PlayerStatus};
+
+pub mod devices;
+
+/// Việc UI muốn app làm.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiAction {
+    Player(Command),
+    OpenDialog,
+    RefreshDevices,
+    /// `None`: mặc định của Windows.
+    SelectDevice(Option<DeviceInfo>),
+    /// Vị trí thanh âm lượng mới (0..=1, chưa qua đường cong).
+    Volume(f32),
+}
+
+/// Đường cong âm lượng: bình phương, nên 50% thanh trượt = 25% biên độ (khoảng -12 dB).
+pub fn slider_to_gain(p: f32) -> f32 {
+    let p = if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) };
+    p * p
+}
+
+/// Lấy mọi sự kiện phím Space không kèm phím bổ trợ ra khỏi `events` (để nút đang focus không
+/// nhận thêm), và trả true nếu có một lần nhấn mới. Sự kiện lặp khi giữ phím bị bỏ qua.
+pub fn take_space_press(events: &mut Vec<egui::Event>) -> bool {
+    let mut fresh = false;
+    events.retain(|e| match e {
+        egui::Event::Key {
+            key: egui::Key::Space,
+            pressed,
+            repeat,
+            modifiers,
+            ..
+        } if modifiers.is_none() => {
+            if *pressed && !*repeat {
+                fresh = true;
+            }
+            false
+        }
+        _ => true,
     });
+    fresh
+}
+
+/// Giữ giá trị thanh seek ổn định: đang kéo thì không nhảy theo vị trí phát; vừa thả thì giữ
+/// giá trị đã chọn tới khi player tới đó (hoặc quá [`SeekBar::HOLD`]).
+#[derive(Debug, Default)]
+pub struct SeekBar {
+    drag: Option<f64>,
+    hold: Option<(f64, Instant)>,
+}
+
+impl SeekBar {
+    pub const HOLD: Duration = Duration::from_millis(1000);
+
+    pub fn shown(&mut self, actual: f64, now: Instant) -> f64 {
+        if let Some(d) = self.drag {
+            return d;
+        }
+        if let Some((v, t)) = self.hold {
+            if (actual - v).abs() < 0.005 || now.duration_since(t) > Self::HOLD {
+                self.hold = None;
+            } else {
+                return v;
+            }
+        }
+        actual
+    }
+
+    pub fn dragging(&mut self, v: f64) {
+        self.drag = Some(v);
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Thả chuột (hoặc bấm một điểm): trả giá trị cần seek tới.
+    pub fn release(&mut self, v: f64, now: Instant) -> f64 {
+        self.drag = None;
+        self.hold = Some((v, now));
+        v
+    }
+}
+
+/// Dòng định dạng: nguồn, đầu ra thực tế, và số underrun (tạm thời, để đo khi nghe thử).
+pub fn format_line(s: &PlayerStatus) -> String {
+    let Some(info) = &s.info else {
+        return String::new();
+    };
+    let mut line = format!(
+        "{} · {} Hz · {} · {} kênh",
+        info.codec.to_uppercase(),
+        info.sample_rate,
+        info.bits_per_sample
+            .map_or("nén".to_string(), |b| format!("{b} bit")),
+        info.channels
+    );
+    if let Some(n) = &s.negotiated {
+        line.push_str(&format!(
+            "  →  {} (Shared {} Hz {} bit{})",
+            n.device_name,
+            n.sample_rate,
+            n.bits_per_sample,
+            if n.float { " float" } else { "" }
+        ));
+        if n.mixer_rate != 0 && n.mixer_rate != n.sample_rate {
+            line.push_str(&format!(", Windows đổi sang {} Hz", n.mixer_rate));
+        }
+    }
+    line.push_str(&format!("  ·  underrun: {}", s.underruns));
+    line
+}
+
+/// Trạng thái riêng của giao diện giữa các khung hình.
+#[derive(Debug)]
+pub struct UiState {
+    pub seek: SeekBar,
+    /// Vị trí thanh âm lượng 0..=1.
+    pub volume: f32,
+}
+
+impl UiState {
+    pub fn new(volume: f32) -> Self {
+        Self {
+            seek: SeekBar::default(),
+            volume: volume.clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// Dữ liệu chỉ đọc để vẽ một khung hình.
+pub struct UiView<'a> {
+    pub status: &'a PlayerStatus,
+    pub devices: &'a [DeviceInfo],
+    pub devices_loading: bool,
+    pub device_list_error: Option<&'a str>,
+    /// Thiết bị đã lưu chưa kết nối (tên).
+    pub device_missing: Option<&'a str>,
+    /// ID đang chọn (`None` = mặc định).
+    pub selected_id: Option<&'a str>,
+}
+
+/// Màn hình chính.
+pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<UiAction> {
+    let mut actions = Vec::new();
+    egui::CentralPanel::default().show(ui, |ui| {
+        let s = view.status;
+        ui.heading(
+            s.path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map_or("Chưa mở bài nào".to_string(), |n| {
+                    n.to_string_lossy().into_owned()
+                }),
+        );
+        if let Some(p) = &s.path {
+            ui.weak(p.display().to_string());
+        }
+        ui.add_space(6.0);
+
+        // Thông báo.
+        let warn = egui::Color32::from_rgb(230, 160, 60);
+        if let Some(name) = view.device_missing {
+            ui.colored_label(
+                warn,
+                format!("Thiết bị \"{name}\" chưa kết nối. Cắm lại rồi bấm Làm mới, hoặc chọn thiết bị khác."),
+            );
+        }
+        if let Some(e) = view.device_list_error {
+            ui.colored_label(warn, format!("Không liệt kê được thiết bị: {e}"));
+        }
+        if let Some(e) = &s.error {
+            ui.colored_label(warn, e.to_string());
+        }
+        ui.add_space(6.0);
+
+        // Nút điều khiển.
+        let has_track = s.info.is_some();
+        let can_play = has_track && view.device_missing.is_none();
+        ui.horizontal(|ui| {
+            if ui.button("Mở file…").clicked() {
+                actions.push(UiAction::OpenDialog);
+            }
+            let label = if s.state == PlayState::Playing {
+                "Tạm dừng"
+            } else {
+                "Phát"
+            };
+            if ui.add_enabled(can_play, egui::Button::new(label)).clicked() {
+                actions.push(UiAction::Player(Command::TogglePause));
+            }
+            if ui
+                .add_enabled(has_track && s.state != PlayState::Stopped, egui::Button::new("Dừng"))
+                .clicked()
+            {
+                actions.push(UiAction::Player(Command::Stop));
+            }
+        });
+        ui.add_space(6.0);
+
+        // Thanh seek.
+        let total = s.info.as_ref().and_then(|i| i.total_frames);
+        let dur = s.duration_secs().unwrap_or(0.0);
+        let now = Instant::now();
+        let mut v = state.seek.shown(fraction_of(s.position_frames, total), now);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = (ui.available_width() - 130.0).max(100.0);
+            let resp = ui.add_enabled(
+                has_track && dur > 0.0,
+                egui::Slider::new(&mut v, 0.0..=1.0).show_value(false),
+            );
+            if resp.dragged() {
+                state.seek.dragging(v);
+            }
+            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                let target = state.seek.release(v, now);
+                actions.push(UiAction::Player(Command::Seek(target * dur)));
+            }
+            let shown_secs = if state.seek.is_dragging() {
+                v * dur
+            } else {
+                s.position_secs()
+            };
+            ui.label(format!("{} / {}", format_time(shown_secs), format_time(dur)));
+        });
+
+        // Âm lượng.
+        ui.horizontal(|ui| {
+            ui.label("Âm lượng");
+            ui.spacing_mut().slider_width = 200.0;
+            let mut vol = state.volume;
+            let resp = ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false));
+            ui.label(format!("{:.0}%", vol * 100.0));
+            if resp.changed() {
+                state.volume = vol;
+                actions.push(UiAction::Volume(vol));
+            }
+        });
+
+        // Thiết bị.
+        ui.horizontal(|ui| {
+            ui.label("Thiết bị");
+            let selected = match (view.selected_id, view.device_missing) {
+                (_, Some(name)) => format!("{name} (chưa kết nối)"),
+                (None, None) => "Mặc định của Windows".to_string(),
+                (Some(id), None) => view
+                    .devices
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map_or_else(|| id.to_string(), |d| d.name.clone()),
+            };
+            egui::ComboBox::from_id_salt("thiet-bi")
+                .width(320.0)
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    let is_default = view.selected_id.is_none() && view.device_missing.is_none();
+                    if ui
+                        .selectable_label(is_default, "Mặc định của Windows")
+                        .clicked()
+                        && !is_default
+                    {
+                        actions.push(UiAction::SelectDevice(None));
+                    }
+                    for d in view.devices {
+                        let sel = view.selected_id == Some(d.id.as_str())
+                            && view.device_missing.is_none();
+                        let text = if d.is_default {
+                            format!("{} (mặc định)", d.name)
+                        } else {
+                            d.name.clone()
+                        };
+                        if ui.selectable_label(sel, text).clicked() && !sel {
+                            actions.push(UiAction::SelectDevice(Some(d.clone())));
+                        }
+                    }
+                });
+            let refresh = ui.add_enabled(!view.devices_loading, egui::Button::new("Làm mới"));
+            if refresh.clicked() {
+                actions.push(UiAction::RefreshDevices);
+            }
+            if view.devices_loading {
+                ui.spinner();
+            }
+        });
+        ui.add_space(8.0);
+        ui.small(format_line(s));
+        ui.add_space(12.0);
+        ui.weak("Space: phát/tạm dừng · Kéo thả file vào cửa sổ để phát");
+    });
+    actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::decode::{StreamInfo, StreamKind};
+    use crate::engine::output::{NegotiatedFormat, ShareMode, WireFormat};
+
+    #[test]
+    fn volume_curve_is_square_and_clamped() {
+        assert_eq!(slider_to_gain(0.0), 0.0);
+        assert_eq!(slider_to_gain(0.5), 0.25);
+        assert_eq!(slider_to_gain(1.0), 1.0);
+        assert_eq!(slider_to_gain(1.5), 1.0);
+        assert_eq!(slider_to_gain(-1.0), 0.0);
+        assert_eq!(slider_to_gain(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn seek_bar_ignores_playback_while_dragging() {
+        let t0 = Instant::now();
+        let mut b = SeekBar::default();
+        assert_eq!(b.shown(0.1, t0), 0.1);
+        b.dragging(0.7);
+        assert_eq!(
+            b.shown(0.2, t0),
+            0.7,
+            "đang kéo: không nhảy theo vị trí phát"
+        );
+        assert_eq!(b.shown(0.3, t0), 0.7);
+        assert_eq!(b.release(0.72, t0), 0.72);
+        // Vừa thả: giữ giá trị đã chọn tới khi player tới nơi.
+        assert_eq!(b.shown(0.3, t0 + Duration::from_millis(50)), 0.72);
+        assert_eq!(b.shown(0.721, t0 + Duration::from_millis(80)), 0.721);
+        assert_eq!(b.shown(0.75, t0 + Duration::from_millis(90)), 0.75);
+    }
+
+    fn space(pressed: bool, repeat: bool, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn space_ignores_key_repeat() {
+        let none = egui::Modifiers::NONE;
+        let mut ev = vec![space(true, false, none)];
+        assert!(take_space_press(&mut ev));
+        assert!(ev.is_empty());
+        // Giữ phím: chỉ sự kiện lặp, không toggle; vẫn lấy khỏi hàng đợi.
+        let mut ev = vec![space(true, true, none), space(true, true, none)];
+        assert!(!take_space_press(&mut ev));
+        assert!(ev.is_empty());
+        let mut ev = vec![space(false, false, none)];
+        assert!(!take_space_press(&mut ev));
+        // Có phím bổ trợ (vd. Ctrl+Space): không đụng tới.
+        let mut ev = vec![space(true, false, egui::Modifiers::CTRL)];
+        assert!(!take_space_press(&mut ev));
+        assert_eq!(ev.len(), 1);
+    }
+
+    #[test]
+    fn seek_bar_hold_expires() {
+        let t0 = Instant::now();
+        let mut b = SeekBar::default();
+        b.release(0.9, t0);
+        assert_eq!(b.shown(0.1, t0 + Duration::from_millis(500)), 0.9);
+        assert_eq!(
+            b.shown(0.1, t0 + SeekBar::HOLD + Duration::from_millis(1)),
+            0.1
+        );
+    }
+
+    #[test]
+    fn format_line_shows_source_output_and_underruns() {
+        let mut s = PlayerStatus::default();
+        assert_eq!(format_line(&s), "");
+        s.info = Some(StreamInfo {
+            kind: StreamKind::Pcm,
+            sample_rate: 96_000,
+            channels: 2,
+            bits_per_sample: Some(24),
+            total_frames: Some(1),
+            codec: "flac".into(),
+        });
+        s.underruns = 3;
+        let l = format_line(&s);
+        assert!(l.starts_with("FLAC · 96000 Hz · 24 bit · 2 kênh"));
+        assert!(l.ends_with("underrun: 3"));
+        s.negotiated = Some(NegotiatedFormat {
+            device_id: "x".into(),
+            device_name: "Tai nghe".into(),
+            mode: ShareMode::Shared,
+            wire: WireFormat::Pcm,
+            sample_rate: 96_000,
+            channels: 2,
+            bits_per_sample: 32,
+            float: true,
+            mixer_rate: 48_000,
+            buffer_frames: 4800,
+        });
+        let l = format_line(&s);
+        assert!(l.contains("Tai nghe (Shared 96000 Hz 32 bit float)"));
+        assert!(l.contains("Windows đổi sang 48000 Hz"));
+    }
 }
