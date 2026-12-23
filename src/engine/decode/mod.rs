@@ -6,8 +6,11 @@
 //! - Vị trí và `seek()` tính bằng frame kể từ đầu bài (đã bỏ encoder delay/padding).
 
 use std::fmt;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::Path;
+
+use super::dsd2pcm::Dsd2PcmSource;
 
 mod dff;
 mod dsd_io;
@@ -159,9 +162,91 @@ pub trait Source: Send {
     fn seek(&mut self, frame: u64) -> Result<u64, DecodeError>;
 }
 
-/// Mở file nhạc. Giai đoạn 2 thêm nhánh .dsf/.dff trước symphonia.
+/// Mở file nhạc. DSD (.dsf, .dff) được đổi sang PCM; còn lại đi qua symphonia.
+///
+/// DSD nhận theo nội dung trước, đuôi file sau: file đặt sai đuôi vẫn mở đúng bộ đọc.
 pub fn open(path: &Path) -> Result<Box<dyn Source>, DecodeError> {
-    Ok(Box::new(SymphoniaSource::open(path)?))
+    let mut magic = Vec::new();
+    File::open(path)?.take(4).read_to_end(&mut magic)?;
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let dsd: Box<dyn Source> = match (magic.as_slice(), ext.as_str()) {
+        (b"DSD ", _) => Box::new(DsfSource::open(path)?),
+        (b"FRM8", _) => Box::new(DffSource::open(path)?),
+        (_, "dsf") => Box::new(DsfSource::open(path)?),
+        (_, "dff") => Box::new(DffSource::open(path)?),
+        (_, "dsd") => {
+            return Err(DecodeError::Unsupported(
+                "file .dsd là DSD thô, không có header nên không biết tốc độ và số kênh; \
+                 hãy dùng bản .dsf hoặc .dff"
+                    .into(),
+            ));
+        }
+        _ => return Ok(Box::new(SymphoniaSource::open(path)?)),
+    };
+    Ok(Box::new(Dsd2PcmSource::new(dsd)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::testutil::{DsfSpec, dff_bytes, dsf_bytes, noise_bytes, write_wav};
+    use super::*;
+
+    #[test]
+    fn open_routes_by_content_then_extension() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.path().join(name);
+            fs::write(&p, bytes).expect("write");
+            p
+        };
+        let data = noise_bytes(1, 8000);
+        let dsf = dsf_bytes(&[data.clone(), data.clone()], &DsfSpec::default());
+        let dff = dff_bytes(&data, 2, 5_644_800, b"DSD ");
+        for (name, bytes, codec, dsd_rate, frames) in [
+            ("a.dsf", &dsf, "dsf", 2_822_400, 2000),
+            ("A.DFF", &dff, "dff", 5_644_800, 500),
+            ("sai-duoi.dsd", &dsf, "dsf", 2_822_400, 2000),
+        ] {
+            let src = open(&write(name, bytes)).expect("open");
+            let i = src.info();
+            assert_eq!(i.kind, StreamKind::Pcm);
+            assert_eq!((i.sample_rate, i.channels), (88_200, 2));
+            assert_eq!(i.codec, codec);
+            assert_eq!(i.dsd_rate, Some(dsd_rate));
+            assert_eq!(i.total_frames, Some(frames));
+        }
+
+        let wav = dir.path().join("a.wav");
+        write_wav(&wav, 44_100, 2, 16, &[1, 2, 3, 4], None, &[]);
+        assert_eq!(open(&wav).expect("open").info().dsd_rate, None);
+
+        for name in ["rac.dsf", "rac.dff"] {
+            let r = open(&write(name, &[0x55; 4000]));
+            assert!(matches!(r, Err(DecodeError::Corrupt(_))), "{name}");
+        }
+        assert!(matches!(
+            open(&dir.path().join("khong-co.dsf")),
+            Err(DecodeError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn raw_dsd_is_refused_with_reason() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("a.DSD");
+        fs::write(&p, noise_bytes(1, 5000)).expect("write");
+        match open(&p) {
+            Err(DecodeError::Unsupported(m)) => {
+                assert!(m.contains("không có header") && m.contains(".dsf"), "{m}");
+            }
+            _ => panic!("phải từ chối .dsd thô"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -222,6 +307,37 @@ pub(crate) mod testutil {
                 x ^= x >> 7;
                 x ^= x << 17;
                 (x >> 32) as u8
+            })
+            .collect()
+    }
+
+    /// Sin 1-bit (MSB trước) từ bộ điều chế sigma-delta bậc 4 dạng error-feedback,
+    /// NTF = B/A. Bậc 2 ở DSD64 quá ồn để kiểm được ngưỡng 80 dB.
+    pub fn sigma_delta_sine(rate: u32, freq: f64, amp: f64, bytes: usize) -> Vec<u8> {
+        const B: [f64; 4] = [-4.0, 6.0, -4.0, 1.0];
+        const A: [f64; 4] = [
+            -3.1943643157760073,
+            3.892021387732836,
+            -2.1358363653772883,
+            0.4444445977805329,
+        ];
+        let w = 2.0 * std::f64::consts::PI * freq / f64::from(rate);
+        // e và h của 4 bit trước, mới nhất ở đầu.
+        let (mut e, mut h) = ([0.0f64; 4], [0.0f64; 4]);
+        let mut n = 0u64;
+        (0..bytes)
+            .map(|_| {
+                let mut byte = 0u8;
+                for _ in 0..8 {
+                    let h0: f64 = (0..4).map(|i| (B[i] - A[i]) * e[i] - A[i] * h[i]).sum();
+                    let v = amp * (w * n as f64).sin() + h0;
+                    let y = if v >= 0.0 { 1.0 } else { -1.0 };
+                    e = [y - v, e[0], e[1], e[2]];
+                    h = [h0, h[0], h[1], h[2]];
+                    byte = byte << 1 | u8::from(y > 0.0);
+                    n += 1;
+                }
+                byte
             })
             .collect()
     }
