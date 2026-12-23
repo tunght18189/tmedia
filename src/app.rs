@@ -15,7 +15,9 @@ use crate::ui::devices::{DeviceLoader, DeviceSel, resolve};
 use crate::ui::{UiAction, UiState, UiView, slider_to_gain};
 
 /// Đuôi file mở được ở giai đoạn 1.
-const AUDIO_EXTS: &[&str] = &["flac", "mp3", "wav", "m4a", "mp4", "aac", "ogg", "oga"];
+const AUDIO_EXTS: &[&str] = &[
+    "flac", "mp3", "wav", "m4a", "mp4", "aac", "ogg", "oga", "dsf", "dff",
+];
 
 pub struct TMediaApp {
     settings: Settings,

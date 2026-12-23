@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::engine::decode::{StreamInfo, dsd_multiple};
 use crate::engine::output::DeviceInfo;
 use crate::engine::player::position::{format_time, fraction_of};
 use crate::engine::player::{Command, PlayState, PlayerStatus};
@@ -92,19 +93,35 @@ impl SeekBar {
     }
 }
 
+/// "DSD64", "DSD128"...; họ 48k ghi thêm để phân biệt: "DSD64 (48k)".
+fn dsd_name(rate: u32) -> String {
+    match dsd_multiple(rate) {
+        Some((mult, 48_000)) => format!("DSD{mult} (48k)"),
+        Some((mult, _)) => format!("DSD{mult}"),
+        None => format!("DSD {rate} Hz"),
+    }
+}
+
+fn source_format(info: &StreamInfo) -> String {
+    let codec = info.codec.to_uppercase();
+    let format = match info.dsd_rate {
+        Some(rate) => format!("{} → PCM {} Hz", dsd_name(rate), info.sample_rate),
+        None => format!(
+            "{} Hz · {}",
+            info.sample_rate,
+            info.bits_per_sample
+                .map_or("nén".to_string(), |b| format!("{b} bit"))
+        ),
+    };
+    format!("{codec} · {format} · {} kênh", info.channels)
+}
+
 /// Dòng định dạng: nguồn, đầu ra thực tế, và số underrun (tạm thời, để đo khi nghe thử).
 pub fn format_line(s: &PlayerStatus) -> String {
     let Some(info) = &s.info else {
         return String::new();
     };
-    let mut line = format!(
-        "{} · {} Hz · {} · {} kênh",
-        info.codec.to_uppercase(),
-        info.sample_rate,
-        info.bits_per_sample
-            .map_or("nén".to_string(), |b| format!("{b} bit")),
-        info.channels
-    );
+    let mut line = source_format(info);
     if let Some(n) = &s.negotiated {
         line.push_str(&format!(
             "  →  {} (Shared {} Hz {} bit{})",
@@ -303,7 +320,7 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::decode::{StreamInfo, StreamKind};
+    use crate::engine::decode::StreamKind;
     use crate::engine::output::{NegotiatedFormat, ShareMode, WireFormat};
 
     #[test]
@@ -373,6 +390,32 @@ mod tests {
             b.shown(0.1, t0 + SeekBar::HOLD + Duration::from_millis(1)),
             0.1
         );
+    }
+
+    #[test]
+    fn format_line_shows_dsd_conversion() {
+        let mut s = PlayerStatus::default();
+        for (dsd, pcm, want) in [
+            (2_822_400, 88_200, "DSF · DSD64 → PCM 88200 Hz · 2 kênh"),
+            (11_289_600, 88_200, "DSF · DSD256 → PCM 88200 Hz · 2 kênh"),
+            (
+                3_072_000,
+                96_000,
+                "DSF · DSD64 (48k) → PCM 96000 Hz · 2 kênh",
+            ),
+        ] {
+            s.info = Some(StreamInfo {
+                kind: StreamKind::Pcm,
+                sample_rate: pcm,
+                channels: 2,
+                bits_per_sample: Some(1),
+                total_frames: Some(1),
+                codec: "dsf".into(),
+                dsd_rate: Some(dsd),
+            });
+            let l = format_line(&s);
+            assert!(l.starts_with(want), "{l}");
+        }
     }
 
     #[test]
