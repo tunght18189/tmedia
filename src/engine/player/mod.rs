@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 
 use crate::engine::decode::{self, DecodeError, Source, StreamInfo};
 use crate::engine::output::{
-    self, NegotiatedFormat, Output, OutputError, OutputRequest, OutputShared,
+    self, NegotiatedFormat, Output, OutputError, OutputRequest, OutputShared, ShareMode, WireFormat,
 };
 
 mod core;
@@ -42,6 +42,14 @@ impl Backends {
     }
 }
 
+/// Cấu hình đầu ra của một thiết bị.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputConfig {
+    /// Dùng WASAPI Exclusive. Chỉ có tác dụng khi chọn đích danh thiết bị: "mặc định của Windows"
+    /// có thể đổi bất cứ lúc nào nên luôn là Shared.
+    pub exclusive: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Open {
@@ -56,8 +64,12 @@ pub enum Command {
     Seek(f64),
     /// Âm lượng tuyến tính 0..=1.
     SetVolume(f32),
-    /// `None`: thiết bị mặc định của Windows.
-    SetDevice(Option<String>),
+    /// Đổi thiết bị và cấu hình của nó cùng lúc, để cấu hình cũ không áp lên thiết bị mới.
+    SetOutput {
+        /// `None`: thiết bị mặc định của Windows.
+        device_id: Option<String>,
+        config: OutputConfig,
+    },
     Shutdown,
 }
 
@@ -84,13 +96,39 @@ pub struct PlayerStatus {
     pub negotiated: Option<NegotiatedFormat>,
     /// Thiết bị người dùng chọn (`None` = mặc định Windows).
     pub device_id: Option<String>,
+    pub config: OutputConfig,
+    /// Lý do đang dùng Shared dù người dùng chọn Exclusive.
+    pub fallback: Option<String>,
     pub error: Option<PlayerError>,
     /// Tổng underrun của bài hiện tại (cộng qua các lần mở lại output).
     pub underruns: u64,
+    /// Tổng số lần luồng output Exclusive thức dậy trễ, cộng như `underruns`.
+    pub late_wakes: u64,
     pub volume: f32,
 }
 
+/// Mẫu của nguồn tới thiết bị đúng từng bit (ngoài các đoạn ramp 5 ms khi mở, seek, pause).
+/// Nguồn trên 24 bit không tính: đường f32 chỉ chính xác tới 24 bit.
+pub fn is_bit_perfect(info: &StreamInfo, out: &NegotiatedFormat, volume: f32) -> bool {
+    let same_channels = out.channels == info.channels || (info.channels == 1 && out.channels == 2);
+    out.mode == ShareMode::Exclusive
+        && out.wire == WireFormat::Pcm
+        && info.dsd_rate.is_none()
+        && out.sample_rate == info.sample_rate
+        && same_channels
+        && volume == 1.0
+        && info
+            .bits_per_sample
+            .is_some_and(|b| b <= 24 && b <= out.layout.valid_bits())
+}
+
 impl PlayerStatus {
+    pub fn bit_perfect(&self) -> bool {
+        match (&self.info, &self.negotiated) {
+            (Some(i), Some(n)) => is_bit_perfect(i, n, self.volume),
+            _ => false,
+        }
+    }
     pub fn position_secs(&self) -> f64 {
         self.info.as_ref().map_or(0.0, |i| {
             position::frames_to_secs(self.position_frames, i.sample_rate)

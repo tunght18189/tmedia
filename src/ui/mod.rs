@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::engine::decode::{StreamInfo, dsd_multiple};
-use crate::engine::output::DeviceInfo;
+use crate::engine::output::{DeviceInfo, ShareMode};
 use crate::engine::player::position::{format_time, fraction_of};
 use crate::engine::player::{Command, PlayState, PlayerStatus};
 
@@ -20,6 +20,8 @@ pub enum UiAction {
     RefreshDevices,
     /// `None`: mặc định của Windows.
     SelectDevice(Option<DeviceInfo>),
+    /// Bật/tắt WASAPI Exclusive cho thiết bị đang chọn.
+    Exclusive(bool),
     /// Vị trí thanh âm lượng mới (0..=1, chưa qua đường cong).
     Volume(f32),
 }
@@ -124,17 +126,29 @@ pub fn format_line(s: &PlayerStatus) -> String {
     let mut line = source_format(info);
     if let Some(n) = &s.negotiated {
         line.push_str(&format!(
-            "  →  {} (Shared {} Hz {} bit{})",
+            "  →  {} ({} {} Hz {})",
             n.device_name,
+            match n.mode {
+                ShareMode::Shared => "Shared",
+                ShareMode::Exclusive => "Exclusive",
+            },
             n.sample_rate,
-            n.bits_per_sample,
-            if n.float { " float" } else { "" }
+            n.layout,
         ));
+        if s.bit_perfect() {
+            line.push_str(" · bit-perfect");
+        }
         if n.mixer_rate != 0 && n.mixer_rate != n.sample_rate {
             line.push_str(&format!(", Windows đổi sang {} Hz", n.mixer_rate));
         }
     }
+    if let Some(reason) = &s.fallback {
+        line.push_str(&format!("  ·  Exclusive: {reason}; đang dùng Shared"));
+    }
     line.push_str(&format!("  ·  underrun: {}", s.underruns));
+    if s.config.exclusive {
+        line.push_str(&format!(" · trễ: {}", s.late_wakes));
+    }
     line
 }
 
@@ -165,6 +179,7 @@ pub struct UiView<'a> {
     pub device_missing: Option<&'a str>,
     /// ID đang chọn (`None` = mặc định).
     pub selected_id: Option<&'a str>,
+    pub exclusive: bool,
 }
 
 /// Màn hình chính.
@@ -309,6 +324,17 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
                 ui.spinner();
             }
         });
+        // Tạm thời: chưa lưu, mỗi lần chọn thiết bị lại tắt. Cài đặt theo thiết bị ở lát 3.
+        ui.horizontal(|ui| {
+            let mut on = view.exclusive;
+            let can = view.selected_id.is_some() && view.device_missing.is_none();
+            let resp = ui
+                .add_enabled(can, egui::Checkbox::new(&mut on, "WASAPI Exclusive"))
+                .on_disabled_hover_text("Chọn đích danh một thiết bị để dùng Exclusive");
+            if resp.changed() {
+                actions.push(UiAction::Exclusive(on));
+            }
+        });
         ui.add_space(8.0);
         ui.small(format_line(s));
         ui.add_space(12.0);
@@ -321,7 +347,7 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
 mod tests {
     use super::*;
     use crate::engine::decode::StreamKind;
-    use crate::engine::output::{NegotiatedFormat, ShareMode, WireFormat};
+    use crate::engine::output::{NegotiatedFormat, SampleLayout, WireFormat};
 
     #[test]
     fn volume_curve_is_square_and_clamped() {
@@ -442,13 +468,31 @@ mod tests {
             wire: WireFormat::Pcm,
             sample_rate: 96_000,
             channels: 2,
-            bits_per_sample: 32,
-            float: true,
+            layout: SampleLayout::F32,
             mixer_rate: 48_000,
             buffer_frames: 4800,
         });
         let l = format_line(&s);
         assert!(l.contains("Tai nghe (Shared 96000 Hz 32 bit float)"));
         assert!(l.contains("Windows đổi sang 48000 Hz"));
+        assert!(!l.contains("bit-perfect") && !l.contains("trễ"));
+
+        s.config.exclusive = true;
+        s.fallback = Some("thiết bị không nhận 96000 Hz, 2 kênh (0x88890008)".into());
+        assert!(
+            format_line(&s).contains("không nhận 96000 Hz, 2 kênh (0x88890008); đang dùng Shared")
+        );
+
+        s.fallback = None;
+        s.volume = 1.0;
+        s.late_wakes = 2;
+        if let Some(n) = &mut s.negotiated {
+            n.mode = ShareMode::Exclusive;
+            n.layout = SampleLayout::I24In32;
+            n.mixer_rate = 0;
+        }
+        let l = format_line(&s);
+        assert!(l.contains("(Exclusive 96000 Hz 24 bit trong 32) · bit-perfect"));
+        assert!(l.ends_with("underrun: 3 · trễ: 2"));
     }
 }

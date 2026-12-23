@@ -55,6 +55,13 @@ fn open(p: &Player, name: &str, autoplay: bool) {
     });
 }
 
+fn set_output(device: Option<&str>, exclusive: bool) -> Command {
+    Command::SetOutput {
+        device_id: device.map(Into::into),
+        config: OutputConfig { exclusive },
+    }
+}
+
 fn secs(f: u64) -> f64 {
     f as f64 / f64::from(RATE)
 }
@@ -265,7 +272,7 @@ fn device_change_keeps_position_and_play_state() {
         let (p, ctl) = new_player();
         open(&p, "a.flac", true);
         let s = playing_past(&p, u64::from(RATE));
-        p.send(Command::SetDevice(Some("thiet-bi-2".into())));
+        p.send(set_output(Some("thiet-bi-2"), false));
         let s2 = wait_for(&p, "đổi thiết bị", |s| {
             s.negotiated.as_ref().map(|n| n.device_id.as_str()) == Some("thiet-bi-2")
         });
@@ -277,7 +284,7 @@ fn device_change_keeps_position_and_play_state() {
         p.send(Command::Pause);
         wait_for(&p, "pause", |s| s.state == PlayState::Paused);
         let pos = settled(&p);
-        p.send(Command::SetDevice(None));
+        p.send(set_output(None, false));
         let s3 = wait_for(&p, "đổi về mặc định", |s| {
             s.negotiated.as_ref().map(|n| n.device_id.as_str()) == Some("mac-dinh")
         });
@@ -402,11 +409,10 @@ fn random_commands_never_hang() {
                 4 => Command::TogglePause,
                 5 => Command::Stop,
                 6 | 7 => Command::Seek(secs(rnd(70 * u64::from(RATE)))),
-                8 => Command::SetDevice(match rnd(3) {
-                    0 => None,
-                    1 => Some("d1".into()),
-                    _ => Some("d2".into()),
-                }),
+                8 => {
+                    let dev = [None, Some("d1"), Some("d2")][rnd(3) as usize];
+                    set_output(dev, rnd(2) == 0)
+                }
                 _ => Command::SetVolume(rnd(101) as f32 / 100.0),
             };
             p.send(cmd);
@@ -478,4 +484,154 @@ fn seeking_back_from_end_never_underruns() {
         }
         assert_eq!(p.status().underruns, 0);
     });
+}
+
+fn mode_of(s: &PlayerStatus) -> Option<ShareMode> {
+    s.negotiated.as_ref().map(|n| n.mode)
+}
+
+#[test]
+fn exclusive_plays_and_stop_releases_the_device() {
+    with_timeout(10, || {
+        let (p, ctl) = new_player();
+        p.send(set_output(Some("dac"), true));
+        open(&p, "a.flac", true);
+        let s = playing_past(&p, 1000);
+        assert_eq!(mode_of(&s), Some(ShareMode::Exclusive));
+        assert!(s.bit_perfect());
+        assert_eq!(s.fallback, None);
+        p.send(Command::SetVolume(0.5));
+        wait_for(&p, "mất nhãn khi giảm volume", |s| !s.bit_perfect());
+        p.send(Command::Stop);
+        let s = wait_for(&p, "dừng", |s| s.state == PlayState::Stopped);
+        assert_eq!(ctl.alive.load(Ordering::SeqCst), 0, "đã trả thiết bị");
+        assert_eq!(s.negotiated, None);
+    });
+}
+
+#[test]
+fn rejected_format_falls_back_to_shared_at_same_position() {
+    with_timeout(10, || {
+        let (p, ctl) = new_player();
+        *ctl.exclusive_error.lock().expect("lock") = Some(OutputError::FormatRejected {
+            sample_rate: RATE,
+            channels: 2,
+            code: 0x8889_0008,
+        });
+        p.send(set_output(Some("man-hinh"), false));
+        open(&p, "a.flac", false);
+        p.send(Command::Seek(20.0));
+        p.send(Command::Play);
+        playing_past(&p, 20 * u64::from(RATE));
+        p.send(Command::Pause);
+        wait_for(&p, "pause", |s| s.state == PlayState::Paused);
+        let pos = settled(&p);
+        p.send(set_output(Some("man-hinh"), true));
+        let s = wait_for(&p, "chuyển sang Shared", |s| s.fallback.is_some());
+        assert_eq!(mode_of(&s), Some(ShareMode::Shared));
+        assert_eq!(s.position_frames, pos);
+        assert_eq!((s.state, &s.error), (PlayState::Paused, &None));
+        assert!(!s.bit_perfect());
+        assert!(s.fallback.expect("lý do").contains("48000 Hz, 2 kênh"));
+        p.send(Command::Play);
+        playing_past(&p, pos);
+    });
+}
+
+#[test]
+fn busy_or_forbidden_is_reported_without_falling_back() {
+    with_timeout(10, || {
+        for err in [OutputError::Busy, OutputError::ExclusiveNotAllowed] {
+            let (p, ctl) = new_player();
+            *ctl.exclusive_error.lock().expect("lock") = Some(err.clone());
+            p.send(set_output(Some("dac"), true));
+            open(&p, "a.flac", true);
+            let s = wait_for(&p, "báo lỗi", |s| s.error.is_some());
+            assert_eq!(s.state, PlayState::Paused);
+            assert_eq!(
+                s.error,
+                Some(PlayerError::OutputOpenFailed(err.to_string()))
+            );
+            assert_eq!(*ctl.modes.lock().expect("lock"), [ShareMode::Exclusive]);
+            // Thiết bị rảnh lại: bấm Phát là được.
+            *ctl.exclusive_error.lock().expect("lock") = None;
+            p.send(Command::Play);
+            assert_eq!(mode_of(&playing_past(&p, 100)), Some(ShareMode::Exclusive));
+        }
+    });
+}
+
+#[test]
+fn device_removed_while_opening_is_device_lost() {
+    with_timeout(10, || {
+        let (p, ctl) = new_player();
+        *ctl.exclusive_error.lock().expect("lock") = Some(OutputError::DeviceLost);
+        p.send(set_output(Some("dac"), true));
+        open(&p, "a.flac", true);
+        let s = wait_for(&p, "báo rút thiết bị", |s| s.error.is_some());
+        assert_eq!(s.error, Some(PlayerError::DeviceLost));
+        assert_eq!(s.state, PlayState::Paused);
+        assert_eq!(*ctl.modes.lock().expect("lock"), [ShareMode::Exclusive]);
+    });
+}
+
+#[test]
+fn windows_default_device_is_always_shared() {
+    with_timeout(10, || {
+        let (p, _ctl) = new_player();
+        p.send(set_output(None, true));
+        open(&p, "a.flac", true);
+        assert_eq!(mode_of(&playing_past(&p, 100)), Some(ShareMode::Shared));
+    });
+}
+
+#[test]
+fn bit_perfect_rules() {
+    let info = |bits, channels| StreamInfo {
+        kind: decode::StreamKind::Pcm,
+        sample_rate: 44_100,
+        channels,
+        bits_per_sample: bits,
+        total_frames: None,
+        codec: "x".into(),
+        dsd_rate: None,
+    };
+    let out = |layout| NegotiatedFormat {
+        device_id: String::new(),
+        device_name: String::new(),
+        mode: ShareMode::Exclusive,
+        wire: WireFormat::Pcm,
+        sample_rate: 44_100,
+        channels: 2,
+        layout,
+        mixer_rate: 0,
+        buffer_frames: 441,
+    };
+    use output::SampleLayout::*;
+    for (bits, layout, want) in [
+        (Some(16), I16, true),
+        (Some(16), I32, true),
+        (Some(24), I32, true),
+        (Some(24), I24In32, true),
+        (Some(24), I24Packed, true),
+        (Some(24), I16, false),
+        (Some(32), I32, false),
+        (None, I32, false),
+    ] {
+        let got = is_bit_perfect(&info(bits, 2), &out(layout), 1.0);
+        assert_eq!(got, want, "{bits:?} ra {layout:?}");
+    }
+    let (i, o) = (info(Some(16), 2), out(I32));
+    assert!(!is_bit_perfect(&i, &o, 0.999));
+    assert!(is_bit_perfect(&info(Some(16), 1), &o, 1.0), "mono nhân đôi");
+    assert!(!is_bit_perfect(&info(Some(16), 6), &o, 1.0));
+    let mut o2 = o.clone();
+    o2.mode = ShareMode::Shared;
+    assert!(!is_bit_perfect(&i, &o2, 1.0));
+    let mut o2 = o.clone();
+    o2.sample_rate = 48_000;
+    assert!(!is_bit_perfect(&i, &o2, 1.0));
+    let mut i2 = i.clone();
+    i2.dsd_rate = Some(2_822_400);
+    assert!(!is_bit_perfect(&i2, &o, 1.0));
 }

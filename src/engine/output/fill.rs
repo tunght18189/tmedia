@@ -453,6 +453,41 @@ mod tests {
         assert_eq!(sh.underruns(), 0);
     }
 
+    /// Exclusive: hai buffer luân phiên, mỗi sự kiện ghi trọn một buffer, padding luôn = 1 buffer.
+    #[test]
+    fn exclusive_rhythm_drains_and_closes_only_after_last_real_buffer_played() {
+        const B: usize = 480;
+        let (mut st, mut tx, mut rx, sh) = setup(2, 4 * B);
+        push_frames(&mut tx, &ones(B + 100, 2), 2);
+        sh.set_eof();
+        let mut out = vec![0.0; B * 2];
+        fill(&mut st, &mut rx, &sh, &mut out, 0);
+        let pad = B as u32;
+        assert_eq!(
+            fill(&mut st, &mut rx, &sh, &mut out, pad).frames_from_ring,
+            100
+        );
+        assert!(!sh.drained());
+        // Buffer có 100 frame cuối còn đang phát.
+        fill(&mut st, &mut rx, &sh, &mut out, pad);
+        assert!(!sh.drained());
+        fill(&mut st, &mut rx, &sh, &mut out, pad);
+        assert!(sh.drained());
+        assert_eq!(sh.underruns(), 0);
+
+        let (mut st, mut tx, mut rx, sh) = setup(2, 8 * B);
+        push_frames(&mut tx, &ones(6 * B, 2), 2);
+        fill(&mut st, &mut rx, &sh, &mut out, 0);
+        fill(&mut st, &mut rx, &sh, &mut out, pad);
+        st.begin_close();
+        fill(&mut st, &mut rx, &sh, &mut out, pad);
+        assert!(!st.close_done(), "đoạn ramp chưa phát xong");
+        fill(&mut st, &mut rx, &sh, &mut out, pad);
+        assert!(!st.close_done());
+        fill(&mut st, &mut rx, &sh, &mut out, pad);
+        assert!(st.close_done());
+    }
+
     #[test]
     fn not_drained_while_ring_has_data() {
         let (mut st, mut tx, mut rx, sh) = setup(1, 1024);

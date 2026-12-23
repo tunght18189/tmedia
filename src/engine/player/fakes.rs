@@ -11,8 +11,8 @@ use std::time::Duration;
 use super::Backends;
 use crate::engine::decode::{Block, DecodeError, ReadStatus, Source, StreamInfo, StreamKind};
 use crate::engine::output::{
-    FillState, NegotiatedFormat, Output, OutputError, OutputRequest, OutputShared, ShareMode,
-    WireFormat, fill,
+    FillState, NegotiatedFormat, Output, OutputError, OutputRequest, OutputShared, SampleLayout,
+    ShareMode, WireFormat, fill,
 };
 
 pub const RATE: u32 = 48_000;
@@ -71,6 +71,10 @@ impl Source for FakeSource {
 /// Điều khiển output giả. Các cờ `lose`/`fail`/`quit` dùng một lần.
 #[derive(Default)]
 pub struct FakeCtl {
+    /// Lỗi khi mở Exclusive (`None` = mở được).
+    pub exclusive_error: Mutex<Option<OutputError>>,
+    /// Chế độ của từng lần mở, kể cả lần bị từ chối.
+    pub modes: Mutex<Vec<ShareMode>>,
     pub alive: AtomicUsize,
     pub opened: AtomicUsize,
     pub stall: AtomicBool,
@@ -115,6 +119,15 @@ fn open_fake_output(
     if let Ok(mut d) = ctl.last_device.lock() {
         *d = Some(req.device_id.clone());
     }
+    if let Ok(mut m) = ctl.modes.lock() {
+        m.push(req.mode);
+    }
+    if req.mode == ShareMode::Exclusive
+        && let Ok(e) = ctl.exclusive_error.lock()
+        && let Some(e) = e.as_ref()
+    {
+        return Err(e.clone());
+    }
     if ctl.refuse_open.load(Ordering::SeqCst) {
         return Err(OutputError::DeviceNotFound("giả".into()));
     }
@@ -153,12 +166,15 @@ fn open_fake_output(
         negotiated: NegotiatedFormat {
             device_id: req.device_id.clone().unwrap_or_else(|| "mac-dinh".into()),
             device_name: "Thiết bị giả".into(),
-            mode: ShareMode::Shared,
+            mode: req.mode,
             wire: WireFormat::Pcm,
             sample_rate: req.sample_rate,
             channels: req.channels,
-            bits_per_sample: 32,
-            float: true,
+            layout: if req.mode == ShareMode::Exclusive {
+                SampleLayout::I32
+            } else {
+                SampleLayout::F32
+            },
             mixer_rate: req.sample_rate,
             buffer_frames: FRAMES_PER_TICK as u32,
         },

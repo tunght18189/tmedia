@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::core::{Effect, Event, PlayState, PlayerCore};
-use super::{Backends, Command, PlayerStatus, coalesce_seeks, lock, position};
-use crate::engine::decode::{Block, ReadStatus, Source, StreamKind};
+use super::{Backends, Command, OutputConfig, PlayerStatus, coalesce_seeks, lock, position};
+use crate::engine::decode::{Block, ReadStatus, Source, StreamInfo, StreamKind};
 use crate::engine::output::{
-    NegotiatedFormat, Output, OutputRequest, OutputShared, ShareMode, WireFormat, new_ring,
-    push_frames,
+    NegotiatedFormat, Output, OutputError, OutputRequest, OutputShared, ShareMode, WireFormat,
+    new_ring, push_frames,
 };
 
 /// Dung lượng ring giữa decode và output.
@@ -61,9 +61,13 @@ pub(super) struct Worker {
     need_resync: bool,
     /// Underrun của các output trước trong cùng bài.
     underruns_before: u64,
+    late_before: u64,
+    /// Lý do phải dùng Shared thay cho Exclusive ở output hiện tại.
+    fallback: Option<String>,
 
     volume: f32,
     device_id: Option<String>,
+    config: OutputConfig,
 }
 
 impl Worker {
@@ -91,8 +95,11 @@ impl Worker {
             latched: 0,
             need_resync: false,
             underruns_before: 0,
+            late_before: 0,
+            fallback: None,
             volume: volume.clamp(0.0, 1.0),
             device_id,
+            config: OutputConfig::default(),
         }
     }
 
@@ -170,8 +177,9 @@ impl Worker {
                     slot.shared.set_volume(self.volume);
                 }
             }
-            Command::SetDevice(id) => {
-                self.device_id = id;
+            Command::SetOutput { device_id, config } => {
+                self.device_id = device_id;
+                self.config = config;
                 self.apply(Event::DeviceChanged);
             }
             Command::Shutdown => {}
@@ -219,6 +227,7 @@ impl Worker {
         self.latched = 0;
         self.need_resync = false;
         self.underruns_before = 0;
+        self.late_before = 0;
         match (self.backends.open_source)(&path) {
             Ok(src) if src.info().kind != StreamKind::Pcm => {
                 self.apply(Event::OpenFailed("DSD chưa hỗ trợ (giai đoạn 2)".into()));
@@ -249,12 +258,14 @@ impl Worker {
         self.latched = self.position();
         self.pending = None;
         if let Some(slot) = self.out.take() {
-            self.underruns_before += slot.shared.underruns();
             slot.out.stop();
+            self.underruns_before += slot.shared.underruns();
+            self.late_before += slot.shared.late_wakes();
             self.need_resync = self.source.is_some();
             self.discard_block();
         }
         self.negotiated = None;
+        self.fallback = None;
     }
 
     fn ensure_output(&mut self) {
@@ -267,6 +278,40 @@ impl Worker {
         if self.need_resync && !self.resync_source(self.latched) {
             return;
         }
+        self.fallback = None;
+        let exclusive = self.config.exclusive && self.device_id.is_some();
+        let result = if exclusive {
+            match self.open_output(&info, ShareMode::Exclusive) {
+                // Chỉ khi thiết bị không nhận định dạng mới chuyển sang Shared, và ghi rõ lý do.
+                // Bận, bị cấm hay đã rút thì báo lỗi.
+                Err(e @ OutputError::FormatRejected { .. }) => {
+                    self.fallback = Some(e.to_string());
+                    self.open_output(&info, ShareMode::Shared)
+                }
+                r => r,
+            }
+        } else {
+            self.open_output(&info, ShareMode::Shared)
+        };
+        match result {
+            Ok(slot) => {
+                self.negotiated = Some(slot.out.negotiated().clone());
+                self.base = self.latched;
+                self.out = Some(slot);
+                self.core.output_opened();
+            }
+            Err(e) => {
+                self.fallback = None;
+                self.apply(match e {
+                    OutputError::DeviceLost => Event::OutputLost,
+                    e => Event::OutputOpenFailed(e.to_string()),
+                });
+            }
+        }
+    }
+
+    /// Mở output với ring mới (lần mở hỏng đã tiêu thụ ring cũ).
+    fn open_output(&self, info: &StreamInfo, mode: ShareMode) -> Result<OutputSlot, OutputError> {
         let shared = OutputShared::new();
         shared.set_volume(self.volume);
         shared.set_paused(self.core.state() == PlayState::Paused);
@@ -276,20 +321,13 @@ impl Worker {
         let (tx, rx) = new_ring(info.sample_rate, info.channels, RING_MS);
         let req = OutputRequest {
             device_id: self.device_id.clone(),
-            mode: ShareMode::Shared,
+            mode,
             wire: WireFormat::Pcm,
             sample_rate: info.sample_rate,
             channels: info.channels,
         };
-        match (self.backends.open_output)(req, rx, shared.clone()) {
-            Ok(out) => {
-                self.negotiated = Some(out.negotiated().clone());
-                self.base = self.latched;
-                self.out = Some(OutputSlot { out, tx, shared });
-                self.core.output_opened();
-            }
-            Err(e) => self.apply(Event::OutputOpenFailed(e.to_string())),
-        }
+        let out = (self.backends.open_output)(req, rx, shared.clone())?;
+        Ok(OutputSlot { out, tx, shared })
     }
 
     /// Đưa nguồn về `frame`. Trả false nếu nguồn lỗi (đã báo DecodeFailed).
@@ -456,7 +494,13 @@ impl Worker {
         let pos = self.position();
         let underruns =
             self.underruns_before + self.out.as_ref().map_or(0, |s| s.shared.underruns());
+        let late_wakes = self.late_before + self.out.as_ref().map_or(0, |s| s.shared.late_wakes());
         let mut st = lock(&self.status);
+        st.late_wakes = late_wakes;
+        st.config = self.config;
+        if st.fallback != self.fallback {
+            st.fallback = self.fallback.clone();
+        }
         st.state = self.core.state();
         st.position_frames = pos;
         st.underruns = underruns;

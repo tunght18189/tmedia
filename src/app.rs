@@ -9,7 +9,7 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::engine::output::DeviceInfo;
-use crate::engine::player::{Backends, Command, PlayState, Player, PlayerError};
+use crate::engine::player::{Backends, Command, OutputConfig, PlayState, Player, PlayerError};
 use crate::settings::Settings;
 use crate::ui::devices::{DeviceLoader, DeviceSel, resolve};
 use crate::ui::{UiAction, UiState, UiView, slider_to_gain};
@@ -34,6 +34,8 @@ pub struct TMediaApp {
     devices_ready: bool,
     dialog: Option<mpsc::Receiver<Option<PathBuf>>>,
     was_device_lost: bool,
+    /// Exclusive cho thiết bị đang chọn. Chưa lưu; đổi thiết bị thì tắt.
+    exclusive: bool,
 }
 
 impl TMediaApp {
@@ -58,11 +60,21 @@ impl TMediaApp {
             devices_ready: false,
             dialog: None,
             was_device_lost: false,
+            exclusive: false,
         }
     }
 
     fn save_settings(&self) {
         let _ = self.settings.save(&self.settings_path);
+    }
+
+    fn send_output(&self, device_id: Option<String>) {
+        self.player.send(Command::SetOutput {
+            device_id,
+            config: OutputConfig {
+                exclusive: self.exclusive,
+            },
+        });
     }
 
     fn open_file(&mut self, path: PathBuf) {
@@ -93,7 +105,8 @@ impl TMediaApp {
                     DeviceSel::Default => {
                         self.device_missing = None;
                         if player_device.is_some() {
-                            self.player.send(Command::SetDevice(None));
+                            self.exclusive = false;
+                            self.send_output(None);
                         }
                     }
                     DeviceSel::Id(id) => {
@@ -104,7 +117,7 @@ impl TMediaApp {
                             self.save_settings();
                         }
                         if player_device.as_deref() != Some(id.as_str()) {
-                            self.player.send(Command::SetDevice(Some(id)));
+                            self.send_output(Some(id));
                         }
                     }
                     DeviceSel::Missing { name } => self.device_missing = Some(name),
@@ -149,7 +162,12 @@ impl TMediaApp {
                 self.settings.output_device_name = dev.map(|d| d.name);
                 self.device_missing = None;
                 self.save_settings();
-                self.player.send(Command::SetDevice(id));
+                self.exclusive = false;
+                self.send_output(id);
+            }
+            UiAction::Exclusive(on) => {
+                self.exclusive = on;
+                self.send_output(self.settings.output_device_id.clone());
             }
             UiAction::Volume(v) => {
                 self.settings.volume = v;
@@ -221,6 +239,7 @@ impl eframe::App for TMediaApp {
             device_list_error: self.device_list_error.as_deref(),
             device_missing: self.device_missing.as_deref(),
             selected_id: self.settings.output_device_id.as_deref(),
+            exclusive: self.exclusive,
         };
         let actions = crate::ui::draw_main(ui, &mut self.ui, &view);
         for a in actions {

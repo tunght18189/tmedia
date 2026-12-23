@@ -6,7 +6,9 @@
 //!
 //! Driver nhận định dạng không có nghĩa DAC hiểu DoP ở tần số đó.
 
-use tmedia::engine::output;
+use std::collections::BTreeSet;
+
+use tmedia::engine::output::{self, OutputError};
 use wasapi::{AudioClient, DeviceEnumerator, SampleType, ShareMode, WasapiError, WaveFormat};
 
 const CHANNELS: usize = 2;
@@ -20,7 +22,6 @@ const FORMATS: [(&str, usize, usize); 4] = [
     ("24 trong 32", 32, 24),
     ("32", 32, 32),
 ];
-const AUDCLNT_E_UNSUPPORTED_FORMAT: u32 = 0x8889_0008;
 
 fn list() {
     match output::list_devices() {
@@ -35,8 +36,13 @@ fn list() {
     }
 }
 
-/// Một ô của bảng. Lỗi khác "không hỗ trợ định dạng" được ghi vào `errors`.
-fn query(client: &AudioClient, fmt: &WaveFormat, errors: &mut Vec<String>) -> String {
+/// Một ô của bảng. Mã từ chối ghi vào `codes`, lỗi khác ghi vào `errors`.
+fn query(
+    client: &AudioClient,
+    fmt: &WaveFormat,
+    codes: &mut BTreeSet<u32>,
+    errors: &mut BTreeSet<String>,
+) -> String {
     if let Ok(found) = client.is_supported_exclusive_with_quirks(fmt) {
         return if found.as_waveformatex_ref().cbSize == 0 {
             "có (EX)".into()
@@ -49,14 +55,28 @@ fn query(client: &AudioClient, fmt: &WaveFormat, errors: &mut Vec<String>) -> St
     // Hàm trên gộp mọi lỗi thành UnsupportedFormat. Hỏi lại một lần để biết lý do thật,
     // ví dụ thiết bị đang bị chiếm hoặc Windows cấm chế độ Exclusive.
     match client.is_supported(fmt, ShareMode::Exclusive) {
-        Err(WasapiError::Windows(e)) if e.code().0 as u32 == AUDCLNT_E_UNSUPPORTED_FORMAT => {
-            "-".into()
+        Err(WasapiError::Windows(e)) => {
+            let e = OutputError::from_format_hresult(
+                e.code().0 as u32,
+                e.message().to_string(),
+                fmt.get_samplespersec(),
+                fmt.get_nchannels(),
+            );
+            let cell = match &e {
+                OutputError::FormatRejected { code, .. } => {
+                    codes.insert(*code);
+                    return "-".into();
+                }
+                OutputError::Busy => "bận",
+                OutputError::ExclusiveNotAllowed => "bị cấm",
+                OutputError::DeviceLost => "đã rút",
+                _ => "LỖI",
+            };
+            errors.insert(e.to_string());
+            cell.into()
         }
         Err(e) => {
-            let e = e.to_string();
-            if !errors.contains(&e) {
-                errors.push(e);
-            }
+            errors.insert(e.to_string());
             "LỖI".into()
         }
         Ok(_) => "không ổn định".into(),
@@ -89,18 +109,22 @@ fn probe(index: usize) -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("\n{}{}", "-".repeat(8), "-+--------------".repeat(4));
 
-    let mut errors = Vec::new();
+    let mut codes = BTreeSet::new();
+    let mut errors = BTreeSet::new();
     for rate in RATES {
         print!("{rate:>8}");
         for (_, store, valid) in FORMATS {
             let fmt = WaveFormat::new(store, valid, SampleType::Int, rate, CHANNELS, None);
-            print!(" | {:^13}", query(&client, &fmt, &mut errors));
+            print!(" | {:^13}", query(&client, &fmt, &mut codes, &mut errors));
         }
         println!();
     }
     println!(
         "\n\"-\": không nhận. (EX): chỉ nhận khi khai kiểu WAVEFORMATEX. (mask): chỉ nhận với mask kênh khác."
     );
+    for c in codes {
+        println!("Mã từ chối gặp phải: 0x{c:08X}");
+    }
     for e in errors {
         println!("LỖI: {e}");
     }

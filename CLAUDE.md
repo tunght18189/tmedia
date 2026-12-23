@@ -17,11 +17,11 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 - `src/engine/convert.rs`: đổi mẫu int <-> f32 (24 bit quay vòng chính xác)
 - `src/engine/dsd2pcm.rs`: `Dsd2PcmSource` bọc nguồn DSD, FIR một tầng, ra 88,2/96 kHz, không trễ, giữ mức gốc (không cộng 6 dB)
 - `src/engine/dop.rs`: đóng gói DSD over PCM
-- `src/engine/output/`: trait `Output` (dùng qua `Box<dyn Output>`), `OutputShared` (chỉ atomic), `fill.rs` (lấp buffer thuần: volume/ramp, pause, chờ dữ liệu 100 ms, underrun, eof/drained, flush/ack), `wasapi_out.rs` (Shared; sau này Exclusive, DoP, ASIO)
+- `src/engine/output/`: trait `Output` (dùng qua `Box<dyn Output>`), `OutputShared` (chỉ atomic), `fill.rs` (lấp buffer thuần: volume/ramp, pause, chờ dữ liệu 100 ms, underrun, eof/drained, flush/ack), `encode.rs` (f32 sang byte, thuần), `wasapi_out.rs` (Shared và Exclusive; sau này DoP, ASIO)
 - `src/engine/player/`: `core.rs` (máy trạng thái thuần), `worker.rs` (luồng decode), `position.rs` (tính vị trí/seek), `mod.rs` (`Player`, `Command`, `PlayerStatus`, `Backends` để test bằng bản giả); sau này hàng đợi, gapless
 - `src/library/`: quét thư mục, SQLite, playlist
 - `src/ui/`: giao diện egui, không chứa logic âm thanh; `draw_main` trả `UiAction`, app gửi lệnh sau khi vẽ. `devices.rs`: liệt kê thiết bị ở luồng nền, đối chiếu ID rồi tên
-- `examples/decode_check.rs` (giải mã thử file), `examples/output_check.rs` (liệt kê thiết bị, phát sin thử kênh/pause/flush/drained)
+- `examples/decode_check.rs` (giải mã thử file), `examples/output_check.rs` (liệt kê thiết bị, phát sin thử kênh/pause/flush/drained, thêm `exclusive`), `examples/device_probe.rs` (hỏi định dạng Exclusive, không phát tiếng)
 - `src/app.rs` (vòng đời cửa sổ), `src/paths.rs` (portable/APPDATA/TEMP), `src/crash.rs`, `src/settings.rs`
 
 ## Lệnh
@@ -60,6 +60,9 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 - Tech stack: khung đã dựng (xem trên).
 - Đã hoàn thành: giai đoạn 0 (khung, CI, build Windows); giai đoạn 1 (phát PCM qua WASAPI Shared: play/pause/stop/seek/volume, chọn thiết bị, rút thiết bị thì tạm dừng, mở file qua dòng lệnh/hộp thoại/kéo thả). Đã nghe thử đạt trên HiBy FC4 (44.1/48/96 kHz, rút thiết bị); giai đoạn 2 (DSD sang PCM). Đã đo và nghe thử đạt ba file DSF DSD128 thật trên HiBy FC4. Đã merge vào main.
 - Chưa thử bằng file thật: DSD64, DSD256 trở lên, .dff, file nhiều kênh.
-- Đang làm dở: chưa có. Kế tiếp: giai đoạn 3 (Exclusive, DoP). DoP cần nguồn `Block::Dsd` trực tiếp từ `DsfSource`/`DffSource`, không qua `open()`; worker vẫn từ chối `StreamKind::Dsd`.
+- Đang làm dở: giai đoạn 3 trên `feat/exclusive`, chia 3 lát, dừng chờ người dùng sau mỗi lát (được push nhánh này sau mỗi lát, không push main). Lát 1 (Exclusive PCM) đã viết xong, chưa nghe thử. Kế tiếp: lát 2 (DoP), lát 3 (cài đặt theo thiết bị, nút "Thử DoP").
+- Exclusive: thử 32 bit, 24 trong 32, 24 gói 3 byte, 16; chỉ `FormatRejected` (gồm E_INVALIDARG) mới sang Shared, bận/bị cấm/đã rút thì báo lỗi; bận thử lại 5 lần cách 100 ms; mono nhân đôi thành 2 kênh; "mặc định của Windows" luôn Shared. "bit-perfect" không tính các đoạn ramp 5 ms. Ô Exclusive trong giao diện là tạm, chưa lưu.
+- Lát 3 phải có: DoP bật thì gain cố định 1.0 trên thiết bị đó cho mọi bài, khoá thanh trượt, không lưu đè giá trị cũ; sang thiết bị khác phải dùng lại giá trị cũ TRƯỚC mẫu đầu tiên; bật DoP thì dừng phát, chờ người dùng bấm Phát. Nút thử hỏi "Tiếng sin sạch, KHÔNG có tiếng xì?", gợi ý xem đèn/màn hình DAC.
+- DoP cần nguồn `Block::Dsd` trực tiếp từ `DsfSource`/`DffSource`, không qua `open()`; worker vẫn từ chối `StreamKind::Dsd`.
 - Ghi chú cho giai đoạn sau: hợp đồng DoP đã ghi ở doc comment `WireFormat::Dop`; ring chở f32 (chính xác với nguồn <= 24 bit và DoP 24 bit); số underrun ở dòng định dạng là tạm thời.
 - Lỗi tồn đọng và hướng đã thử: chưa có.
