@@ -47,6 +47,7 @@ jobs:
           New-Item -ItemType Directory -Force "$p/TMedia-data" | Out-Null
           Copy-Item target/release/TMedia.exe "$p/TMedia.exe"
           Copy-Item README.md "$p/README.md"
+          Copy-Item THIRD-PARTY-LICENSES.txt "$p/THIRD-PARTY-LICENSES.txt"
           Set-Content -Path "$p/portable.txt" -Value "TMedia chạy chế độ portable: dữ liệu nằm trong TMedia-data." -Encoding utf8
           Compress-Archive -Path "$p/*" -DestinationPath dist/TMedia-Portable.zip -Force
           Remove-Item -Recurse -Force $p
@@ -100,7 +101,7 @@ jobs:
 
       - name: Release
         if: steps.rel.outputs.release == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.rel.outputs.tag }}
           target_commitish: ${{ github.sha }}
