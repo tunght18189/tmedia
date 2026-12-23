@@ -56,6 +56,23 @@ pub struct OutputConfig {
     pub dop_max: Option<u32>,
 }
 
+impl OutputConfig {
+    /// DoP bật: app không chỉnh âm lượng trên thiết bị này cho bất kỳ bài nào, để đổi qua lại
+    /// giữa PCM và DoP không làm âm lượng nhảy vọt.
+    pub fn locks_gain(&self) -> bool {
+        self.dop_max.is_some()
+    }
+
+    /// Bỏ những gì không có hiệu lực: "mặc định của Windows" luôn là Shared, DoP cần Exclusive.
+    pub fn effective(self, device_id: Option<&str>) -> Self {
+        if device_id.is_none() || !self.exclusive {
+            Self::default()
+        } else {
+            self
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Open {
@@ -68,9 +85,10 @@ pub enum Command {
     Stop,
     /// Seek tới giây thứ `secs` (kẹp trong độ dài bài).
     Seek(f64),
-    /// Âm lượng tuyến tính 0..=1.
+    /// Âm lượng tuyến tính 0..=1. Khi DoP bật thì chỉ được nhớ, chưa áp dụng.
     SetVolume(f32),
     /// Đổi thiết bị và cấu hình của nó cùng lúc, để cấu hình cũ không áp lên thiết bị mới.
+    /// Cấu hình đổi, hoặc thiết bị mới bật DoP: dừng tại chỗ và chờ [`Command::Play`].
     SetOutput {
         /// `None`: thiết bị mặc định của Windows.
         device_id: Option<String>,
@@ -110,7 +128,10 @@ pub struct PlayerStatus {
     pub underruns: u64,
     /// Tổng số lần luồng output Exclusive thức dậy trễ, cộng như `underruns`.
     pub late_wakes: u64,
+    /// Hệ số khuếch đại đang áp dụng (1.0 khi DoP bật cho thiết bị).
     pub volume: f32,
+    /// Đang chờ người dùng bấm Phát sau khi đổi cấu hình đầu ra: mở bài mới cũng không tự phát.
+    pub awaiting_play: bool,
 }
 
 /// Mẫu của nguồn tới thiết bị đúng từng bit (ngoài các đoạn ramp 5 ms khi mở, seek, pause).
@@ -158,7 +179,13 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(backends: Backends, volume: f32, device_id: Option<String>) -> Self {
+    /// `config` là cấu hình đã lưu của `device_id`. DoP đang bật thì bài đầu tiên không tự phát.
+    pub fn new(
+        backends: Backends,
+        volume: f32,
+        device_id: Option<String>,
+        config: OutputConfig,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(PlayerStatus {
             volume,
@@ -168,7 +195,7 @@ impl Player {
         let st = status.clone();
         let thread = thread::Builder::new()
             .name("tmedia-decode".into())
-            .spawn(move || worker::Worker::new(backends, rx, st, volume, device_id).run())
+            .spawn(move || worker::Worker::new(backends, rx, st, volume, device_id, config).run())
             .ok();
         if thread.is_none() {
             lock(&status).error = Some(PlayerError::OutputFailed(

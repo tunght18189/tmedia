@@ -18,9 +18,6 @@ use tmedia::engine::player::{Backends, Command, OutputConfig, PlayState, Player}
 use tmedia::ui::format_line;
 
 const TONE_SECS: f64 = 4.0;
-/// Âm lượng khi lỡ phải phát PCM thay cho DoP (example dừng ngay khi thấy).
-const PCM_VOLUME: f32 = 0.05;
-
 /// Chỉ trả true khi người dùng gõ đúng `word`. Hết đầu vào cũng là không.
 fn confirm(prompt: &str, word: &str) -> bool {
     print!("{prompt}\nGõ \"{word}\" rồi Enter để tiếp tục, gõ khác để thôi: ");
@@ -86,18 +83,17 @@ fn watch(p: &Player, what: &str, secs: f64, playing: bool) -> bool {
 }
 
 fn play_file(dev: &DeviceInfo, path: PathBuf, mult: u32) {
-    let p = Player::new(Backends::real(), PCM_VOLUME, None);
-    p.send(Command::SetOutput {
-        device_id: Some(dev.id.clone()),
-        config: OutputConfig {
-            exclusive: true,
-            dop_max: Some(mult),
-        },
-    });
+    let config = OutputConfig {
+        exclusive: true,
+        dop_max: Some(mult),
+    };
+    let p = Player::new(Backends::real(), 1.0, Some(dev.id.clone()), config);
     p.send(Command::Open {
         path,
-        autoplay: true,
+        autoplay: false,
     });
+    // DoP bật thì không tự phát; người dùng đã gõ xác nhận.
+    p.send(Command::Play);
     let steps = |p: &Player| -> bool {
         if !watch(p, "Phát từ đầu 8 s", 8.0, true) {
             return false;

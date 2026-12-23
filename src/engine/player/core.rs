@@ -57,6 +57,8 @@ pub enum Event {
     /// Seek tới frame (đã kẹp theo độ dài bài).
     Seek(u64),
     DeviceChanged,
+    /// Cấu hình đầu ra đổi (Exclusive, DoP): trả thiết bị, giữ vị trí, chờ người dùng bấm Phát.
+    OutputHeld,
     /// Output báo đã phát hết mẫu cuối.
     Drained,
     OutputLost,
@@ -156,6 +158,13 @@ impl PlayerCore {
                 ],
                 Stopped => vec![],
             },
+            Event::OutputHeld => {
+                if self.state == Stopped {
+                    return vec![];
+                }
+                self.state = Paused;
+                vec![F::ReleaseOutput]
+            }
             Event::Drained => {
                 if self.state == Playing {
                     self.state = Stopped;

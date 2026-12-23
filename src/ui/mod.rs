@@ -9,8 +9,10 @@ use crate::engine::decode::{StreamInfo, StreamKind, dsd_multiple};
 use crate::engine::output::{DeviceInfo, ShareMode};
 use crate::engine::player::position::{format_time, fraction_of};
 use crate::engine::player::{Command, PlayState, PlayerStatus};
+use crate::settings::{DOP_LEVELS, DeviceProfile};
 
 pub mod devices;
+pub mod dop_dialog;
 
 /// Việc UI muốn app làm.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +24,12 @@ pub enum UiAction {
     SelectDevice(Option<DeviceInfo>),
     /// Bật/tắt WASAPI Exclusive cho thiết bị đang chọn.
     Exclusive(bool),
+    /// Bật/tắt DoP cho thiết bị đang chọn.
+    Dop(bool),
+    /// Mức DSD tối đa qua DoP (64, 128, 256).
+    DopMax(u32),
+    /// Mở hộp "Thử DoP".
+    TestDop,
     /// Vị trí thanh âm lượng mới (0..=1, chưa qua đường cong).
     Volume(f32),
 }
@@ -159,6 +167,23 @@ pub fn format_line(s: &PlayerStatus) -> String {
     line
 }
 
+/// Lời nhắc khi player đang chờ người dùng bấm Phát sau khi đổi cấu hình đầu ra.
+pub fn hold_notice(s: &PlayerStatus) -> Option<&'static str> {
+    if !s.awaiting_play {
+        None
+    } else if s.config.locks_gain() {
+        Some(
+            "DoP đang bật: app phát ở mức tối đa cho mọi bài và không giảm được âm lượng. \
+             Vặn nhỏ DAC/ampli rồi bấm Phát.",
+        )
+    } else {
+        Some(
+            "Đã đổi chế độ đầu ra: âm lượng có thể khác hẳn. \
+             Kiểm tra âm lượng app và DAC/ampli rồi bấm Phát.",
+        )
+    }
+}
+
 /// Trạng thái riêng của giao diện giữa các khung hình.
 #[derive(Debug)]
 pub struct UiState {
@@ -186,7 +211,8 @@ pub struct UiView<'a> {
     pub device_missing: Option<&'a str>,
     /// ID đang chọn (`None` = mặc định).
     pub selected_id: Option<&'a str>,
-    pub exclusive: bool,
+    /// Cấu hình đã lưu của thiết bị đang chọn.
+    pub profile: DeviceProfile,
 }
 
 /// Màn hình chính.
@@ -220,6 +246,9 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         }
         if let Some(e) = &s.error {
             ui.colored_label(warn, e.to_string());
+        }
+        if let Some(t) = hold_notice(s) {
+            ui.colored_label(warn, t);
         }
         ui.add_space(6.0);
 
@@ -277,8 +306,17 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         ui.horizontal(|ui| {
             ui.label("Âm lượng");
             ui.spacing_mut().slider_width = 200.0;
-            let mut vol = state.volume;
-            let resp = ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false));
+            // DoP bật: khoá ở mức tối đa cho mọi bài, không đụng tới giá trị đã lưu.
+            let locked = s.config.locks_gain();
+            let mut vol = if locked { 1.0 } else { state.volume };
+            let resp = ui.add_enabled(
+                !locked,
+                egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false),
+            );
+            if locked {
+                ui.label("Chỉnh âm lượng trên DAC");
+                return;
+            }
             ui.label(format!("{:.0}%", vol * 100.0));
             if resp.changed() {
                 state.volume = vol;
@@ -331,23 +369,68 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
                 ui.spinner();
             }
         });
-        // Tạm thời: chưa lưu, mỗi lần chọn thiết bị lại tắt. Cài đặt theo thiết bị ở lát 3.
-        ui.horizontal(|ui| {
-            let mut on = view.exclusive;
-            let can = view.selected_id.is_some() && view.device_missing.is_none();
-            let resp = ui
-                .add_enabled(can, egui::Checkbox::new(&mut on, "WASAPI Exclusive"))
-                .on_disabled_hover_text("Chọn đích danh một thiết bị để dùng Exclusive");
-            if resp.changed() {
-                actions.push(UiAction::Exclusive(on));
-            }
-        });
+        let can = view.selected_id.is_some() && view.device_missing.is_none();
+        draw_output_options(ui, &view.profile, can, &mut actions);
         ui.add_space(8.0);
         ui.small(format_line(s));
         ui.add_space(12.0);
         ui.weak("Space: phát/tạm dừng · Kéo thả file vào cửa sổ để phát");
     });
     actions
+}
+
+/// Exclusive và DoP của thiết bị đang chọn. `can` = false khi dùng "mặc định của Windows" hoặc
+/// thiết bị chưa kết nối.
+fn draw_output_options(
+    ui: &mut egui::Ui,
+    p: &DeviceProfile,
+    can: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    const PICK: &str = "Chọn đích danh một thiết bị để dùng";
+    ui.horizontal_wrapped(|ui| {
+        let mut on = p.exclusive;
+        let resp = ui
+            .add_enabled(can, egui::Checkbox::new(&mut on, "WASAPI Exclusive"))
+            .on_disabled_hover_text(PICK);
+        if resp.changed() {
+            actions.push(UiAction::Exclusive(on));
+        }
+        ui.weak("Ứng dụng khác sẽ mất tiếng khi đang phát; trình duyệt có thể phải tải lại trang");
+    });
+    ui.horizontal_wrapped(|ui| {
+        let allowed = p.dop_allowed();
+        let mut on = p.dop && allowed;
+        let resp = ui
+            .add_enabled(can && allowed, egui::Checkbox::new(&mut on, "DoP tới"))
+            .on_disabled_hover_text(if can {
+                "Thử DoP ở mức này trước"
+            } else {
+                PICK
+            });
+        if resp.changed() {
+            actions.push(UiAction::Dop(on));
+        }
+        ui.add_enabled_ui(can, |ui| {
+            egui::ComboBox::from_id_salt("dop-max")
+                .width(80.0)
+                .selected_text(format!("DSD{}", p.dop_max))
+                .show_ui(ui, |ui| {
+                    for level in DOP_LEVELS {
+                        let sel = level == p.dop_max;
+                        if ui.selectable_label(sel, format!("DSD{level}")).clicked() && !sel {
+                            actions.push(UiAction::DopMax(level));
+                        }
+                    }
+                });
+            if ui.button("Thử DoP…").clicked() {
+                actions.push(UiAction::TestDop);
+            }
+        });
+        if can && !allowed {
+            ui.weak(format!("DSD{} chưa được thử trên thiết bị này", p.dop_max));
+        }
+    });
 }
 
 #[cfg(test)]
@@ -447,6 +530,48 @@ mod tests {
             });
             let l = format_line(&s);
             assert!(l.starts_with(want), "{l}");
+        }
+    }
+
+    #[test]
+    fn hold_notice_matches_config() {
+        let mut s = PlayerStatus::default();
+        assert_eq!(hold_notice(&s), None);
+        s.awaiting_play = true;
+        assert!(hold_notice(&s).is_some_and(|t| t.starts_with("Đã đổi chế độ")));
+        s.config.exclusive = true;
+        s.config.dop_max = Some(64);
+        assert!(hold_notice(&s).is_some_and(|t| t.contains("mức tối đa")));
+    }
+
+    #[test]
+    fn main_screen_draws_in_every_output_state() {
+        let ctx = egui::Context::default();
+        for (selected, dop) in [(None, false), (Some("dac"), false), (Some("dac"), true)] {
+            let mut profile = DeviceProfile::default();
+            profile.confirm(64);
+            profile.set_dop(dop);
+            let status = PlayerStatus {
+                config: profile.config(),
+                awaiting_play: dop,
+                ..Default::default()
+            };
+            let mut state = UiState::new(0.3);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let view = UiView {
+                    status: &status,
+                    devices: &[],
+                    devices_loading: false,
+                    device_list_error: None,
+                    device_missing: None,
+                    selected_id: selected,
+                    profile: profile.clone(),
+                };
+                assert_eq!(draw_main(ui, &mut state, &view), []);
+            });
+            out.textures_delta.clear();
+            assert!(!out.shapes.is_empty());
+            assert_eq!(state.volume, 0.3, "khoá không đổi giá trị thanh trượt");
         }
     }
 

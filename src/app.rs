@@ -2,22 +2,57 @@
 //! Không chứa logic âm thanh; mọi việc với engine đi qua `Player::send`.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
 
-use crate::engine::output::DeviceInfo;
+use crate::engine::dop_test::play_tone;
+use crate::engine::output::{self, DeviceInfo};
 use crate::engine::player::{Backends, Command, OutputConfig, PlayState, Player, PlayerError};
-use crate::settings::Settings;
+use crate::settings::{DeviceProfile, Settings};
 use crate::ui::devices::{DeviceLoader, DeviceSel, resolve};
+use crate::ui::dop_dialog::{self, DopDialogAction, DopTest};
 use crate::ui::{UiAction, UiState, UiView, slider_to_gain};
 
 /// Đuôi file mở được ở giai đoạn 1.
 const AUDIO_EXTS: &[&str] = &[
     "flac", "mp3", "wav", "m4a", "mp4", "aac", "ogg", "oga", "dsf", "dff",
 ];
+
+/// Độ dài sin của hộp "Thử DoP".
+const TONE_SECS: f64 = 4.0;
+
+/// Sin đang phát ở luồng riêng. Bỏ đi thì dừng sin và chờ thiết bị được trả.
+struct ToneJob {
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<Result<(), String>>,
+}
+
+impl ToneJob {
+    fn spawn(device_id: String, dsd_rate: u32) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        thread::Builder::new()
+            .name("tmedia-dop-test".into())
+            .spawn(move || {
+                let r = play_tone(output::open, device_id, dsd_rate, TONE_SECS, &flag);
+                let _ = tx.send(r.map(|_| ()).map_err(|e| e.to_string()));
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self { cancel, rx })
+    }
+}
+
+impl Drop for ToneJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        let _ = self.rx.recv_timeout(Duration::from_secs(1));
+    }
+}
 
 pub struct TMediaApp {
     settings: Settings,
@@ -34,16 +69,23 @@ pub struct TMediaApp {
     devices_ready: bool,
     dialog: Option<mpsc::Receiver<Option<PathBuf>>>,
     was_device_lost: bool,
-    /// Exclusive cho thiết bị đang chọn. Chưa lưu; đổi thiết bị thì tắt.
-    exclusive: bool,
+    /// Thiết bị và cấu hình đã gửi player lần gần nhất.
+    sent: (Option<String>, OutputConfig),
+    dop_test: Option<DopTest>,
+    tone: Option<ToneJob>,
 }
 
 impl TMediaApp {
     fn new(settings: Settings, settings_path: PathBuf, initial_file: Option<PathBuf>) -> Self {
+        let device_id = settings.output_device_id.clone();
+        let config = device_id
+            .as_deref()
+            .map_or(OutputConfig::default(), |id| settings.profile(id).config());
         let player = Player::new(
             Backends::real(),
             slider_to_gain(settings.volume),
-            settings.output_device_id.clone(),
+            device_id.clone(),
+            config,
         );
         let mut loader = DeviceLoader::default();
         loader.refresh();
@@ -60,7 +102,9 @@ impl TMediaApp {
             devices_ready: false,
             dialog: None,
             was_device_lost: false,
-            exclusive: false,
+            sent: (device_id, config),
+            dop_test: None,
+            tone: None,
         }
     }
 
@@ -68,32 +112,100 @@ impl TMediaApp {
         let _ = self.settings.save(&self.settings_path);
     }
 
-    fn send_output(&self, device_id: Option<String>) {
-        self.player.send(Command::SetOutput {
-            device_id,
-            config: OutputConfig {
-                exclusive: self.exclusive,
-                dop_max: None,
-            },
-        });
+    fn profile(&self) -> DeviceProfile {
+        self.settings
+            .output_device_id
+            .as_deref()
+            .map(|id| self.settings.profile(id))
+            .unwrap_or_default()
+    }
+
+    /// Gửi thiết bị đang chọn cùng cấu hình của nó, chỉ khi khác lần gửi trước.
+    fn sync_output(&mut self) {
+        let next = (
+            self.settings.output_device_id.clone(),
+            self.profile().config(),
+        );
+        if next != self.sent {
+            self.sent = next.clone();
+            self.player.send(Command::SetOutput {
+                device_id: next.0,
+                config: next.1,
+            });
+        }
+    }
+
+    /// Sửa hồ sơ của thiết bị đang chọn, lưu, rồi áp dụng.
+    fn edit_profile(&mut self, f: impl FnOnce(&mut DeviceProfile)) {
+        let Some(id) = self.settings.output_device_id.clone() else {
+            return;
+        };
+        let name = self.settings.output_device_name.clone().unwrap_or_default();
+        self.settings.edit_profile(&id, &name, f);
+        self.save_settings();
+        self.sync_output();
+    }
+
+    fn dop_dialog(&mut self, ctx: &egui::Context, player_idle: bool) {
+        let Some(test) = &mut self.dop_test else {
+            return;
+        };
+        if player_idle && test.released() {
+            match ToneJob::spawn(test.device.id.clone(), test.dsd_rate()) {
+                Ok(job) => self.tone = Some(job),
+                Err(e) => test.finished(Err(e)),
+            }
+        }
+        if let Some(job) = &self.tone {
+            let result = match job.rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("luồng phát thử dừng bất ngờ".into()))
+                }
+            };
+            if let Some(r) = result {
+                self.tone = None;
+                test.finished(r);
+            }
+        }
+        let level = test.level;
+        match dop_dialog::draw(ctx, test) {
+            None => {}
+            Some(DopDialogAction::Start) => {
+                test.start();
+                self.player.send(Command::Stop);
+            }
+            Some(DopDialogAction::CancelTone) => {
+                test.cancel();
+                if let Some(job) = &self.tone {
+                    job.cancel.store(true, Ordering::Release);
+                }
+            }
+            Some(DopDialogAction::Confirmed) => {
+                self.dop_test = None;
+                self.edit_profile(|p| p.confirm(level));
+            }
+            Some(DopDialogAction::Rejected) => {
+                self.dop_test = None;
+                self.edit_profile(|p| p.reject(level));
+            }
+            Some(DopDialogAction::Close) => self.dop_test = None,
+        }
     }
 
     fn open_file(&mut self, path: PathBuf) {
         if self.devices_ready {
             self.player.send(Command::Open {
                 path,
-                autoplay: self.device_missing.is_none(),
+                autoplay: self.device_missing.is_none() && self.dop_test.is_none(),
             });
         } else {
             self.pending_open = Some(path);
         }
     }
 
-    fn on_devices(
-        &mut self,
-        result: Result<Vec<DeviceInfo>, String>,
-        player_device: Option<String>,
-    ) {
+    fn on_devices(&mut self, result: Result<Vec<DeviceInfo>, String>) {
         match result {
             Ok(list) => {
                 self.devices = list;
@@ -105,21 +217,23 @@ impl TMediaApp {
                 ) {
                     DeviceSel::Default => {
                         self.device_missing = None;
-                        if player_device.is_some() {
-                            self.exclusive = false;
-                            self.send_output(None);
-                        }
+                        self.sync_output();
                     }
                     DeviceSel::Id(id) => {
                         self.device_missing = None;
+                        let mut changed = false;
+                        if let Some(d) = self.devices.iter().find(|d| d.id == id) {
+                            changed = self.settings.adopt_profile(d, &self.devices);
+                        }
                         if self.settings.output_device_id.as_deref() != Some(id.as_str()) {
                             // Tìm lại theo tên: ID đã đổi, lưu ID mới.
-                            self.settings.output_device_id = Some(id.clone());
+                            self.settings.output_device_id = Some(id);
+                            changed = true;
+                        }
+                        if changed {
                             self.save_settings();
                         }
-                        if player_device.as_deref() != Some(id.as_str()) {
-                            self.send_output(Some(id));
-                        }
+                        self.sync_output();
                     }
                     DeviceSel::Missing { name } => self.device_missing = Some(name),
                 }
@@ -158,17 +272,23 @@ impl TMediaApp {
             }
             UiAction::RefreshDevices => self.loader.refresh(),
             UiAction::SelectDevice(dev) => {
-                let id = dev.as_ref().map(|d| d.id.clone());
-                self.settings.output_device_id = id.clone();
+                if let Some(d) = &dev {
+                    self.settings.adopt_profile(d, &self.devices);
+                }
+                self.settings.output_device_id = dev.as_ref().map(|d| d.id.clone());
                 self.settings.output_device_name = dev.map(|d| d.name);
                 self.device_missing = None;
                 self.save_settings();
-                self.exclusive = false;
-                self.send_output(id);
+                self.sync_output();
             }
-            UiAction::Exclusive(on) => {
-                self.exclusive = on;
-                self.send_output(self.settings.output_device_id.clone());
+            UiAction::Exclusive(on) => self.edit_profile(|p| p.set_exclusive(on)),
+            UiAction::Dop(on) => self.edit_profile(|p| p.set_dop(on)),
+            UiAction::DopMax(level) => self.edit_profile(|p| p.set_dop_max(level)),
+            UiAction::TestDop => {
+                let id = self.settings.output_device_id.as_deref();
+                if let Some(d) = self.devices.iter().find(|d| Some(d.id.as_str()) == id) {
+                    self.dop_test = Some(DopTest::new(d.clone(), self.profile().dop_max));
+                }
             }
             UiAction::Volume(v) => {
                 self.settings.volume = v;
@@ -196,13 +316,17 @@ impl eframe::App for TMediaApp {
         if !ctx.text_edit_focused()
             && ctx.input_mut(|i| crate::ui::take_space_press(&mut i.events))
             && self.device_missing.is_none()
+            && self.dop_test.is_none()
         {
             self.player.send(Command::TogglePause);
         }
 
         // Kéo thả file.
         let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
-        if let Some(p) = dropped {
+        // Đang thử DoP thì thiết bị phải để trống cho sin.
+        if let Some(p) = dropped
+            && self.dop_test.is_none()
+        {
             self.open_file(p);
         }
 
@@ -230,7 +354,7 @@ impl eframe::App for TMediaApp {
         self.was_device_lost = lost;
 
         if let Some(r) = self.loader.poll() {
-            self.on_devices(r, status.device_id.clone());
+            self.on_devices(r);
         }
 
         let view = UiView {
@@ -240,16 +364,20 @@ impl eframe::App for TMediaApp {
             device_list_error: self.device_list_error.as_deref(),
             device_missing: self.device_missing.as_deref(),
             selected_id: self.settings.output_device_id.as_deref(),
-            exclusive: self.exclusive,
+            profile: self.profile(),
         };
         let actions = crate::ui::draw_main(ui, &mut self.ui, &view);
         for a in actions {
             self.handle(a);
         }
 
+        let idle = status.state == PlayState::Stopped && status.negotiated.is_none();
+        self.dop_dialog(&ctx, idle);
+
         let busy = status.state == PlayState::Playing
             || self.loader.is_loading()
             || self.dialog.is_some()
+            || self.dop_test.is_some()
             || self.pending_open.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 250 }));
     }

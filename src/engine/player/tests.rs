@@ -45,7 +45,8 @@ fn wait_for(p: &Player, what: &str, cond: impl Fn(&PlayerStatus) -> bool) -> Pla
 
 fn new_player() -> (Player, Arc<FakeCtl>) {
     let ctl = Arc::new(FakeCtl::default());
-    (Player::new(fakes::backends(&ctl), 1.0, None), ctl)
+    let p = Player::new(fakes::backends(&ctl), 1.0, None, OutputConfig::default());
+    (p, ctl)
 }
 
 fn open(p: &Player, name: &str, autoplay: bool) {
@@ -453,11 +454,13 @@ fn random_commands_never_hang() {
         ctl.stall.store(false, Ordering::SeqCst);
         // Player vẫn phản hồi sau chuỗi lệnh.
         p.send(Command::Stop);
+        p.send(set_output(None, false));
         p.send(Command::SetVolume(0.42));
         wait_for(&p, "còn phản hồi", |s| {
             s.state == PlayState::Stopped && s.volume == 0.42
         });
         open(&p, "a.flac", true);
+        p.send(Command::Play);
         playing_past(&p, 100);
         drop(p);
         assert_eq!(ctl.alive.load(Ordering::SeqCst), 0);
@@ -524,6 +527,7 @@ fn exclusive_plays_and_stop_releases_the_device() {
         let (p, ctl) = new_player();
         p.send(set_output(Some("dac"), true));
         open(&p, "a.flac", true);
+        p.send(Command::Play);
         let s = playing_past(&p, 1000);
         assert_eq!(mode_of(&s), Some(ShareMode::Exclusive));
         assert!(s.bit_perfect());
@@ -555,13 +559,15 @@ fn rejected_format_falls_back_to_shared_at_same_position() {
         wait_for(&p, "pause", |s| s.state == PlayState::Paused);
         let pos = settled(&p);
         p.send(set_output(Some("man-hinh"), true));
+        let s = wait_for(&p, "chờ bấm Phát", |s| s.awaiting_play);
+        assert_eq!((s.state, s.position_frames), (PlayState::Paused, pos));
+        p.send(Command::Play);
         let s = wait_for(&p, "chuyển sang Shared", |s| s.fallback.is_some());
         assert_eq!(mode_of(&s), Some(ShareMode::Shared));
-        assert_eq!(s.position_frames, pos);
-        assert_eq!((s.state, &s.error), (PlayState::Paused, &None));
+        assert!(s.position_frames >= pos && s.position_frames < pos + u64::from(RATE));
+        assert_eq!((s.state, &s.error), (PlayState::Playing, &None));
         assert!(!s.bit_perfect());
         assert!(s.fallback.expect("lý do").contains("48000 Hz, 2 kênh"));
-        p.send(Command::Play);
         playing_past(&p, pos);
     });
 }
@@ -574,6 +580,7 @@ fn busy_or_forbidden_is_reported_without_falling_back() {
             *ctl.exclusive_error.lock().expect("lock") = Some(err.clone());
             p.send(set_output(Some("dac"), true));
             open(&p, "a.flac", true);
+            p.send(Command::Play);
             let s = wait_for(&p, "báo lỗi", |s| s.error.is_some());
             assert_eq!(s.state, PlayState::Paused);
             assert_eq!(
@@ -599,6 +606,7 @@ fn device_removed_while_opening_is_device_lost() {
         *ctl.exclusive_error.lock().expect("lock") = Some(OutputError::DeviceLost);
         p.send(set_output(Some("dac"), true));
         open(&p, "a.flac", true);
+        p.send(Command::Play);
         let s = wait_for(&p, "báo rút thiết bị", |s| s.error.is_some());
         assert_eq!(s.error, Some(PlayerError::DeviceLost));
         assert_eq!(s.state, PlayState::Paused);
@@ -631,6 +639,7 @@ fn dop_is_used_only_when_allowed() {
             let (p, ctl) = new_player();
             p.send(set_dop(dev, max));
             open(&p, file, true);
+            p.send(Command::Play);
             let s = playing_past(&p, 100);
             assert_eq!(wire_of(&s), Some(want), "{dev:?} {max:?} {file}");
             assert_eq!(s.fallback, None);
@@ -684,6 +693,7 @@ fn busy_dop_is_reported_without_trying_pcm() {
             *ctl.dop_error.lock().expect("lock") = Some(err.clone());
             p.send(set_dop(Some("dac"), Some(64)));
             open(&p, "sacd.dsf", true);
+            p.send(Command::Play);
             let s = wait_for(&p, "báo lỗi", |s| s.error.is_some());
             assert_eq!(
                 s.error,
@@ -701,6 +711,7 @@ fn toggling_dop_while_paused_keeps_position() {
         let (p, ctl) = new_player();
         p.send(set_dop(Some("dac"), Some(64)));
         open(&p, "sacd.dsf", true);
+        p.send(Command::Play);
         playing_past(&p, 1000);
         p.send(Command::Seek(30.0));
         let s = wait_for(&p, "seek", |s| s.position_secs() > 30.0);
@@ -708,12 +719,21 @@ fn toggling_dop_while_paused_keeps_position() {
         p.send(Command::Pause);
         wait_for(&p, "pause", |s| s.state == PlayState::Paused);
         settled(&p);
-        let secs0 = p.status().position_secs();
+        let mut secs0 = p.status().position_secs();
         for (max, want) in [(None, EX_PCM), (Some(64), EX_DOP)] {
             p.send(set_dop(Some("dac"), max));
-            let s = wait_for(&p, "đổi dạng", |s| wire_of(s) == Some(want));
-            assert!((s.position_secs() - secs0).abs() <= 1.0 / f64::from(RATE));
+            let s = wait_for(&p, "chờ bấm Phát", |s| {
+                s.awaiting_play && s.negotiated.is_none()
+            });
             assert_eq!(s.state, PlayState::Paused);
+            assert!((s.position_secs() - secs0).abs() <= 1.0 / f64::from(RATE));
+            p.send(Command::Play);
+            p.send(Command::Pause);
+            let s = wait_for(&p, "đổi dạng", |s| wire_of(s) == Some(want));
+            assert!(s.position_secs() >= secs0 - 1.0 / f64::from(RATE));
+            settled(&p);
+            assert!(p.status().position_secs() < secs0 + 1.0);
+            secs0 = p.status().position_secs();
         }
         drop(p);
         assert!(!ctl.overload.load(Ordering::SeqCst));
@@ -726,6 +746,7 @@ fn dop_track_ends_and_releases_device() {
         let (p, ctl) = new_player();
         p.send(set_dop(Some("dac"), Some(64)));
         open(&p, "sacd-short.dsf", true);
+        p.send(Command::Play);
         wait_for(&p, "phát", |s| s.state == PlayState::Playing);
         wait_for(&p, "hết bài", |s| s.state == PlayState::Stopped);
         assert_eq!(ctl.alive.load(Ordering::SeqCst), 0);
@@ -791,4 +812,168 @@ fn bit_perfect_rules() {
     let mut i2 = i.clone();
     i2.dsd_rate = Some(2_822_400);
     assert!(!is_bit_perfect(&i2, &o, 1.0));
+}
+
+/// Mọi output của thiết bị bật DoP phải thấy gain 1.0, mọi output khác không bao giờ thấy 1.0.
+fn assert_gains(ctl: &FakeCtl, locked: &str) {
+    let gains = ctl.gains.lock().expect("lock");
+    assert!(!gains.is_empty());
+    for (dev, g) in gains.iter() {
+        let is_locked = dev.as_deref() == Some(locked);
+        assert_eq!(*g == 1.0, is_locked, "{dev:?} nhận gain {g}; {gains:?}");
+    }
+}
+
+#[test]
+fn dop_device_is_at_full_gain_and_others_keep_slider_value() {
+    with_timeout(20, || {
+        let (p, ctl) = new_player();
+        p.send(Command::SetVolume(0.2));
+        p.send(set_dop(Some("dac"), Some(64)));
+        // Bài PCM trên thiết bị bật DoP cũng ở gain 1.0.
+        open(&p, "a.flac", true);
+        p.send(Command::Play);
+        assert_eq!(playing_past(&p, 100).volume, 1.0);
+        // Kéo thanh trượt khi đang khoá: chỉ nhớ.
+        p.send(Command::SetVolume(0.3));
+        open(&p, "sacd.dsf", true);
+        assert_eq!(playing_past(&p, 100).volume, 1.0);
+
+        for dev in [Some("loa"), None] {
+            p.send(set_dop(Some("dac"), Some(64)));
+            p.send(Command::Play);
+            wait_for(&p, "DoP", |s| wire_of(s) == Some(EX_DOP));
+            p.send(set_output(dev, false));
+            p.send(Command::Play);
+            let s = wait_for(&p, "đổi thiết bị", |s| wire_of(s) == Some(SH_PCM));
+            assert_eq!(s.volume, 0.3);
+        }
+        drop(p);
+        assert_gains(&ctl, "dac");
+    });
+}
+
+#[test]
+fn rejected_dop_and_exclusive_still_use_locked_gain_only_on_that_device() {
+    with_timeout(20, || {
+        let (p, ctl) = new_player();
+        let rejected = OutputError::FormatRejected {
+            sample_rate: RATE,
+            channels: 2,
+            code: 0x8889_0008,
+        };
+        *ctl.dop_error.lock().expect("lock") = Some(rejected.clone());
+        *ctl.exclusive_error.lock().expect("lock") = Some(rejected);
+        p.send(Command::SetVolume(0.2));
+        p.send(set_dop(Some("dac"), Some(64)));
+        open(&p, "sacd.dsf", true);
+        p.send(Command::Play);
+        let s = playing_past(&p, 100);
+        assert_eq!((wire_of(&s), s.volume), (Some(SH_PCM), 1.0));
+        p.send(set_output(Some("loa"), true));
+        p.send(Command::Play);
+        let s = wait_for(&p, "loa", |s| {
+            s.negotiated.as_ref().is_some_and(|n| n.device_id == "loa")
+        });
+        assert_eq!(s.volume, 0.2);
+        drop(p);
+        assert_gains(&ctl, "dac");
+    });
+}
+
+#[test]
+fn full_gain_never_leaks_under_random_switching() {
+    with_timeout(30, || {
+        let (p, ctl) = new_player();
+        p.send(Command::SetVolume(0.5));
+        let mut seed: u64 = 20_261_224;
+        let mut rnd = |n: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        for _ in 0..400 {
+            p.send(match rnd(9) {
+                0 => set_dop(Some("dac"), Some(64)),
+                1 => set_output(Some("loa"), false),
+                2 => set_output(Some("loa"), true),
+                3 => set_dop(None, Some(64)),
+                4 => Command::SetVolume(rnd(99) as f32 / 100.0),
+                5 => Command::Open {
+                    path: ["a.flac", "sacd.dsf"][rnd(2) as usize].into(),
+                    autoplay: true,
+                },
+                6 => Command::Seek(rnd(50) as f64),
+                _ => Command::Play,
+            });
+            thread::sleep(Duration::from_millis(rnd(6)));
+        }
+        drop(p);
+        assert_gains(&ctl, "dac");
+        assert!(!ctl.overload.load(Ordering::SeqCst));
+        let gains = ctl.gains.lock().expect("lock");
+        assert!(gains.iter().any(|(d, _)| d.as_deref() == Some("dac")));
+        assert!(gains.iter().any(|(d, _)| d.as_deref() == Some("loa")));
+    });
+}
+
+#[test]
+fn changing_exclusive_or_dop_stops_and_waits_for_play() {
+    with_timeout(20, || {
+        let (p, ctl) = new_player();
+        p.send(set_output(Some("dac"), false));
+        open(&p, "a.flac", true);
+        playing_past(&p, 1000);
+        for cmd in [
+            set_output(Some("dac"), true),
+            set_dop(Some("dac"), Some(64)),
+            set_output(Some("dac"), true),
+            set_output(Some("dac"), false),
+        ] {
+            let opened = ctl.opened.load(Ordering::SeqCst);
+            p.send(cmd.clone());
+            let s = wait_for(&p, "chờ bấm Phát", |s| s.awaiting_play);
+            assert_eq!((s.state, s.negotiated), (PlayState::Paused, None));
+            assert!(s.position_frames > 1000, "giữ vị trí");
+            // Mở bài mới cũng không tự phát.
+            open(&p, "a.flac", true);
+            wait_for(&p, "mở bài", |s| s.state == PlayState::Stopped);
+            thread::sleep(Duration::from_millis(60));
+            assert_eq!(p.status().state, PlayState::Stopped);
+            assert_eq!(ctl.opened.load(Ordering::SeqCst), opened, "{cmd:?}");
+            p.send(Command::Play);
+            assert!(!playing_past(&p, 1000).awaiting_play);
+        }
+    });
+}
+
+#[test]
+fn saved_dop_does_not_autoplay_first_file() {
+    with_timeout(10, || {
+        let start = |dop_max| {
+            let ctl = Arc::new(FakeCtl::default());
+            let config = OutputConfig {
+                exclusive: true,
+                dop_max,
+            };
+            let p = Player::new(fakes::backends(&ctl), 0.4, Some("dac".into()), config);
+            open(&p, "a.flac", true);
+            (p, ctl)
+        };
+        let (p, ctl) = start(Some(64));
+        let s = wait_for(&p, "mở bài", |s| s.info.is_some());
+        assert_eq!((s.state, s.awaiting_play), (PlayState::Stopped, true));
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(ctl.opened.load(Ordering::SeqCst), 0);
+        p.send(Command::Play);
+        playing_past(&p, 100);
+        // Đã bấm Phát một lần: bài kế tự phát như thường.
+        open(&p, "sacd.dsf", true);
+        wait_for(&p, "bài kế tự phát", |s| wire_of(s) == Some(EX_DOP));
+
+        // Không bật DoP thì tự phát như trước.
+        let (p, _ctl) = start(None);
+        assert_eq!(playing_past(&p, 100).volume, 0.4);
+    });
 }

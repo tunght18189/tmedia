@@ -89,6 +89,8 @@ pub struct FakeCtl {
     pub fail: AtomicBool,
     pub quit: AtomicBool,
     pub refuse_open: AtomicBool,
+    /// (thiết bị, gain) mà các output đã thấy, bỏ lặp liên tiếp.
+    pub gains: Mutex<Vec<(Option<String>, f32)>>,
     pub last_device: Mutex<Option<Option<String>>>,
     pub source_seeks: Arc<AtomicUsize>,
 }
@@ -147,6 +149,7 @@ fn open_fake_output(
     let stop = Arc::new(AtomicBool::new(false));
     let (c, s) = (ctl.clone(), stop.clone());
     let ch = req.channels;
+    let device = req.device_id.clone();
     let thread = thread::spawn(move || {
         let mut st = FillState::new(ch, req.sample_rate, &shared);
         let mut dop = DopFillState::new(ch, req.sample_rate, &shared);
@@ -166,6 +169,12 @@ fn open_fake_output(
             }
             if c.quit.swap(false, Ordering::SeqCst) {
                 break;
+            }
+            if let Ok(mut g) = c.gains.lock() {
+                let now = (device.clone(), shared.volume());
+                if g.last() != Some(&now) {
+                    g.push(now);
+                }
             }
             if !c.stall.load(Ordering::SeqCst) {
                 match req.wire {

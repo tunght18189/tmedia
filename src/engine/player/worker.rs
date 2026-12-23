@@ -67,9 +67,13 @@ pub(super) struct Worker {
     /// Output hiện tại khác cấu hình người dùng chọn: đang dùng gì và vì sao.
     fallback: Option<String>,
 
+    /// Âm lượng người dùng chọn. Chỉ dùng qua [`Self::gain`].
     volume: f32,
     device_id: Option<String>,
+    /// Luôn là cấu hình có hiệu lực ([`OutputConfig::effective`]) của `device_id`.
     config: OutputConfig,
+    /// Chưa được tự phát: chờ người dùng bấm Phát.
+    awaiting_play: bool,
 }
 
 impl Worker {
@@ -79,7 +83,9 @@ impl Worker {
         status: Arc<Mutex<PlayerStatus>>,
         volume: f32,
         device_id: Option<String>,
+        config: OutputConfig,
     ) -> Self {
+        let config = config.effective(device_id.as_deref());
         Self {
             backends,
             rx,
@@ -101,7 +107,8 @@ impl Worker {
             fallback: None,
             volume: volume.clamp(0.0, 1.0),
             device_id,
-            config: OutputConfig::default(),
+            config,
+            awaiting_play: config.locks_gain(),
         }
     }
 
@@ -162,10 +169,16 @@ impl Worker {
 
     fn command(&mut self, cmd: Command) {
         match cmd {
-            Command::Open { path, autoplay } => self.open(path, autoplay),
-            Command::Play => self.apply(Event::Play),
+            Command::Open { path, autoplay } => self.open(path, autoplay && !self.awaiting_play),
+            Command::Play => {
+                self.play_pressed();
+                self.apply(Event::Play);
+            }
             Command::Pause => self.apply(Event::Pause),
-            Command::TogglePause => self.apply(Event::TogglePause),
+            Command::TogglePause => {
+                self.play_pressed();
+                self.apply(Event::TogglePause);
+            }
             Command::Stop => self.apply(Event::Stop),
             Command::Seek(secs) => {
                 if let Some(info) = self.source.as_ref().map(|s| s.info().clone()) {
@@ -176,15 +189,41 @@ impl Worker {
             Command::SetVolume(v) => {
                 self.volume = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
                 if let Some(slot) = &self.out {
-                    slot.shared.set_volume(self.volume);
+                    slot.shared.set_volume(self.gain());
                 }
             }
             Command::SetOutput { device_id, config } => {
+                let config = config.effective(device_id.as_deref());
+                // Âm lượng có thể nhảy vọt (Exclusive bỏ qua âm lượng Windows, DoP bỏ qua cả
+                // âm lượng app): không tự phát tiếp.
+                let hold = config != self.config || config.locks_gain();
                 self.device_id = device_id;
                 self.config = config;
-                self.apply(Event::DeviceChanged);
+                if hold {
+                    self.awaiting_play = true;
+                    self.apply(Event::OutputHeld);
+                } else {
+                    self.apply(Event::DeviceChanged);
+                }
             }
             Command::Shutdown => {}
+        }
+    }
+
+    /// Người dùng bấm Phát khi đã có bài.
+    fn play_pressed(&mut self) {
+        if self.source.is_some() {
+            self.awaiting_play = false;
+        }
+    }
+
+    /// Hệ số khuếch đại cho thiết bị hiện tại. Tính từ cấu hình đi kèm thiết bị nên 1.0 của
+    /// thiết bị bật DoP không thể lọt sang thiết bị khác.
+    fn gain(&self) -> f32 {
+        if self.config.locks_gain() {
+            1.0
+        } else {
+            self.volume
         }
     }
 
@@ -311,8 +350,7 @@ impl Worker {
                 r => return self.output_result(r, notes),
             }
         }
-        let exclusive = self.config.exclusive && self.device_id.is_some();
-        let result = if exclusive {
+        let result = if self.config.exclusive {
             match self.open_output(ShareMode::Exclusive) {
                 // Chỉ khi thiết bị không nhận định dạng mới chuyển sang Shared, và ghi rõ lý do.
                 // Bận, bị cấm hay đã rút thì báo lỗi.
@@ -343,12 +381,10 @@ impl Worker {
     }
 
     fn wants_dop(&self, info: &StreamInfo) -> bool {
-        self.config.exclusive
-            && self.device_id.is_some()
-            && match (info.dsd_rate.and_then(dsd_multiple), self.config.dop_max) {
-                (Some((mult, _)), Some(max)) => mult <= max,
-                _ => false,
-            }
+        match (info.dsd_rate.and_then(dsd_multiple), self.config.dop_max) {
+            (Some((mult, _)), Some(max)) => mult <= max,
+            _ => false,
+        }
     }
 
     /// Mở lại file ở dạng DoP hoặc PCM, giữ nguyên vị trí. Chỉ gọi khi không có output.
@@ -393,7 +429,7 @@ impl Worker {
             }
         };
         let shared = OutputShared::new();
-        shared.set_volume(self.volume);
+        shared.set_volume(self.gain());
         shared.set_paused(self.core.state() == PlayState::Paused);
         if self.source_eof {
             shared.set_eof();
@@ -588,7 +624,8 @@ impl Worker {
         st.state = self.core.state();
         st.position_frames = pos;
         st.underruns = underruns;
-        st.volume = self.volume;
+        st.volume = self.gain();
+        st.awaiting_play = self.awaiting_play;
         if st.error.as_ref() != self.core.error() {
             st.error = self.core.error().cloned();
         }
