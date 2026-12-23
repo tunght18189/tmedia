@@ -97,5 +97,10 @@ Cần Rust 1.95 trở lên (MSVC) và Windows SDK.
 
     cargo run --release
 
-Giấy phép của các thư viện đi kèm nằm trong
+## Giấy phép
+
+TMedia dùng giấy phép [MIT](https://github.com/tunght18189/tmedia/blob/main/LICENSE). Các thư viện đi kèm có giấy
+phép riêng, ghi trong
 [THIRD-PARTY-LICENSES.txt](https://github.com/tunght18189/tmedia/blob/main/THIRD-PARTY-LICENSES.txt).
+
+Xem toàn văn ngay trong app: bấm vào số phiên bản ở góc phải dưới cửa sổ.

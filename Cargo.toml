@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
+license = "MIT"
+repository = "https://github.com/tunght18189/tmedia"
 description = "TMedia - trình phát nhạc hi-res (DSD, PCM bit-perfect) cho Windows"
 
 [[bin]]

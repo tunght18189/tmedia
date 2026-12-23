@@ -36,6 +36,7 @@ Name: "desktopicon"; Description: "Tạo lối tắt ngoài Desktop"; Check: not
 
 [Files]
 Source: "..\target\release\TMedia.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
