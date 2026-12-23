@@ -224,6 +224,10 @@ impl TMediaApp {
                         let mut changed = false;
                         if let Some(d) = self.devices.iter().find(|d| d.id == id) {
                             changed = self.settings.adopt_profile(d, &self.devices);
+                            if self.settings.output_device_name.as_ref() != Some(&d.name) {
+                                self.settings.output_device_name = Some(d.name.clone());
+                                changed = true;
+                            }
                         }
                         if self.settings.output_device_id.as_deref() != Some(id.as_str()) {
                             // Tìm lại theo tên: ID đã đổi, lưu ID mới.

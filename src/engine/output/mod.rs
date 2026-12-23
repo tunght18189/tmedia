@@ -25,6 +25,22 @@ pub struct DeviceInfo {
     pub is_default: bool,
 }
 
+/// Tên thiết bị để đối chiếu khi ID đổi. Windows chèn số thứ tự khi đổi cổng USB:
+/// "Headphones (HiBy FC4)" thành "Headphones (2- HiBy FC4)". Bỏ tiền tố "<số>- " ngay sau "(".
+pub fn match_name(name: &str) -> String {
+    let mut parts = name.split('(');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        out.push('(');
+        let rest = part.trim_start_matches(|c: char| c.is_ascii_digit());
+        out.push_str(match rest.strip_prefix("- ") {
+            Some(tail) if rest.len() < part.len() => tail,
+            _ => part,
+        });
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShareMode {
     /// Windows trộn và tự đổi tần số/số kênh. Giai đoạn 1.
@@ -415,6 +431,26 @@ mod tests {
         // Không truyền lát lẻ: đuôi lẻ bị bỏ, không đẩy nửa frame.
         assert!(rx.pop().is_ok());
         assert_eq!(push_frames(&mut tx, &src[10..13], 2), 2);
+    }
+
+    #[test]
+    fn match_name_drops_only_the_port_number_after_a_parenthesis() {
+        for (name, want) in [
+            ("Headphones (2- HiBy FC4)", "Headphones (HiBy FC4)"),
+            ("Headphones (12- HiBy FC4)", "Headphones (HiBy FC4)"),
+            ("Headphones (HiBy FC4)", "Headphones (HiBy FC4)"),
+            ("2 - Q24G4 (2- AMD Audio)", "2 - Q24G4 (AMD Audio)"),
+            // Không phải tiền tố của Windows: giữ nguyên.
+            ("Loa (- X)", "Loa (- X)"),
+            ("Loa (2-X)", "Loa (2-X)"),
+            ("Loa (2 X)", "Loa (2 X)"),
+            ("Loa (USB 2- X)", "Loa (USB 2- X)"),
+            ("2- Loa", "2- Loa"),
+            ("Loa (", "Loa ("),
+            ("", ""),
+        ] {
+            assert_eq!(match_name(name), want);
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::output::DeviceInfo;
+use crate::engine::output::{DeviceInfo, match_name};
 use crate::engine::player::OutputConfig;
 
 /// Các mức DSD chọn được cho DoP.
@@ -144,21 +144,23 @@ impl Settings {
     }
 
     /// Thiết bị có ID chưa gặp: nhận lại hồ sơ cũ cùng tên. Chỉ khi chắc chắn là một thiết bị:
-    /// tên không trùng ở cả hai phía và ID cũ không còn trong danh sách. Trả true nếu có đổi.
+    /// tên (bỏ số thứ tự của Windows) không trùng ở cả hai phía và ID cũ không còn trong danh sách. Trả true nếu có đổi.
     pub fn adopt_profile(&mut self, dev: &DeviceInfo, list: &[DeviceInfo]) -> bool {
+        let name = match_name(&dev.name);
         if self.device_profiles.iter().any(|p| p.id == dev.id)
-            || list.iter().filter(|d| d.name == dev.name).count() > 1
+            || list.iter().filter(|d| match_name(&d.name) == name).count() > 1
         {
             return false;
         }
         let mut same: Vec<&mut DeviceProfile> = self
             .device_profiles
             .iter_mut()
-            .filter(|p| p.name == dev.name)
+            .filter(|p| match_name(&p.name) == name)
             .collect();
         match same.as_mut_slice() {
             [p] if !list.iter().any(|d| d.id == p.id) => {
                 p.id = dev.id.clone();
+                p.name = dev.name.clone();
                 true
             }
             _ => false,
@@ -306,6 +308,36 @@ mod tests {
         let mut s = base();
         s.edit_profile("cu-2", "DAC", |_| {});
         assert!(!s.adopt_profile(&moved, std::slice::from_ref(&moved)));
+    }
+
+    #[test]
+    fn profile_survives_windows_port_number() {
+        let (plain, numbered) = ("Headphones (HiBy FC4)", "Headphones (2- HiBy FC4)");
+        let saved = |name| {
+            let mut s = Settings::default();
+            s.edit_profile("cu", name, |p| {
+                p.confirm(128);
+                p.set_dop(true);
+            });
+            s
+        };
+        for (old, new) in [(plain, numbered), (numbered, plain)] {
+            let mut s = saved(old);
+            let d = dev("moi", new);
+            assert!(s.adopt_profile(&d, std::slice::from_ref(&d)));
+            assert_eq!(s.profile("moi").config().dop_max, Some(64));
+            assert_eq!(s.profile("moi").name, new);
+        }
+        // Hai DAC cùng loại đang cắm: không cái nào được nhận DoP của cái cũ.
+        let mut s = saved(plain);
+        let list = [dev("a", plain), dev("b", numbered)];
+        for d in &list {
+            assert!(!s.adopt_profile(d, &list));
+            assert_eq!(s.profile(&d.id).config(), OutputConfig::default());
+        }
+        // Hai hồ sơ trùng tên sau khi bỏ số.
+        s.edit_profile("cu-2", numbered, |_| {});
+        assert!(!s.adopt_profile(&list[0], &list[..1]));
     }
 
     #[test]
