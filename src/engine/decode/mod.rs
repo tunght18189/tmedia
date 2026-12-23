@@ -9,8 +9,14 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
+mod dff;
+mod dsd_io;
+mod dsf;
 mod symphonia_source;
 
+pub use self::dff::DffSource;
+pub use self::dsd_io::{DSD_SILENCE, dsd_multiple};
+pub use self::dsf::DsfSource;
 pub use self::symphonia_source::SymphoniaSource;
 
 /// Loại dữ liệu nguồn trả về.
@@ -18,7 +24,7 @@ pub use self::symphonia_source::SymphoniaSource;
 pub enum StreamKind {
     /// PCM, đọc ra [`Block::Pcm`].
     Pcm,
-    /// DSD 1-bit, đọc ra [`Block::Dsd`] (giai đoạn 2).
+    /// DSD 1-bit, đọc ra [`Block::Dsd`].
     Dsd,
 }
 
@@ -36,6 +42,8 @@ pub struct StreamInfo {
     pub total_frames: Option<u64>,
     /// Tên ngắn của codec, để hiển thị ("flac", "mp3", "dsf"...).
     pub codec: String,
+    /// Tốc độ bit DSD gốc nếu bài là DSD, kể cả khi nguồn đã đổi sang PCM.
+    pub dsd_rate: Option<u32>,
 }
 
 /// Một khối mẫu đã giải mã. Bộ đệm được tái dùng giữa các lần `read()`.
@@ -77,6 +85,17 @@ impl Block {
             Block::Dsd(_) => unreachable!("vừa đặt Block::Pcm"),
         }
     }
+
+    /// Như [`Block::pcm_mut`], cho bộ đệm DSD.
+    pub fn dsd_mut(&mut self) -> &mut Vec<u8> {
+        if !matches!(self, Block::Dsd(_)) {
+            *self = Block::Dsd(Vec::new());
+        }
+        match self {
+            Block::Dsd(v) => v,
+            Block::Pcm(_) => unreachable!("vừa đặt Block::Dsd"),
+        }
+    }
 }
 
 /// Kết quả một lần đọc.
@@ -84,7 +103,8 @@ impl Block {
 pub enum ReadStatus {
     /// `out` có dữ liệu mới (có thể rỗng nếu gói chỉ chứa delay bị cắt bỏ).
     Data,
-    /// Hết bài. File cắt cụt cũng kết thúc ở đây, không báo lỗi.
+    /// Hết bài. File cắt cụt cũng kết thúc ở đây, không báo lỗi. Với DSD, lỗi đọc thật
+    /// (vd. rút ổ USB) luôn là [`DecodeError::Io`].
     EndOfStream,
 }
 
@@ -147,7 +167,10 @@ pub fn open(path: &Path) -> Result<Box<dyn Source>, DecodeError> {
 #[cfg(test)]
 pub(crate) mod testutil {
     use std::fs;
+    use std::io::{self, Cursor, Read, Seek, SeekFrom};
     use std::path::Path;
+
+    use super::{Block, ReadStatus, Source};
 
     /// Ghi WAV PCM nguyên. `samples` xen kẽ, mỗi giá trị nằm trong dải của `bits`.
     /// `claimed_frames` khác `None` thì header khai số frame đó (để giả lập file cắt cụt).
@@ -188,5 +211,146 @@ pub(crate) mod testutil {
         f.extend_from_slice(&data_len.to_le_bytes());
         f.extend_from_slice(&data);
         fs::write(path, f).expect("ghi wav");
+    }
+
+    /// Byte giả ngẫu nhiên lặp lại được (xorshift).
+    pub fn noise_bytes(seed: u64, n: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect()
+    }
+
+    pub fn read_all_dsd(src: &mut dyn Source) -> Vec<u8> {
+        let mut out = Block::default();
+        let mut all = Vec::new();
+        while src.read(&mut out).expect("read") == ReadStatus::Data {
+            match &out {
+                Block::Dsd(v) => all.extend_from_slice(v),
+                Block::Pcm(_) => panic!("nguồn DSD trả PCM"),
+            }
+        }
+        all
+    }
+
+    pub struct DsfSpec {
+        pub rate: u32,
+        /// Ghi bit LSB trước (và khai đúng như vậy trong header).
+        pub lsb: bool,
+        pub block_size: usize,
+        /// Khác `None` thì header khai số mẫu này.
+        pub sample_count: Option<u64>,
+    }
+
+    impl Default for DsfSpec {
+        fn default() -> Self {
+            Self {
+                rate: 2_822_400,
+                lsb: true,
+                block_size: 4096,
+                sample_count: None,
+            }
+        }
+    }
+
+    /// Dựng file DSF. `chans`: byte MSB trước của từng kênh. Phần đệm là 0xAA để lộ lỗi cắt sai.
+    pub fn dsf_bytes(chans: &[Vec<u8>], spec: &DsfSpec) -> Vec<u8> {
+        let mut data = Vec::new();
+        for start in (0..chans[0].len()).step_by(spec.block_size) {
+            for c in chans {
+                let part = &c[start..c.len().min(start + spec.block_size)];
+                data.extend(
+                    part.iter()
+                        .map(|b| if spec.lsb { b.reverse_bits() } else { *b }),
+                );
+                data.resize(data.len() + spec.block_size - part.len(), 0xAA);
+            }
+        }
+        let ch = chans.len() as u32;
+        let samples = spec.sample_count.unwrap_or(chans[0].len() as u64 * 8);
+        let mut f = Vec::new();
+        f.extend_from_slice(b"DSD ");
+        f.extend_from_slice(&28u64.to_le_bytes());
+        f.extend_from_slice(&(92 + data.len() as u64).to_le_bytes());
+        f.extend_from_slice(&0u64.to_le_bytes());
+        f.extend_from_slice(b"fmt ");
+        f.extend_from_slice(&52u64.to_le_bytes());
+        for v in [1, 0, ch, ch, spec.rate, if spec.lsb { 1 } else { 8 }] {
+            f.extend_from_slice(&u32::to_le_bytes(v));
+        }
+        f.extend_from_slice(&samples.to_le_bytes());
+        f.extend_from_slice(&(spec.block_size as u32).to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(b"data");
+        f.extend_from_slice(&(12 + data.len() as u64).to_le_bytes());
+        f.extend_from_slice(&data);
+        f
+    }
+
+    fn be_chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut c = id.to_vec();
+        c.extend_from_slice(&(body.len() as u64).to_be_bytes());
+        c.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            c.push(0);
+        }
+        c
+    }
+
+    /// Dựng file DFF từ dữ liệu đã xen kẽ. Có chunk lẻ byte (COMT, CMPR) để kiểm phần đệm.
+    pub fn dff_bytes(data: &[u8], channels: u16, rate: u32, cmpr: &[u8; 4]) -> Vec<u8> {
+        let mut chnl = channels.to_be_bytes().to_vec();
+        for i in 0..channels {
+            chnl.extend_from_slice(format!("C{i:03}").as_bytes());
+        }
+        let mut name = cmpr.to_vec();
+        name.extend_from_slice(b"\x0enot compressed");
+        let mut prop = b"SND ".to_vec();
+        prop.extend(be_chunk(b"FS  ", &rate.to_be_bytes()));
+        prop.extend(be_chunk(b"CHNL", &chnl));
+        prop.extend(be_chunk(b"CMPR", &name));
+        let mut form = b"DSD ".to_vec();
+        form.extend(be_chunk(b"FVER", &[1, 5, 0, 0]));
+        form.extend(be_chunk(b"COMT", b"abc"));
+        form.extend(be_chunk(b"PROP", &prop));
+        form.extend(be_chunk(b"DSD ", data));
+        be_chunk(b"FRM8", &form)
+    }
+
+    /// Trình đọc giả lập rút ổ đĩa: đọc chạm tới offset `limit` thì trả lỗi `kind`.
+    pub struct FailAfter {
+        inner: Cursor<Vec<u8>>,
+        limit: u64,
+        kind: io::ErrorKind,
+    }
+
+    impl FailAfter {
+        pub fn new(data: Vec<u8>, limit: u64, kind: io::ErrorKind) -> Self {
+            Self {
+                inner: Cursor::new(data),
+                limit,
+                kind,
+            }
+        }
+    }
+
+    impl Read for FailAfter {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.inner.position() + buf.len() as u64 > self.limit {
+                return Err(self.kind.into());
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for FailAfter {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(to)
+        }
     }
 }

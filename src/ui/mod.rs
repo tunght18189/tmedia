@@ -386,6 +386,7 @@ mod tests {
             bits_per_sample: Some(24),
             total_frames: Some(1),
             codec: "flac".into(),
+            dsd_rate: None,
         });
         s.underruns = 3;
         let l = format_line(&s);

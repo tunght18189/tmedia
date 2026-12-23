@@ -134,6 +134,7 @@ impl SymphoniaSource {
             bits_per_sample,
             total_frames,
             codec: decoder.codec_info().short_name.to_string(),
+            dsd_rate: None,
         };
 
         Ok(Self {
