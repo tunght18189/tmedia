@@ -7,10 +7,14 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+mod encode;
 mod fill;
+mod fill_dop;
 mod wasapi_out;
 
+pub use encode::{SampleLayout, encode_dop, encode_pcm};
 pub use fill::{FillReport, FillState, PRIME_MS, RAMP_MS, fill};
+pub use fill_dop::{DOP_LEAD_IN_MS, DOP_LEAD_OUT_MS, DopFillState, fill_dop};
 
 /// Một thiết bị phát, lấy lúc chạy từ Windows. Không viết cứng tên thiết bị trong code.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,11 +25,27 @@ pub struct DeviceInfo {
     pub is_default: bool,
 }
 
+/// Tên thiết bị để đối chiếu khi ID đổi. Windows chèn số thứ tự khi đổi cổng USB:
+/// "Headphones (HiBy FC4)" thành "Headphones (2- HiBy FC4)". Bỏ tiền tố "<số>- " ngay sau "(".
+pub fn match_name(name: &str) -> String {
+    let mut parts = name.split('(');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        out.push('(');
+        let rest = part.trim_start_matches(|c: char| c.is_ascii_digit());
+        out.push_str(match rest.strip_prefix("- ") {
+            Some(tail) if rest.len() < part.len() => tail,
+            _ => part,
+        });
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShareMode {
     /// Windows trộn và tự đổi tần số/số kênh. Giai đoạn 1.
     Shared,
-    /// Chiếm riêng thiết bị, bit-perfect. Giai đoạn 3: hiện trả [`OutputError::Unsupported`].
+    /// Chiếm riêng thiết bị, bit-perfect. Không tự chuyển sang Shared khi lỗi.
     Exclusive,
 }
 
@@ -34,9 +54,7 @@ pub enum ShareMode {
 pub enum WireFormat {
     /// PCM thường: ring chở mẫu f32 trong [-1, 1), output áp volume và ramp.
     Pcm,
-    /// DSD over PCM (giai đoạn 3, chưa có code; hiện trả [`OutputError::Unsupported`]).
-    ///
-    /// Hợp đồng khi làm:
+    /// DSD over PCM (`fill_dop.rs`). Hợp đồng:
     /// - Chỉ dùng với [`ShareMode::Exclusive`], khung PCM 24-bit ở tần số DSD / 16
     ///   (DSD64 = 176 400 Hz, DSD128 = 352 800 Hz, DSD256 = 705 600 Hz).
     /// - Mỗi mẫu trong ring chở 16 bit DSD của một kênh (MSB là bit đến trước), không phải âm lượng.
@@ -68,22 +86,83 @@ pub struct NegotiatedFormat {
     pub wire: WireFormat,
     /// Tần số luồng gửi vào (bằng tần số nguồn ở Shared).
     pub sample_rate: u32,
+    /// Số kênh gửi thiết bị (Exclusive: nguồn mono được nhân đôi thành 2).
     pub channels: u16,
-    pub bits_per_sample: u16,
-    pub float: bool,
+    pub layout: SampleLayout,
     /// Tần số bộ trộn của Windows (Shared). Khác `sample_rate` nghĩa là Windows đang resample.
+    /// 0 nếu không biết hoặc ở Exclusive.
     pub mixer_rate: u32,
     /// Kích thước bộ đệm thiết bị (frame).
     pub buffer_frames: u32,
 }
 
-#[derive(Debug)]
+/// Mã HRESULT của WASAPI mà app phân biệt.
+pub mod hresult {
+    pub const E_INVALIDARG: u32 = 0x8007_0057;
+    pub const DEVICE_INVALIDATED: u32 = 0x8889_0004;
+    pub const UNSUPPORTED_FORMAT: u32 = 0x8889_0008;
+    pub const DEVICE_IN_USE: u32 = 0x8889_000A;
+    pub const EXCLUSIVE_MODE_NOT_ALLOWED: u32 = 0x8889_000E;
+    pub const BUFFER_SIZE_NOT_ALIGNED: u32 = 0x8889_0019;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputError {
     Unsupported(String),
     DeviceNotFound(String),
+    /// Thiết bị đã rút hoặc bị vô hiệu.
     DeviceLost,
+    /// Ứng dụng khác đang giữ thiết bị.
+    Busy,
+    /// Windows đang cấm chế độ Exclusive cho thiết bị này.
+    ExclusiveNotAllowed,
+    /// Thiết bị không nhận tần số/số kênh này ở bất kỳ dạng mẫu nào.
+    FormatRejected {
+        sample_rate: u32,
+        channels: u16,
+        code: u32,
+    },
     Timeout,
-    Wasapi(String),
+    /// Lỗi khác, kèm mã HRESULT nếu có.
+    Wasapi {
+        code: Option<u32>,
+        msg: String,
+    },
+}
+
+impl OutputError {
+    pub(crate) fn other(msg: impl fmt::Display) -> Self {
+        OutputError::Wasapi {
+            code: None,
+            msg: msg.to_string(),
+        }
+    }
+
+    /// Phân loại mã lỗi khi không hỏi về định dạng.
+    pub fn from_hresult(code: u32, msg: String) -> Self {
+        match code {
+            hresult::DEVICE_INVALIDATED => OutputError::DeviceLost,
+            hresult::DEVICE_IN_USE => OutputError::Busy,
+            hresult::EXCLUSIVE_MODE_NOT_ALLOWED => OutputError::ExclusiveNotAllowed,
+            _ => OutputError::Wasapi {
+                code: Some(code),
+                msg,
+            },
+        }
+    }
+
+    /// Phân loại mã lỗi khi hỏi hoặc mở một định dạng. Vài driver trả E_INVALIDARG thay vì
+    /// UNSUPPORTED_FORMAT.
+    pub fn from_format_hresult(code: u32, msg: String, sample_rate: u32, channels: u16) -> Self {
+        match code {
+            hresult::UNSUPPORTED_FORMAT | hresult::E_INVALIDARG => OutputError::FormatRejected {
+                sample_rate,
+                channels,
+                code,
+            },
+            _ => Self::from_hresult(code, msg),
+        }
+    }
 }
 
 impl fmt::Display for OutputError {
@@ -93,7 +172,31 @@ impl fmt::Display for OutputError {
             OutputError::DeviceNotFound(id) => write!(f, "không tìm thấy thiết bị {id}"),
             OutputError::DeviceLost => write!(f, "thiết bị âm thanh đã bị ngắt"),
             OutputError::Timeout => write!(f, "mở thiết bị quá lâu không phản hồi"),
-            OutputError::Wasapi(s) => write!(f, "lỗi WASAPI: {s}"),
+            OutputError::Busy => write!(
+                f,
+                "thiết bị đang bị ứng dụng khác chiếm (0x{:08X})",
+                hresult::DEVICE_IN_USE
+            ),
+            OutputError::ExclusiveNotAllowed => write!(
+                f,
+                "Windows đang cấm chế độ Exclusive cho thiết bị này (0x{:08X})",
+                hresult::EXCLUSIVE_MODE_NOT_ALLOWED
+            ),
+            OutputError::FormatRejected {
+                sample_rate,
+                channels,
+                code,
+            } => write!(
+                f,
+                "thiết bị không nhận {sample_rate} Hz, {channels} kênh (0x{code:08X})"
+            ),
+            OutputError::Wasapi { code, msg } => {
+                write!(f, "lỗi WASAPI: {msg}")?;
+                match code {
+                    Some(c) => write!(f, " (0x{c:08X})"),
+                    None => Ok(()),
+                }
+            }
         }
     }
 }
@@ -121,6 +224,7 @@ pub struct OutputShared {
     flush_ack: AtomicU32,
     frames_played: AtomicU64,
     underruns: AtomicU64,
+    late_wakes: AtomicU64,
 }
 
 impl Default for OutputShared {
@@ -137,6 +241,7 @@ impl Default for OutputShared {
             flush_ack: AtomicU32::new(0),
             frames_played: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            late_wakes: AtomicU64::new(0),
         }
     }
 }
@@ -227,6 +332,15 @@ impl OutputShared {
     pub fn underruns(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)
     }
+
+    /// Số lần luồng output Exclusive thức dậy trễ (quá 1,5 chu kỳ).
+    pub fn late_wakes(&self) -> u64 {
+        self.late_wakes.load(Ordering::Relaxed)
+    }
+    /// Luồng output gọi khi thức dậy trễ.
+    pub fn add_late_wake(&self) {
+        self.late_wakes.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Đầu ra đang mở. Dùng qua `Box<dyn Output>`; mọi đối tượng thiết bị sống trong luồng output riêng.
@@ -247,13 +361,9 @@ pub fn open(
     rx: rtrb::Consumer<f32>,
     shared: Arc<OutputShared>,
 ) -> Result<Box<dyn Output>, OutputError> {
-    if req.mode == ShareMode::Exclusive {
-        return Err(OutputError::Unsupported(
-            "WASAPI Exclusive (giai đoạn 3)".into(),
-        ));
-    }
-    if req.wire == WireFormat::Dop {
-        return Err(OutputError::Unsupported("DoP (giai đoạn 3)".into()));
+    // Shared đi qua bộ trộn của Windows: marker sẽ hỏng và thành tiếng ồn.
+    if req.wire == WireFormat::Dop && req.mode != ShareMode::Exclusive {
+        return Err(OutputError::Unsupported("DoP chỉ chạy ở Exclusive".into()));
     }
     if req.channels == 0 || req.sample_rate == 0 {
         return Err(OutputError::Unsupported("định dạng rỗng".into()));
@@ -324,6 +434,26 @@ mod tests {
     }
 
     #[test]
+    fn match_name_drops_only_the_port_number_after_a_parenthesis() {
+        for (name, want) in [
+            ("Headphones (2- HiBy FC4)", "Headphones (HiBy FC4)"),
+            ("Headphones (12- HiBy FC4)", "Headphones (HiBy FC4)"),
+            ("Headphones (HiBy FC4)", "Headphones (HiBy FC4)"),
+            ("2 - Q24G4 (2- AMD Audio)", "2 - Q24G4 (AMD Audio)"),
+            // Không phải tiền tố của Windows: giữ nguyên.
+            ("Loa (- X)", "Loa (- X)"),
+            ("Loa (2-X)", "Loa (2-X)"),
+            ("Loa (2 X)", "Loa (2 X)"),
+            ("Loa (USB 2- X)", "Loa (USB 2- X)"),
+            ("2- Loa", "2- Loa"),
+            ("Loa (", "Loa ("),
+            ("", ""),
+        ] {
+            assert_eq!(match_name(name), want);
+        }
+    }
+
+    #[test]
     fn volume_is_clamped() {
         let s = OutputShared::new();
         s.set_volume(2.0);
@@ -344,24 +474,49 @@ mod tests {
     }
 
     #[test]
-    fn exclusive_and_dop_are_rejected_for_now() {
+    fn dop_is_rejected_in_shared() {
         let s = OutputShared::new();
-        let mk = |mode, wire| OutputRequest {
+        let req = OutputRequest {
             device_id: None,
-            mode,
-            wire,
-            sample_rate: 44_100,
+            mode: ShareMode::Shared,
+            wire: WireFormat::Dop,
+            sample_rate: 176_400,
             channels: 2,
         };
-        let (_tx, rx) = new_ring(44_100, 2, 10);
+        let (_tx, rx) = new_ring(176_400, 2, 10);
+        assert!(matches!(open(req, rx, s), Err(OutputError::Unsupported(_))));
+    }
+
+    #[test]
+    fn error_codes_are_classified() {
+        let general = |c| OutputError::from_hresult(c, "m".into());
+        let format = |c| OutputError::from_format_hresult(c, "m".into(), 96_000, 2);
+        for f in [&general as &dyn Fn(u32) -> OutputError, &format] {
+            assert_eq!(f(hresult::DEVICE_INVALIDATED), OutputError::DeviceLost);
+            assert_eq!(f(hresult::DEVICE_IN_USE), OutputError::Busy);
+            assert_eq!(
+                f(hresult::EXCLUSIVE_MODE_NOT_ALLOWED),
+                OutputError::ExclusiveNotAllowed
+            );
+            let other = f(0x8889_0010);
+            assert!(matches!(
+                other,
+                OutputError::Wasapi {
+                    code: Some(0x8889_0010),
+                    ..
+                }
+            ));
+            assert!(other.to_string().contains("0x88890010"));
+        }
+        // E_INVALIDARG chỉ nghĩa là "không nhận định dạng" khi đang hỏi/mở định dạng.
         assert!(matches!(
-            open(mk(ShareMode::Exclusive, WireFormat::Pcm), rx, s.clone()),
-            Err(OutputError::Unsupported(_))
+            general(hresult::E_INVALIDARG),
+            OutputError::Wasapi { .. }
         ));
-        let (_tx, rx) = new_ring(44_100, 2, 10);
-        assert!(matches!(
-            open(mk(ShareMode::Shared, WireFormat::Dop), rx, s),
-            Err(OutputError::Unsupported(_))
-        ));
+        for c in [hresult::UNSUPPORTED_FORMAT, hresult::E_INVALIDARG] {
+            let e = format(c);
+            assert!(matches!(e, OutputError::FormatRejected { .. }));
+            assert!(e.to_string().contains("96000 Hz, 2 kênh"));
+        }
     }
 }

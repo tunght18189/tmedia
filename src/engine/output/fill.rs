@@ -12,6 +12,50 @@ pub const RAMP_MS: u32 = 5;
 /// chừng này dữ liệu, hoặc nguồn đã eof (bài ngắn vẫn phát hết).
 pub const PRIME_MS: u32 = 100;
 
+/// Theo dõi thiết bị còn giữ bao nhiêu frame thật (không phải im lặng), để biết khi nào phát hết.
+#[derive(Debug, Default)]
+pub(super) struct DeviceTail {
+    /// Số frame im lặng đã ghi kể từ frame thật cuối cùng.
+    silence_after_real: u64,
+    real_in_device: u64,
+}
+
+impl DeviceTail {
+    /// Vừa ghi `real` frame thật rồi `silence` frame im lặng; `padding` đo ngay trước đó.
+    pub(super) fn update(&mut self, padding: u32, real: usize, silence: usize) {
+        let padding = u64::from(padding);
+        self.real_in_device = padding - self.silence_after_real.min(padding) + real as u64;
+        self.silence_after_real = if real > 0 {
+            silence as u64
+        } else {
+            self.silence_after_real.saturating_add(silence as u64)
+        };
+    }
+
+    pub(super) fn real_in_device(&self) -> u64 {
+        self.real_in_device
+    }
+}
+
+/// Bỏ hết mẫu trong ring.
+pub(super) fn discard_all(rx: &mut rtrb::Consumer<f32>) {
+    let n = rx.slots();
+    if let Ok(chunk) = rx.read_chunk(n) {
+        chunk.commit_all();
+    }
+}
+
+/// Đủ dữ liệu để bắt đầu phát chưa. Ngưỡng không vượt dung lượng ring để không bao giờ kẹt.
+pub(super) fn prime_done(
+    rx: &rtrb::Consumer<f32>,
+    channels: usize,
+    prime_frames: usize,
+    eof: bool,
+) -> bool {
+    let need = prime_frames.min(rx.buffer().capacity() / channels).max(1);
+    eof || rx.slots() / channels >= need
+}
+
 /// Trạng thái riêng của luồng output giữa các lần lấp.
 #[derive(Debug)]
 pub struct FillState {
@@ -21,15 +65,12 @@ pub struct FillState {
     /// Bước thay đổi gain tối đa mỗi frame.
     ramp_step: f32,
     acked_epoch: u32,
-    /// Số frame im lặng đã ghi kể từ frame thật cuối cùng (để biết thiết bị còn mẫu thật không).
-    silence_after_real: u64,
     /// Đang chờ dữ liệu (sau khi mở hoặc flush).
     priming: bool,
     prime_frames: usize,
     /// Đang đóng output: ramp xuống 0 rồi chỉ phát im lặng.
     closing: bool,
-    /// Số frame thật còn trong thiết bị sau lần lấp gần nhất.
-    real_in_device: u64,
+    tail: DeviceTail,
 }
 
 /// Kết quả một lần lấp.
@@ -63,11 +104,10 @@ impl FillState {
             gain: 0.0,
             ramp_step: 1.0 / ramp_frames as f32,
             acked_epoch: shared.flush_ack.load(Ordering::Acquire),
-            silence_after_real: 0,
             priming: true,
             prime_frames: (u64::from(sample_rate) * u64::from(prime_ms) / 1000) as usize,
             closing: false,
-            real_in_device: 0,
+            tail: DeviceTail::default(),
         }
     }
 
@@ -78,7 +118,7 @@ impl FillState {
 
     /// Đã ramp xong và thiết bị đã phát hết mẫu thật: dừng stream lúc này không có tiếng "bụp".
     pub fn close_done(&self) -> bool {
-        self.closing && self.gain == 0.0 && self.real_in_device == 0
+        self.closing && self.gain == 0.0 && self.tail.real_in_device() == 0
     }
 
     /// Số frame cần để ramp từ gain hiện tại xuống 0 (+1 bù sai số cộng dồn của f32).
@@ -157,13 +197,10 @@ pub fn fill(
     if flushed {
         let ramp = st.ramp_down_frames();
         fade = st.take_ramped(rx, out, ramp, 0.0);
-        let n = rx.slots();
-        if let Ok(chunk) = rx.read_chunk(n) {
-            chunk.commit_all();
-        }
+        discard_all(rx);
         shared.frames_played.store(0, Ordering::Release);
         st.gain = 0.0;
-        st.silence_after_real = 0;
+        st.tail.silence_after_real = 0;
         st.priming = true;
         st.acked_epoch = req;
         shared.flush_ack.store(req, Ordering::Release);
@@ -174,12 +211,8 @@ pub fn fill(
     // eof đọc TRƯỚC khi xem ring (cặp với Release của decode).
     let eof = shared.eof.load(Ordering::Acquire);
 
-    // Chờ dữ liệu: ngưỡng không vượt dung lượng ring để không bao giờ kẹt.
-    if st.priming {
-        let need = st.prime_frames.min(rx.buffer().capacity() / ch).max(1);
-        if eof || rx.slots() / ch >= need {
-            st.priming = false;
-        }
+    if st.priming && prime_done(rx, ch, st.prime_frames, eof) {
+        st.priming = false;
     }
 
     // 2. Lấy frame trọn vẹn sau phần ramp của flush. Khi pause/đóng chỉ lấy đủ để ramp xuống 0,
@@ -209,15 +242,8 @@ pub fn fill(
             .fetch_add(take as u64, Ordering::Release);
     }
 
-    let silence_in_device = st.silence_after_real.min(u64::from(device_padding));
-    let real_in_device = u64::from(device_padding) - silence_in_device + (fade + take) as u64;
-    st.real_in_device = real_in_device;
-    if take > 0 || fade > 0 {
-        st.silence_after_real = missing as u64;
-    } else {
-        st.silence_after_real = st.silence_after_real.saturating_add(missing as u64);
-    }
-    if eof && rx.is_empty() && real_in_device == 0 {
+    st.tail.update(device_padding, fade + take, missing);
+    if eof && rx.is_empty() && st.tail.real_in_device() == 0 {
         shared.drained.store(true, Ordering::Release);
     }
 
@@ -451,6 +477,41 @@ mod tests {
         fill(&mut st, &mut rx, &sh, &mut out, 29);
         assert!(sh.drained());
         assert_eq!(sh.underruns(), 0);
+    }
+
+    /// Exclusive: hai buffer luân phiên, mỗi sự kiện ghi trọn một buffer, padding luôn = 1 buffer.
+    #[test]
+    fn exclusive_rhythm_drains_and_closes_only_after_last_real_buffer_played() {
+        const B: usize = 480;
+        let (mut st, mut tx, mut rx, sh) = setup(2, 4 * B);
+        push_frames(&mut tx, &ones(B + 100, 2), 2);
+        sh.set_eof();
+        let mut out = vec![0.0; B * 2];
+        fill(&mut st, &mut rx, &sh, &mut out, 0);
+        let pad = B as u32;
+        assert_eq!(
+            fill(&mut st, &mut rx, &sh, &mut out, pad).frames_from_ring,
+            100
+        );
+        assert!(!sh.drained());
+        // Buffer có 100 frame cuối còn đang phát.
+        fill(&mut st, &mut rx, &sh, &mut out, pad);
+        assert!(!sh.drained());
+        fill(&mut st, &mut rx, &sh, &mut out, pad);
+        assert!(sh.drained());
+        assert_eq!(sh.underruns(), 0);
+
+        let (mut st, mut tx, mut rx, sh) = setup(2, 8 * B);
+        push_frames(&mut tx, &ones(6 * B, 2), 2);
+        fill(&mut st, &mut rx, &sh, &mut out, 0);
+        fill(&mut st, &mut rx, &sh, &mut out, pad);
+        st.begin_close();
+        fill(&mut st, &mut rx, &sh, &mut out, pad);
+        assert!(!st.close_done(), "đoạn ramp chưa phát xong");
+        fill(&mut st, &mut rx, &sh, &mut out, pad);
+        assert!(!st.close_done());
+        fill(&mut st, &mut rx, &sh, &mut out, pad);
+        assert!(st.close_done());
     }
 
     #[test]

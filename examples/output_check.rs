@@ -1,7 +1,7 @@
-//! Kiểm đầu ra WASAPI Shared, không cần file nhạc.
+//! Kiểm đầu ra WASAPI Shared và Exclusive, không cần file nhạc.
 //!
 //! - `cargo run --release --example output_check`: liệt kê thiết bị.
-//! - `cargo run --release --example output_check -- <số thứ tự> [44100|48000|96000]`:
+//! - `cargo run --release --example output_check -- <số thứ tự> [tần số] [exclusive]`:
 //!   phát sin 440 Hz khoảng -30 dBFS: 2 s trái, 2 s phải, 2 s cả hai; rồi thử pause/resume,
 //!   flush, và đo thời điểm drained. VẶN NHỎ ÂM LƯỢNG AMPLI/TAI NGHE TRƯỚC KHI CHẠY.
 
@@ -109,7 +109,7 @@ fn report(shared: &OutputShared, phase: &str, last_underruns: &mut u64) {
     *last_underruns = u;
 }
 
-fn play(index: usize, rate: u32) {
+fn play(index: usize, rate: u32, mode: ShareMode) {
     let devs = match output::list_devices() {
         Ok(d) => d,
         Err(e) => return println!("Lỗi liệt kê thiết bị: {e}"),
@@ -137,7 +137,7 @@ fn play(index: usize, rate: u32) {
 
     let req = OutputRequest {
         device_id: Some(dev.id.clone()),
-        mode: ShareMode::Shared,
+        mode,
         wire: WireFormat::Pcm,
         sample_rate: rate,
         channels: CHANNELS,
@@ -148,13 +148,13 @@ fn play(index: usize, rate: u32) {
     };
     let n = out.negotiated();
     println!(
-        "Định dạng thực tế: {} Hz, {} kênh, {} bit {}, bộ trộn Windows {} Hz{}, bộ đệm {} frame ({:.1} ms)",
+        "Định dạng thực tế: {} Hz, {:?}, {} kênh, {}, bộ trộn Windows {} Hz{}, bộ đệm {} frame ({:.1} ms)",
         n.sample_rate,
+        n.mode,
         n.channels,
-        n.bits_per_sample,
-        if n.float { "float" } else { "int" },
+        n.layout,
         n.mixer_rate,
-        if n.mixer_rate != n.sample_rate {
+        if n.mixer_rate != 0 && n.mixer_rate != n.sample_rate {
             " (Windows resample)"
         } else {
             ""
@@ -247,7 +247,11 @@ fn play(index: usize, rate: u32) {
     );
     report(&shared, "cuối", &mut u);
     out.stop();
-    println!("Xong. Underrun tổng: {}", shared.underruns());
+    println!(
+        "Xong. Underrun tổng: {}, thức dậy trễ: {}",
+        shared.underruns(),
+        shared.late_wakes()
+    );
 }
 
 fn lost(shared: &OutputShared) {
@@ -266,12 +270,17 @@ fn main() {
         return list();
     };
     let Ok(index) = first.parse::<usize>() else {
-        return println!("Cách dùng: output_check [số thứ tự thiết bị] [44100|48000|96000]");
+        return println!("Cách dùng: output_check [số thứ tự thiết bị] [tần số] [exclusive]");
     };
     let rate = match args.get(1).map(|s| s.parse::<u32>()) {
         None => 48_000,
-        Some(Ok(r @ (44_100 | 48_000 | 96_000))) => r,
-        _ => return println!("Tần số chỉ nhận 44100, 48000 hoặc 96000."),
+        Some(Ok(r @ 8_000..=768_000)) => r,
+        _ => return println!("Tần số không hợp lệ."),
     };
-    play(index, rate);
+    let mode = match args.get(2).map(String::as_str) {
+        None => ShareMode::Shared,
+        Some("exclusive") => ShareMode::Exclusive,
+        Some(s) => return println!("Không hiểu tham số {s}"),
+    };
+    play(index, rate, mode);
 }

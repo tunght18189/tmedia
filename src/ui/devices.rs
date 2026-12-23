@@ -3,7 +3,7 @@
 use std::sync::mpsc;
 use std::thread;
 
-use crate::engine::output::{self, DeviceInfo};
+use crate::engine::output::{self, DeviceInfo, match_name};
 
 /// Kết quả đối chiếu thiết bị đã lưu với danh sách hiện có.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,7 +16,8 @@ pub enum DeviceSel {
     Missing { name: String },
 }
 
-/// Tìm theo ID trước, rồi theo tên (ID có thể đổi khi cắm sang cổng USB khác).
+/// Tìm theo ID trước, rồi theo tên đã bỏ số thứ tự của Windows (cả hai có thể đổi khi cắm sang
+/// cổng USB khác). Có hai thiết bị trùng tên thì không đoán.
 pub fn resolve(saved_id: Option<&str>, saved_name: Option<&str>, list: &[DeviceInfo]) -> DeviceSel {
     if saved_id.is_none() && saved_name.is_none() {
         return DeviceSel::Default;
@@ -26,10 +27,11 @@ pub fn resolve(saved_id: Option<&str>, saved_name: Option<&str>, list: &[DeviceI
     {
         return DeviceSel::Id(id.to_string());
     }
-    if let Some(name) = saved_name
-        && let Some(d) = list.iter().find(|d| d.name == name)
-    {
-        return DeviceSel::Id(d.id.clone());
+    if let Some(name) = saved_name.map(match_name) {
+        let mut same = list.iter().filter(|d| match_name(&d.name) == name);
+        if let (Some(d), None) = (same.next(), same.next()) {
+            return DeviceSel::Id(d.id.clone());
+        }
     }
     DeviceSel::Missing {
         name: saved_name.or(saved_id).unwrap_or_default().to_string(),
@@ -108,6 +110,28 @@ mod tests {
         assert_eq!(
             resolve(Some("id-cu"), Some("DAC USB"), &list),
             DeviceSel::Id("id-2".into())
+        );
+    }
+
+    #[test]
+    fn port_number_in_name_is_ignored_but_duplicates_are_not_guessed() {
+        let (plain, numbered) = ("Headphones (HiBy FC4)", "Headphones (2- HiBy FC4)");
+        for (saved, now) in [(plain, numbered), (numbered, plain)] {
+            let list = [dev("loa", "Loa"), dev("moi", now)];
+            assert_eq!(
+                resolve(Some("cu"), Some(saved), &list),
+                DeviceSel::Id("moi".into())
+            );
+        }
+        let both = [dev("a", plain), dev("b", numbered)];
+        assert_eq!(
+            resolve(Some("cu"), Some(plain), &both),
+            DeviceSel::Missing { name: plain.into() }
+        );
+        // ID còn đúng thì trùng tên không sao.
+        assert_eq!(
+            resolve(Some("b"), Some(plain), &both),
+            DeviceSel::Id("b".into())
         );
     }
 

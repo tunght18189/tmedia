@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 
 use crate::engine::decode::{self, DecodeError, Source, StreamInfo};
 use crate::engine::output::{
-    self, NegotiatedFormat, Output, OutputError, OutputRequest, OutputShared,
+    self, NegotiatedFormat, Output, OutputError, OutputRequest, OutputShared, ShareMode, WireFormat,
 };
 
 mod core;
@@ -30,6 +30,8 @@ pub type OpenOutputFn = dyn Fn(
 /// Cách mở nguồn và output. Bản thật: [`Backends::real`].
 pub struct Backends {
     pub open_source: Box<OpenSourceFn>,
+    /// Mở file DSD để phát qua DoP.
+    pub open_dop_source: Box<OpenSourceFn>,
     pub open_output: Box<OpenOutputFn>,
 }
 
@@ -37,7 +39,36 @@ impl Backends {
     pub fn real() -> Self {
         Self {
             open_source: Box::new(decode::open),
+            open_dop_source: Box::new(decode::open_dop),
             open_output: Box::new(output::open),
+        }
+    }
+}
+
+/// Cấu hình đầu ra của một thiết bị.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputConfig {
+    /// Dùng WASAPI Exclusive. Chỉ có tác dụng khi chọn đích danh thiết bị: "mặc định của Windows"
+    /// có thể đổi bất cứ lúc nào nên luôn là Shared.
+    pub exclusive: bool,
+    /// Mức DSD cao nhất gửi qua DoP (64, 128, 256...); `None`: tắt DoP, đổi DSD sang PCM.
+    /// Chỉ có tác dụng khi `exclusive` bật.
+    pub dop_max: Option<u32>,
+}
+
+impl OutputConfig {
+    /// DoP bật: app không chỉnh âm lượng trên thiết bị này cho bất kỳ bài nào, để đổi qua lại
+    /// giữa PCM và DoP không làm âm lượng nhảy vọt.
+    pub fn locks_gain(&self) -> bool {
+        self.dop_max.is_some()
+    }
+
+    /// Bỏ những gì không có hiệu lực: "mặc định của Windows" luôn là Shared, DoP cần Exclusive.
+    pub fn effective(self, device_id: Option<&str>) -> Self {
+        if device_id.is_none() || !self.exclusive {
+            Self::default()
+        } else {
+            self
         }
     }
 }
@@ -54,10 +85,15 @@ pub enum Command {
     Stop,
     /// Seek tới giây thứ `secs` (kẹp trong độ dài bài).
     Seek(f64),
-    /// Âm lượng tuyến tính 0..=1.
+    /// Âm lượng tuyến tính 0..=1. Khi DoP bật thì chỉ được nhớ, chưa áp dụng.
     SetVolume(f32),
-    /// `None`: thiết bị mặc định của Windows.
-    SetDevice(Option<String>),
+    /// Đổi thiết bị và cấu hình của nó cùng lúc, để cấu hình cũ không áp lên thiết bị mới.
+    /// Cấu hình đổi, hoặc thiết bị mới bật DoP: dừng tại chỗ và chờ [`Command::Play`].
+    SetOutput {
+        /// `None`: thiết bị mặc định của Windows.
+        device_id: Option<String>,
+        config: OutputConfig,
+    },
     Shutdown,
 }
 
@@ -84,13 +120,42 @@ pub struct PlayerStatus {
     pub negotiated: Option<NegotiatedFormat>,
     /// Thiết bị người dùng chọn (`None` = mặc định Windows).
     pub device_id: Option<String>,
+    pub config: OutputConfig,
+    /// Đang phát khác cấu hình người dùng chọn (Shared thay Exclusive, PCM thay DoP) và lý do.
+    pub fallback: Option<String>,
     pub error: Option<PlayerError>,
     /// Tổng underrun của bài hiện tại (cộng qua các lần mở lại output).
     pub underruns: u64,
+    /// Tổng số lần luồng output Exclusive thức dậy trễ, cộng như `underruns`.
+    pub late_wakes: u64,
+    /// Hệ số khuếch đại đang áp dụng (1.0 khi DoP bật cho thiết bị).
     pub volume: f32,
+    /// Đang chờ người dùng bấm Phát sau khi đổi cấu hình đầu ra: mở bài mới cũng không tự phát.
+    pub awaiting_play: bool,
+}
+
+/// Mẫu của nguồn tới thiết bị đúng từng bit (ngoài các đoạn ramp 5 ms khi mở, seek, pause).
+/// Nguồn trên 24 bit không tính: đường f32 chỉ chính xác tới 24 bit.
+pub fn is_bit_perfect(info: &StreamInfo, out: &NegotiatedFormat, volume: f32) -> bool {
+    let same_channels = out.channels == info.channels || (info.channels == 1 && out.channels == 2);
+    out.mode == ShareMode::Exclusive
+        && out.wire == WireFormat::Pcm
+        && info.dsd_rate.is_none()
+        && out.sample_rate == info.sample_rate
+        && same_channels
+        && volume == 1.0
+        && info
+            .bits_per_sample
+            .is_some_and(|b| b <= 24 && b <= out.layout.valid_bits())
 }
 
 impl PlayerStatus {
+    pub fn bit_perfect(&self) -> bool {
+        match (&self.info, &self.negotiated) {
+            (Some(i), Some(n)) => is_bit_perfect(i, n, self.volume),
+            _ => false,
+        }
+    }
     pub fn position_secs(&self) -> f64 {
         self.info.as_ref().map_or(0.0, |i| {
             position::frames_to_secs(self.position_frames, i.sample_rate)
@@ -114,7 +179,13 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(backends: Backends, volume: f32, device_id: Option<String>) -> Self {
+    /// `config` là cấu hình đã lưu của `device_id`. DoP đang bật thì bài đầu tiên không tự phát.
+    pub fn new(
+        backends: Backends,
+        volume: f32,
+        device_id: Option<String>,
+        config: OutputConfig,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(PlayerStatus {
             volume,
@@ -124,7 +195,7 @@ impl Player {
         let st = status.clone();
         let thread = thread::Builder::new()
             .name("tmedia-decode".into())
-            .spawn(move || worker::Worker::new(backends, rx, st, volume, device_id).run())
+            .spawn(move || worker::Worker::new(backends, rx, st, volume, device_id, config).run())
             .ok();
         if thread.is_none() {
             lock(&status).error = Some(PlayerError::OutputFailed(

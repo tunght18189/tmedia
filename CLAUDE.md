@@ -16,12 +16,13 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 - `src/engine/decode/`: `symphonia_source.rs`, `dsf.rs`, `dff.rs`, `dsd_io.rs` (phần chung); trả về chung trait `Source` (1 frame = 1 mẫu mỗi kênh; DSD: 1 bit mỗi kênh). `open()` luôn trả PCM. File cắt cụt là hết bài; lỗi đọc thật là `DecodeError::Io`
 - `src/engine/convert.rs`: đổi mẫu int <-> f32 (24 bit quay vòng chính xác)
 - `src/engine/dsd2pcm.rs`: `Dsd2PcmSource` bọc nguồn DSD, FIR một tầng, ra 88,2/96 kHz, không trễ, giữ mức gốc (không cộng 6 dB)
-- `src/engine/dop.rs`: đóng gói DSD over PCM
-- `src/engine/output/`: trait `Output` (dùng qua `Box<dyn Output>`), `OutputShared` (chỉ atomic), `fill.rs` (lấp buffer thuần: volume/ramp, pause, chờ dữ liệu 100 ms, underrun, eof/drained, flush/ack), `wasapi_out.rs` (Shared; sau này Exclusive, DoP, ASIO)
+- `src/engine/dop.rs`: `DopSource` gói 16 bit DSD mỗi kênh thành một số 0..=65535 trong `Block::Pcm` (`StreamKind::Dop`, frame theo tần số DoP); mở qua `decode::open_dop()`
+- `src/engine/dsd_tone.rs` (sin DSD nhỏ), `src/engine/dop_test.rs` (`play_tone`: phát sin qua DoP, dùng cho dop_check và nút "Thử DoP")
+- `src/engine/output/`: trait `Output` (dùng qua `Box<dyn Output>`), `OutputShared` (chỉ atomic), `fill.rs` (lấp buffer thuần: volume/ramp, pause, chờ dữ liệu 100 ms, underrun, eof/drained, flush/ack), `fill_dop.rs` (như fill nhưng cho DoP: marker liên tục, im lặng 0x69, 200 ms im lặng trước nhạc, 100 ms trước khi dừng), `encode.rs` (mẫu sang byte, thuần), `wasapi_out.rs` (Shared, Exclusive, DoP; sau này ASIO)
 - `src/engine/player/`: `core.rs` (máy trạng thái thuần), `worker.rs` (luồng decode), `position.rs` (tính vị trí/seek), `mod.rs` (`Player`, `Command`, `PlayerStatus`, `Backends` để test bằng bản giả); sau này hàng đợi, gapless
 - `src/library/`: quét thư mục, SQLite, playlist
 - `src/ui/`: giao diện egui, không chứa logic âm thanh; `draw_main` trả `UiAction`, app gửi lệnh sau khi vẽ. `devices.rs`: liệt kê thiết bị ở luồng nền, đối chiếu ID rồi tên
-- `examples/decode_check.rs` (giải mã thử file), `examples/output_check.rs` (liệt kê thiết bị, phát sin thử kênh/pause/flush/drained)
+- `examples/decode_check.rs` (giải mã thử file), `examples/output_check.rs` (liệt kê thiết bị, phát sin thử kênh/pause/flush/drained, thêm `exclusive`), `examples/device_probe.rs` (hỏi định dạng Exclusive, không phát tiếng), `examples/dop_check.rs` (nghe thử DoP: sin nhỏ, chờ gõ xác nhận, rồi file thật)
 - `src/app.rs` (vòng đời cửa sổ), `src/paths.rs` (portable/APPDATA/TEMP), `src/crash.rs`, `src/settings.rs`
 
 ## Lệnh
@@ -58,8 +59,13 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 
 ## Tiến độ bàn giao hiện tại
 - Tech stack: khung đã dựng (xem trên).
-- Đã hoàn thành: giai đoạn 0 (khung, CI, build Windows); giai đoạn 1 (phát PCM qua WASAPI Shared: play/pause/stop/seek/volume, chọn thiết bị, rút thiết bị thì tạm dừng, mở file qua dòng lệnh/hộp thoại/kéo thả). Đã nghe thử đạt trên HiBy FC4 (44.1/48/96 kHz, rút thiết bị); giai đoạn 2 (DSD sang PCM). Đã đo và nghe thử đạt ba file DSF DSD128 thật trên HiBy FC4. Đã merge vào main.
-- Chưa thử bằng file thật: DSD64, DSD256 trở lên, .dff, file nhiều kênh.
-- Đang làm dở: chưa có. Kế tiếp: giai đoạn 3 (Exclusive, DoP). DoP cần nguồn `Block::Dsd` trực tiếp từ `DsfSource`/`DffSource`, không qua `open()`; worker vẫn từ chối `StreamKind::Dsd`.
-- Ghi chú cho giai đoạn sau: hợp đồng DoP đã ghi ở doc comment `WireFormat::Dop`; ring chở f32 (chính xác với nguồn <= 24 bit và DoP 24 bit); số underrun ở dòng định dạng là tạm thời.
+- Đã hoàn thành: giai đoạn 0 (khung, CI, build Windows); giai đoạn 1 (phát PCM qua WASAPI Shared: play/pause/stop/seek/volume, chọn thiết bị, rút thiết bị thì tạm dừng, mở file qua dòng lệnh/hộp thoại/kéo thả). Đã nghe thử đạt trên HiBy FC4 (44.1/48/96 kHz, rút thiết bị); giai đoạn 2 (DSD sang PCM). Đã đo và nghe thử đạt ba file DSF DSD128 thật trên HiBy FC4; giai đoạn 3 (WASAPI Exclusive bit-perfect, DoP, cấu hình theo thiết bị, nút "Thử DoP"). Đã nghe thử và thử tay đạt trên HiBy FC4; DoP bằng DSD128 thật: 352800 Hz, 24 bit 3 byte, đèn chuyển trắng (DSD), underrun 0, trễ 0. Tất cả đã merge vào main.
+- Chưa thử bằng file thật: DSD64, DSD256 trở lên, .dff, file nhiều kênh. Chưa thử: DoP với DSD64 và DSD256, DAC thứ hai (roadmap yêu cầu ít nhất 2 DAC).
+- Đang làm dở: chưa có. Kế tiếp: giai đoạn 4 (hàng đợi, gapless).
+- Khi TMedia giữ Exclusive, trình duyệt (vd. YouTube) mất tiếng và phải tải lại trang sau khi Dừng: hành vi của trình duyệt, không sửa.
+- Exclusive: thử 32 bit, 24 trong 32, 24 gói 3 byte, 16; chỉ `FormatRejected` (gồm E_INVALIDARG) mới sang Shared, bận/bị cấm/đã rút thì báo lỗi; bận thử lại 5 lần cách 100 ms; mono nhân đôi thành 2 kênh; "mặc định của Windows" luôn Shared. "bit-perfect" không tính các đoạn ramp 5 ms.
+- An toàn âm lượng (không được phá): gain gửi thiết bị chỉ lấy từ `Worker::gain()`: 1.0 khi `OutputConfig::locks_gain()` (DoP bật cho thiết bị đó, mọi bài, kể cả khi DoP bị từ chối phải phát PCM), còn lại là thanh trượt; thanh trượt khoá nhưng không bị ghi đè. Thiết bị và cấu hình luôn đổi cùng lúc qua `Command::SetOutput`. Cấu hình đổi, hoặc chuyển sang thiết bị bật DoP: trả thiết bị, giữ vị trí, `awaiting_play` = true, mọi bài mở sau không tự phát tới khi người dùng bấm Phát. Mở app với DoP đã bật cũng vậy.
+- `Settings.device_profiles`: hồ sơ theo ID, theo tên khi ID đổi (so tên qua `output::match_name`, bỏ số thứ tự Windows chèn khi đổi cổng USB: "(2- HiBy FC4)"; chỉ khi không trùng tên và ID cũ không còn cắm). DoP chỉ bật được ở mức đã xác nhận qua hộp "Thử DoP" (`ui/dop_dialog.rs`): sin sạch không xì VÀ đèn/màn hình DAC báo DSD; trả lời "Không đạt" thì thu hồi xác nhận từ mức đó.
+- DoP: thử 24 gói 3 byte, 24 trong 32, 32 bit. File luôn mở bản PCM trước; worker đổi sang nguồn DoP lúc mở output nếu `OutputConfig.dop_max` cho phép. Định dạng bị từ chối hoặc lỗi WASAPI khác thì phát PCM tại chỗ; bận/bị cấm/đã rút thì báo lỗi. `wire` luôn suy ra từ `StreamKind` của nguồn, không đặt riêng: từ DoP lọt vào đường PCM là tiếng ồn cực lớn.
+- Ghi chú cho giai đoạn sau: ring chở f32 (chính xác với nguồn <= 24 bit và DoP 24 bit); số underrun ở dòng định dạng là tạm thời.
 - Lỗi tồn đọng và hướng đã thử: chưa có.

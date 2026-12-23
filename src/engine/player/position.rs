@@ -8,6 +8,12 @@ pub fn frames_to_secs(frames: u64, rate: u32) -> f64 {
     frames as f64 / f64::from(rate)
 }
 
+/// Đổi vị trí sang tần số khác, làm tròn xuống.
+pub fn rescale(frame: u64, from: u32, to: u32) -> u64 {
+    let f = u128::from(frame) * u128::from(to) / u128::from(from.max(1));
+    u64::try_from(f).unwrap_or(u64::MAX)
+}
+
 /// Giây sang frame, kẹp trong [0, total]. Giá trị âm hoặc NaN thành 0.
 pub fn secs_to_frames(secs: f64, rate: u32, total: Option<u64>) -> u64 {
     if !secs.is_finite() || secs <= 0.0 {

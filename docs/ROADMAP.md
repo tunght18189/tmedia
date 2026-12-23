@@ -1,14 +1,16 @@
 # Lộ trình TMedia
 
-Mỗi giai đoạn một nhánh, một phiên Claude Code, và chỉ sang giai đoạn sau khi đạt mục "Xong khi".
+Mỗi giai đoạn một nhánh, một phiên Claude Code, và chỉ sang giai đoạn sau khi đạt mục "Xong khi". ✅ = đã xong.
 
 ## v0.1 - Phát được DSD (quan trọng nhất)
 | Giai đoạn | Việc | Xong khi |
 |---|---|---|
-| 0. Khung | Cấu trúc thư mục, cửa sổ egui trống, crash.log, CI | `cargo run` mở cửa sổ; CI xanh |
-| 1. Phát PCM | symphonia + WASAPI Shared, play/pause/seek/volume, chọn thiết bị | FLAC, MP3, WAV phát 10 phút không giật |
-| 2. DSD sang PCM | Đọc .dsf/.dff, lọc hạ mẫu, seek | DSD64 và DSD128 nghe sạch, đúng tốc độ, đúng kênh trái/phải |
-| 3. Bit-perfect | WASAPI Exclusive, đổi sample rate theo bài, DoP; nút "Thử DoP" phát đoạn ngắn, có cảnh báo vặn nhỏ âm lượng trước | Màn hình DAC báo đúng "DSD64/DSD128"; chạy đúng trên ít nhất 2 DAC khác nhau mà không sửa code, đổi qua lại vẫn nhớ đúng cấu hình từng cái |
+| ✅ 0. Khung | Cấu trúc thư mục, cửa sổ egui trống, crash.log, CI | `cargo run` mở cửa sổ; CI xanh |
+| ✅ 1. Phát PCM | symphonia + WASAPI Shared, play/pause/seek/volume, chọn thiết bị | FLAC, MP3, WAV phát 10 phút không giật |
+| ✅ 2. DSD sang PCM | Đọc .dsf/.dff, lọc hạ mẫu, seek | DSD64 và DSD128 nghe sạch, đúng tốc độ, đúng kênh trái/phải |
+| ✅ 3. Bit-perfect | WASAPI Exclusive, đổi sample rate theo bài, DoP; nút "Thử DoP" phát đoạn ngắn, có cảnh báo vặn nhỏ âm lượng trước | Màn hình DAC báo đúng "DSD64/DSD128"; chạy đúng trên ít nhất 2 DAC khác nhau mà không sửa code, đổi qua lại vẫn nhớ đúng cấu hình từng cái |
+
+Giai đoạn 3 còn chưa thử: DoP với DSD64 và DSD256, DAC thứ hai (mới thử HiBy FC4 với DSD128).
 
 ## v0.2 - Dùng hằng ngày
 | Giai đoạn | Việc | Xong khi |

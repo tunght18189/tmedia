@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
+use super::dop::DopSource;
 use super::dsd2pcm::Dsd2PcmSource;
 
 mod dff;
@@ -29,6 +30,9 @@ pub enum StreamKind {
     Pcm,
     /// DSD 1-bit, đọc ra [`Block::Dsd`].
     Dsd,
+    /// Từ 16 bit DSD chở trong [`Block::Pcm`] (xem [`super::dop::DopSource`]). Không phải mẫu
+    /// âm thanh: gửi vào đường PCM sẽ thành tiếng ồn cực lớn.
+    Dop,
 }
 
 /// Thông tin luồng, cố định trong suốt một bài.
@@ -166,6 +170,22 @@ pub trait Source: Send {
 ///
 /// DSD nhận theo nội dung trước, đuôi file sau: file đặt sai đuôi vẫn mở đúng bộ đọc.
 pub fn open(path: &Path) -> Result<Box<dyn Source>, DecodeError> {
+    match open_dsd(path)? {
+        Some(dsd) => Ok(Box::new(Dsd2PcmSource::new(dsd)?)),
+        None => Ok(Box::new(SymphoniaSource::open(path)?)),
+    }
+}
+
+/// Mở file DSD để phát qua DoP ([`StreamKind::Dop`]). File không phải DSD thì trả lỗi.
+pub fn open_dop(path: &Path) -> Result<Box<dyn Source>, DecodeError> {
+    match open_dsd(path)? {
+        Some(dsd) => Ok(Box::new(DopSource::new(dsd)?)),
+        None => Err(DecodeError::Unsupported("file không phải DSD".into())),
+    }
+}
+
+/// Mở bằng bộ đọc DSD, hoặc `None` nếu không phải file DSD.
+fn open_dsd(path: &Path) -> Result<Option<Box<dyn Source>>, DecodeError> {
     let mut magic = Vec::new();
     File::open(path)?.take(4).read_to_end(&mut magic)?;
     let ext = path
@@ -184,9 +204,9 @@ pub fn open(path: &Path) -> Result<Box<dyn Source>, DecodeError> {
                     .into(),
             ));
         }
-        _ => return Ok(Box::new(SymphoniaSource::open(path)?)),
+        _ => return Ok(None),
     };
-    Ok(Box::new(Dsd2PcmSource::new(dsd)?))
+    Ok(Some(dsd))
 }
 
 #[cfg(test)]
@@ -256,6 +276,7 @@ pub(crate) mod testutil {
     use std::path::Path;
 
     use super::{Block, ReadStatus, Source};
+    use crate::engine::dsd_tone::SigmaDelta;
 
     /// Ghi WAV PCM nguyên. `samples` xen kẽ, mỗi giá trị nằm trong dải của `bits`.
     /// `claimed_frames` khác `None` thì header khai số frame đó (để giả lập file cắt cụt).
@@ -311,33 +332,18 @@ pub(crate) mod testutil {
             .collect()
     }
 
-    /// Sin 1-bit (MSB trước) từ bộ điều chế sigma-delta bậc 4 dạng error-feedback,
-    /// NTF = B/A. Bậc 2 ở DSD64 quá ồn để kiểm được ngưỡng 80 dB.
+    /// Sin 1-bit (MSB trước).
     pub fn sigma_delta_sine(rate: u32, freq: f64, amp: f64, bytes: usize) -> Vec<u8> {
-        const B: [f64; 4] = [-4.0, 6.0, -4.0, 1.0];
-        const A: [f64; 4] = [
-            -3.1943643157760073,
-            3.892021387732836,
-            -2.1358363653772883,
-            0.4444445977805329,
-        ];
         let w = 2.0 * std::f64::consts::PI * freq / f64::from(rate);
-        // e và h của 4 bit trước, mới nhất ở đầu.
-        let (mut e, mut h) = ([0.0f64; 4], [0.0f64; 4]);
+        let mut m = SigmaDelta::default();
         let mut n = 0u64;
         (0..bytes)
             .map(|_| {
-                let mut byte = 0u8;
-                for _ in 0..8 {
-                    let h0: f64 = (0..4).map(|i| (B[i] - A[i]) * e[i] - A[i] * h[i]).sum();
-                    let v = amp * (w * n as f64).sin() + h0;
-                    let y = if v >= 0.0 { 1.0 } else { -1.0 };
-                    e = [y - v, e[0], e[1], e[2]];
-                    h = [h0, h[0], h[1], h[2]];
-                    byte = byte << 1 | u8::from(y > 0.0);
+                (0..8).fold(0u8, |byte, _| {
+                    let bit = m.push(amp * (w * n as f64).sin());
                     n += 1;
-                }
-                byte
+                    byte << 1 | u8::from(bit)
+                })
             })
             .collect()
     }
