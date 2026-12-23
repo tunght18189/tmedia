@@ -29,6 +29,28 @@ pub fn slider_to_gain(p: f32) -> f32 {
     p * p
 }
 
+/// Lấy mọi sự kiện phím Space không kèm phím bổ trợ ra khỏi `events` (để nút đang focus không
+/// nhận thêm), và trả true nếu có một lần nhấn mới. Sự kiện lặp khi giữ phím bị bỏ qua.
+pub fn take_space_press(events: &mut Vec<egui::Event>) -> bool {
+    let mut fresh = false;
+    events.retain(|e| match e {
+        egui::Event::Key {
+            key: egui::Key::Space,
+            pressed,
+            repeat,
+            modifiers,
+            ..
+        } if modifiers.is_none() => {
+            if *pressed && !*repeat {
+                fresh = true;
+            }
+            false
+        }
+        _ => true,
+    });
+    fresh
+}
+
 /// Giữ giá trị thanh seek ổn định: đang kéo thì không nhảy theo vị trí phát; vừa thả thì giữ
 /// giá trị đã chọn tới khi player tới đó (hoặc quá [`SeekBar::HOLD`]).
 #[derive(Debug, Default)]
@@ -311,6 +333,34 @@ mod tests {
         assert_eq!(b.shown(0.3, t0 + Duration::from_millis(50)), 0.72);
         assert_eq!(b.shown(0.721, t0 + Duration::from_millis(80)), 0.721);
         assert_eq!(b.shown(0.75, t0 + Duration::from_millis(90)), 0.75);
+    }
+
+    fn space(pressed: bool, repeat: bool, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn space_ignores_key_repeat() {
+        let none = egui::Modifiers::NONE;
+        let mut ev = vec![space(true, false, none)];
+        assert!(take_space_press(&mut ev));
+        assert!(ev.is_empty());
+        // Giữ phím: chỉ sự kiện lặp, không toggle; vẫn lấy khỏi hàng đợi.
+        let mut ev = vec![space(true, true, none), space(true, true, none)];
+        assert!(!take_space_press(&mut ev));
+        assert!(ev.is_empty());
+        let mut ev = vec![space(false, false, none)];
+        assert!(!take_space_press(&mut ev));
+        // Có phím bổ trợ (vd. Ctrl+Space): không đụng tới.
+        let mut ev = vec![space(true, false, egui::Modifiers::CTRL)];
+        assert!(!take_space_press(&mut ev));
+        assert_eq!(ev.len(), 1);
     }
 
     #[test]

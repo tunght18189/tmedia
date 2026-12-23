@@ -191,6 +191,11 @@ pub fn fill(
     }
     let take = st.take_ramped(rx, rest, max, target);
     rest[take * ch..].fill(0.0);
+    // Đang đóng mà ring đã rỗng (vd. hết bài tự nhiên): phần còn lại là im lặng, không còn gì
+    // để ramp, nên về 0 ngay để close_done() không phải chờ hết thời gian chờ đóng.
+    if st.closing && rx.is_empty() {
+        st.gain = 0.0;
+    }
     let missing = wanted - fade - take;
 
     // 3. Thống kê và drained.
@@ -506,6 +511,27 @@ mod tests {
         assert!(r.flushed);
         assert!(out.iter().all(|&s| s == 0.0));
         assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn closing_with_empty_ring_finishes_immediately() {
+        let (mut st, mut tx, mut rx, sh) = setup(2, 4096);
+        push_frames(&mut tx, &ones(1000, 2), 2);
+        let mut out = vec![0.0; 1000 * 2];
+        fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert_eq!(st.gain(), 1.0);
+        assert!(rx.is_empty(), "hết bài: ring rỗng");
+        st.begin_close();
+        // Thiết bị còn 1000 frame thật: chưa xong, nhưng gain đã về 0 ngay.
+        fill(&mut st, &mut rx, &sh, &mut out[..20], 1000);
+        assert_eq!(st.gain(), 0.0);
+        assert!(!st.close_done());
+        // Thiết bị còn 1000 thật + 10 im lặng. Còn 20 frame nghĩa là vẫn còn 10 frame thật.
+        fill(&mut st, &mut rx, &sh, &mut out[..20], 20);
+        assert!(!st.close_done());
+        // Chỉ còn im lặng (10 frame ghi trước + 10 vừa ghi): xong ngay, không chờ thêm.
+        fill(&mut st, &mut rx, &sh, &mut out[..20], 20);
+        assert!(st.close_done());
     }
 
     #[test]

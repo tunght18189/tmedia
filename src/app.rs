@@ -170,10 +170,10 @@ impl eframe::App for TMediaApp {
             self.save_settings();
         }
 
-        // Space: phát/tạm dừng, trừ khi đang gõ trong ô nhập chữ. Lấy phím trước để nút
-        // đang focus không nhận thêm lần nữa.
+        // Space: phát/tạm dừng, trừ khi đang gõ trong ô nhập chữ; bỏ qua lặp khi giữ phím.
+        // Lấy phím trước để nút đang focus không nhận thêm lần nữa.
         if !ctx.text_edit_focused()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+            && ctx.input_mut(|i| crate::ui::take_space_press(&mut i.events))
             && self.device_missing.is_none()
         {
             self.player.send(Command::TogglePause);
