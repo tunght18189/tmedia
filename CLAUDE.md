@@ -58,7 +58,8 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 
 ## Tiến độ bàn giao hiện tại
 - Tech stack: khung đã dựng (xem trên).
-- Đã hoàn thành: giai đoạn 0 (khung, CI, build Windows); giai đoạn 1 (phát PCM qua WASAPI Shared: play/pause/stop/seek/volume, chọn thiết bị, rút thiết bị thì tạm dừng, mở file qua dòng lệnh/hộp thoại/kéo thả). Đã nghe thử đạt trên HiBy FC4 (44.1/48/96 kHz, rút thiết bị). Đã merge vào main.
-- Đang làm dở: giai đoạn 2 (DSD sang PCM) trên nhánh `feat/dsd`: code và test xong, CHƯA nghe thử bằng file thật, chưa merge. Kế tiếp: nghe thử DSD64/DSD128, rồi giai đoạn 3 (Exclusive, DoP). DoP cần nguồn `Block::Dsd` trực tiếp từ `DsfSource`/`DffSource`, không qua `open()`; worker vẫn từ chối `StreamKind::Dsd`.
+- Đã hoàn thành: giai đoạn 0 (khung, CI, build Windows); giai đoạn 1 (phát PCM qua WASAPI Shared: play/pause/stop/seek/volume, chọn thiết bị, rút thiết bị thì tạm dừng, mở file qua dòng lệnh/hộp thoại/kéo thả). Đã nghe thử đạt trên HiBy FC4 (44.1/48/96 kHz, rút thiết bị); giai đoạn 2 (DSD sang PCM). Đã đo và nghe thử đạt ba file DSF DSD128 thật trên HiBy FC4. Đã merge vào main.
+- Chưa thử bằng file thật: DSD64, DSD256 trở lên, .dff, file nhiều kênh.
+- Đang làm dở: chưa có. Kế tiếp: giai đoạn 3 (Exclusive, DoP). DoP cần nguồn `Block::Dsd` trực tiếp từ `DsfSource`/`DffSource`, không qua `open()`; worker vẫn từ chối `StreamKind::Dsd`.
 - Ghi chú cho giai đoạn sau: hợp đồng DoP đã ghi ở doc comment `WireFormat::Dop`; ring chở f32 (chính xác với nguồn <= 24 bit và DoP 24 bit); số underrun ở dòng định dạng là tạm thời.
 - Lỗi tồn đọng và hướng đã thử: chưa có.
