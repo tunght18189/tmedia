@@ -14,6 +14,9 @@ use crate::settings::{DOP_LEVELS, DeviceProfile};
 pub mod devices;
 pub mod dop_dialog;
 
+/// Phiên bản hiện ở góc cửa sổ, vd. "v0.1.0".
+const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 /// Việc UI muốn app làm.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
@@ -218,6 +221,14 @@ pub struct UiView<'a> {
 /// Màn hình chính.
 pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<UiAction> {
     let mut actions = Vec::new();
+    // Phiên bản ở góc phải dưới; vẽ trước CentralPanel để luôn có chỗ khi cửa sổ thấp.
+    egui::Panel::bottom("phien-ban")
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak(APP_VERSION);
+            });
+        });
     egui::CentralPanel::default().show(ui, |ui| {
         let s = view.status;
         ui.heading(
@@ -570,7 +581,13 @@ mod tests {
                 assert_eq!(draw_main(ui, &mut state, &view), []);
             });
             out.textures_delta.clear();
-            assert!(!out.shapes.is_empty());
+            assert!(
+                out.shapes.iter().any(|s| matches!(
+                    &s.shape,
+                    egui::Shape::Text(t) if t.galley.text() == APP_VERSION
+                )),
+                "phải hiện phiên bản app"
+            );
             assert_eq!(state.volume, 0.3, "khoá không đổi giá trị thanh trượt");
         }
     }

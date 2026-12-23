@@ -23,12 +23,16 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 - `src/library/`: quét thư mục, SQLite, playlist
 - `src/ui/`: giao diện egui, không chứa logic âm thanh; `draw_main` trả `UiAction`, app gửi lệnh sau khi vẽ. `devices.rs`: liệt kê thiết bị ở luồng nền, đối chiếu ID rồi tên
 - `examples/decode_check.rs` (giải mã thử file), `examples/output_check.rs` (liệt kê thiết bị, phát sin thử kênh/pause/flush/drained, thêm `exclusive`), `examples/device_probe.rs` (hỏi định dạng Exclusive, không phát tiếng), `examples/dop_check.rs` (nghe thử DoP: sin nhỏ, chờ gõ xác nhận, rồi file thật)
+- `build.rs` + winresource (chỉ build-dependency): nhúng `assets/tmedia.ico` và thông tin file vào exe. `assets/tmedia-256.png`: icon cửa sổ
 - `src/app.rs` (vòng đời cửa sổ), `src/paths.rs` (portable/APPDATA/TEMP), `src/crash.rs`, `src/settings.rs`
 
 ## Lệnh
 - Kiểm nhanh: `cargo check -q 2>&1 | tail -40`
 - Trước commit: `cargo fmt`, `cargo test -q`, `cargo clippy --all-targets -- -D warnings`
 - Chạy: `cargo run --release -- "duong-dan\bai.dsf"`
+
+- Khi thêm/nâng crate và trước mỗi bản phát hành, sinh lại giấy phép: `cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.txt` (cài: `cargo install cargo-about --locked --features cli`). Giấy phép lạ làm lệnh báo lỗi: xem xét rồi mới thêm vào `about.toml`
+- Không build cùng lúc với `cargo test`: test của player phụ thuộc thời gian, máy quá tải thì hỏng oan
 
 ## Quy tắc âm thanh (không được phá)
 - Ba luồng: UI -> (lệnh) -> decode -> (rtrb) -> output. Luồng output không cấp phát bộ nhớ, không khoá mutex, không đọc file, không ghi log.

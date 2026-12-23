@@ -1,7 +1,7 @@
 ﻿; Bộ cài TMedia (Inno Setup 6). Build:  iscc installer\TMedia.iss
 ; Cài cho người dùng hiện tại, không cần quyền Administrator.
 ; Trang "Chế độ cài đặt" cho chọn: Cài bình thường hoặc Portable (giải nén vào thư mục tuỳ ý, không ghi registry).
-; Liên kết file nhạc ("Open with") để giai đoạn 8. Chưa có icon riêng.
+; Liên kết file nhạc ("Open with") để giai đoạn 8.
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
@@ -18,6 +18,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\dist
 OutputBaseFilename=TMedia-Setup
+SetupIconFile=..\assets\tmedia.ico
 UninstallDisplayIcon={app}\TMedia.exe
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -36,6 +37,7 @@ Name: "desktopicon"; Description: "Tạo lối tắt ngoài Desktop"; Check: not
 [Files]
 Source: "..\target\release\TMedia.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Dirs]
 Name: "{app}\TMedia-data"; Check: IsPortable

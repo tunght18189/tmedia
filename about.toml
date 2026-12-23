@@ -1,0 +1,20 @@
+# Cấu hình cargo-about để sinh THIRD-PARTY-LICENSES.txt (lệnh trong CLAUDE.md).
+# Giấy phép ngoài danh sách này làm lệnh báo lỗi: xem xét rồi mới thêm.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "MPL-2.0",
+    "BSL-1.0",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+targets = ["x86_64-pc-windows-msvc"]
+# Chỉ liệt kê mã thật sự nằm trong exe.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+[private]
+ignore = true

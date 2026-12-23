@@ -22,6 +22,9 @@ const AUDIO_EXTS: &[&str] = &[
     "flac", "mp3", "wav", "m4a", "mp4", "aac", "ogg", "oga", "dsf", "dff",
 ];
 
+/// Icon cửa sổ và thanh tác vụ (icon của file exe do `build.rs` nhúng).
+const WINDOW_ICON: &[u8] = include_bytes!("../assets/tmedia-256.png");
+
 /// Độ dài sin của hộp "Thử DoP".
 const TONE_SECS: f64 = 4.0;
 
@@ -420,12 +423,17 @@ pub fn run(
     settings_path: PathBuf,
     initial_file: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("TMedia")
+        .with_inner_size([settings.window_width, settings.window_height])
+        .with_min_inner_size([480.0, 320.0])
+        .with_drag_and_drop(true);
+    // Icon hỏng thì vẫn mở cửa sổ bình thường.
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(WINDOW_ICON) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("TMedia")
-            .with_inner_size([settings.window_width, settings.window_height])
-            .with_min_inner_size([480.0, 320.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -441,4 +449,15 @@ pub fn run(
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_icon_decodes() {
+        let icon = eframe::icon_data::from_png_bytes(WINDOW_ICON).expect("icon PNG hợp lệ");
+        assert_eq!((icon.width, icon.height), (256, 256));
+    }
 }

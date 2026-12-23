@@ -451,7 +451,10 @@ fn random_commands_never_hang() {
             }
             thread::sleep(Duration::from_millis(rnd(4)));
         }
+        // Xoá mọi sự cố chưa kịp xảy ra, để nó không đánh trúng lần phát kiểm tra cuối.
         ctl.stall.store(false, Ordering::SeqCst);
+        ctl.lose.store(false, Ordering::SeqCst);
+        ctl.fail.store(false, Ordering::SeqCst);
         // Player vẫn phản hồi sau chuỗi lệnh.
         p.send(Command::Stop);
         p.send(set_output(None, false));
