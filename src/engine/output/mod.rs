@@ -9,10 +9,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 mod encode;
 mod fill;
+mod fill_dop;
 mod wasapi_out;
 
-pub use encode::{SampleLayout, encode_pcm};
+pub use encode::{SampleLayout, encode_dop, encode_pcm};
 pub use fill::{FillReport, FillState, PRIME_MS, RAMP_MS, fill};
+pub use fill_dop::{DOP_LEAD_IN_MS, DOP_LEAD_OUT_MS, DopFillState, fill_dop};
 
 /// Một thiết bị phát, lấy lúc chạy từ Windows. Không viết cứng tên thiết bị trong code.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,9 +38,7 @@ pub enum ShareMode {
 pub enum WireFormat {
     /// PCM thường: ring chở mẫu f32 trong [-1, 1), output áp volume và ramp.
     Pcm,
-    /// DSD over PCM (giai đoạn 3, chưa có code; hiện trả [`OutputError::Unsupported`]).
-    ///
-    /// Hợp đồng khi làm:
+    /// DSD over PCM (`fill_dop.rs`). Hợp đồng:
     /// - Chỉ dùng với [`ShareMode::Exclusive`], khung PCM 24-bit ở tần số DSD / 16
     ///   (DSD64 = 176 400 Hz, DSD128 = 352 800 Hz, DSD256 = 705 600 Hz).
     /// - Mỗi mẫu trong ring chở 16 bit DSD của một kênh (MSB là bit đến trước), không phải âm lượng.
@@ -345,8 +345,9 @@ pub fn open(
     rx: rtrb::Consumer<f32>,
     shared: Arc<OutputShared>,
 ) -> Result<Box<dyn Output>, OutputError> {
-    if req.wire == WireFormat::Dop {
-        return Err(OutputError::Unsupported("DoP (giai đoạn 3)".into()));
+    // Shared đi qua bộ trộn của Windows: marker sẽ hỏng và thành tiếng ồn.
+    if req.wire == WireFormat::Dop && req.mode != ShareMode::Exclusive {
+        return Err(OutputError::Unsupported("DoP chỉ chạy ở Exclusive".into()));
     }
     if req.channels == 0 || req.sample_rate == 0 {
         return Err(OutputError::Unsupported("định dạng rỗng".into()));
@@ -437,22 +438,17 @@ mod tests {
     }
 
     #[test]
-    fn dop_is_rejected_for_now() {
+    fn dop_is_rejected_in_shared() {
         let s = OutputShared::new();
-        let mk = |mode, wire| OutputRequest {
+        let req = OutputRequest {
             device_id: None,
-            mode,
-            wire,
-            sample_rate: 44_100,
+            mode: ShareMode::Shared,
+            wire: WireFormat::Dop,
+            sample_rate: 176_400,
             channels: 2,
         };
-        for mode in [ShareMode::Shared, ShareMode::Exclusive] {
-            let (_tx, rx) = new_ring(44_100, 2, 10);
-            assert!(matches!(
-                open(mk(mode, WireFormat::Dop), rx, s.clone()),
-                Err(OutputError::Unsupported(_))
-            ));
-        }
+        let (_tx, rx) = new_ring(176_400, 2, 10);
+        assert!(matches!(open(req, rx, s), Err(OutputError::Unsupported(_))));
     }
 
     #[test]

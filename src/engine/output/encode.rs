@@ -22,6 +22,9 @@ impl SampleLayout {
     /// Thứ tự thử cho PCM Exclusive: nhiều bit trước, để không mất bit của nguồn.
     pub const PCM_EXCLUSIVE: [Self; 4] = [Self::I32, Self::I24In32, Self::I24Packed, Self::I16];
 
+    /// Thứ tự thử cho DoP. Khung DoP cần đủ 24 bit, nên không bao giờ dùng 16 bit.
+    pub const DOP: [Self; 3] = [Self::I24Packed, Self::I24In32, Self::I32];
+
     /// Số byte một mẫu chiếm trong bộ đệm.
     pub fn container_bytes(self) -> usize {
         match self {
@@ -68,12 +71,27 @@ pub fn encode_pcm(samples: &[f32], layout: SampleLayout, repeat: usize, out: &mu
     }
 }
 
+/// Ghi mẫu DoP 24 bit (marker ở byte cao nhất) vào `out`. Ở ô 32 bit, khung nằm ở 24 bit cao và
+/// byte thấp nhất bằng 0. Dạng không chở được DoP thì ghi 0 (không bao giờ được chọn).
+pub fn encode_dop(words: &[u32], layout: SampleLayout, repeat: usize, out: &mut [u8]) {
+    match layout {
+        SampleLayout::I24Packed => put(words, repeat, out, |w| {
+            let [a, b, c, _] = w.to_le_bytes();
+            [a, b, c]
+        }),
+        SampleLayout::I24In32 | SampleLayout::I32 => {
+            put(words, repeat, out, |w| (w << 8).to_le_bytes());
+        }
+        SampleLayout::F32 | SampleLayout::I16 => out.fill(0),
+    }
+}
+
 #[inline]
-fn put<const N: usize>(
-    samples: &[f32],
+fn put<T: Copy, const N: usize>(
+    samples: &[T],
     repeat: usize,
     out: &mut [u8],
-    to_bytes: impl Fn(f32) -> [u8; N],
+    to_bytes: impl Fn(T) -> [u8; N],
 ) {
     debug_assert_eq!(out.len(), samples.len() * repeat * N);
     for (cell, &s) in out.chunks_exact_mut(N * repeat.max(1)).zip(samples) {
@@ -128,6 +146,22 @@ mod tests {
             enc(&s, I16, 1),
             [0x34, 0x12, 0xFE, 0xFF, 0, 0x80, 0xFF, 0x7F]
         );
+    }
+
+    #[test]
+    fn dop_frame_has_marker_on_top_and_first_dsd_byte_next() {
+        // DSD tới theo thứ tự 0x12 rồi 0x34.
+        let words = [0x05_1234, 0xFA_6969];
+        let run = |layout: SampleLayout, repeat: usize| {
+            let mut out = vec![0xEE; words.len() * repeat * layout.container_bytes()];
+            encode_dop(&words, layout, repeat, &mut out);
+            out
+        };
+        assert_eq!(run(I24Packed, 1), [0x34, 0x12, 0x05, 0x69, 0x69, 0xFA]);
+        for l in [I24In32, I32] {
+            assert_eq!(run(l, 1), [0, 0x34, 0x12, 0x05, 0, 0x69, 0x69, 0xFA]);
+        }
+        assert_eq!(run(I24Packed, 2)[..6], [0x34, 0x12, 0x05, 0x34, 0x12, 0x05]);
     }
 
     #[test]

@@ -58,7 +58,20 @@ fn open(p: &Player, name: &str, autoplay: bool) {
 fn set_output(device: Option<&str>, exclusive: bool) -> Command {
     Command::SetOutput {
         device_id: device.map(Into::into),
-        config: OutputConfig { exclusive },
+        config: OutputConfig {
+            exclusive,
+            dop_max: None,
+        },
+    }
+}
+
+fn set_dop(device: Option<&str>, dop_max: Option<u32>) -> Command {
+    Command::SetOutput {
+        device_id: device.map(Into::into),
+        config: OutputConfig {
+            exclusive: true,
+            dop_max,
+        },
     }
 }
 
@@ -397,7 +410,15 @@ fn random_commands_never_hang() {
                 .wrapping_add(1_442_695_040_888_963_407);
             (seed >> 33) % n
         };
-        let names = ["a.flac", "short.wav", "missing.mp3", "fail.flac", "x.dsd"];
+        let names = [
+            "a.flac",
+            "short.wav",
+            "missing.mp3",
+            "fail.flac",
+            "x.dsd",
+            "sacd.dsf",
+            "sacd-2.dsf",
+        ];
         for _ in 0..200 {
             let cmd = match rnd(10) {
                 0 => Command::Open {
@@ -411,7 +432,10 @@ fn random_commands_never_hang() {
                 6 | 7 => Command::Seek(secs(rnd(70 * u64::from(RATE)))),
                 8 => {
                     let dev = [None, Some("d1"), Some("d2")][rnd(3) as usize];
-                    set_output(dev, rnd(2) == 0)
+                    match rnd(3) {
+                        0 => set_output(dev, rnd(2) == 0),
+                        _ => set_dop(dev, [None, Some(64)][rnd(2) as usize]),
+                    }
                 }
                 _ => Command::SetVolume(rnd(101) as f32 / 100.0),
             };
@@ -437,6 +461,10 @@ fn random_commands_never_hang() {
         playing_past(&p, 100);
         drop(p);
         assert_eq!(ctl.alive.load(Ordering::SeqCst), 0);
+        assert!(
+            !ctl.overload.load(Ordering::SeqCst),
+            "DoP lọt vào đường PCM"
+        );
     });
 }
 
@@ -552,7 +580,10 @@ fn busy_or_forbidden_is_reported_without_falling_back() {
                 s.error,
                 Some(PlayerError::OutputOpenFailed(err.to_string()))
             );
-            assert_eq!(*ctl.modes.lock().expect("lock"), [ShareMode::Exclusive]);
+            assert_eq!(
+                *ctl.modes.lock().expect("lock"),
+                [(ShareMode::Exclusive, WireFormat::Pcm)]
+            );
             // Thiết bị rảnh lại: bấm Phát là được.
             *ctl.exclusive_error.lock().expect("lock") = None;
             p.send(Command::Play);
@@ -571,7 +602,133 @@ fn device_removed_while_opening_is_device_lost() {
         let s = wait_for(&p, "báo rút thiết bị", |s| s.error.is_some());
         assert_eq!(s.error, Some(PlayerError::DeviceLost));
         assert_eq!(s.state, PlayState::Paused);
-        assert_eq!(*ctl.modes.lock().expect("lock"), [ShareMode::Exclusive]);
+        assert_eq!(
+            *ctl.modes.lock().expect("lock"),
+            [(ShareMode::Exclusive, WireFormat::Pcm)]
+        );
+    });
+}
+
+fn wire_of(s: &PlayerStatus) -> Option<(ShareMode, WireFormat)> {
+    s.negotiated.as_ref().map(|n| (n.mode, n.wire))
+}
+
+const EX_DOP: (ShareMode, WireFormat) = (ShareMode::Exclusive, WireFormat::Dop);
+const EX_PCM: (ShareMode, WireFormat) = (ShareMode::Exclusive, WireFormat::Pcm);
+const SH_PCM: (ShareMode, WireFormat) = (ShareMode::Shared, WireFormat::Pcm);
+
+#[test]
+fn dop_is_used_only_when_allowed() {
+    with_timeout(20, || {
+        for (dev, max, file, want) in [
+            (Some("dac"), Some(64), "sacd.dsf", EX_DOP),
+            (Some("dac"), Some(256), "sacd.dsf", EX_DOP),
+            (Some("dac"), Some(32), "sacd.dsf", EX_PCM),
+            (Some("dac"), None, "sacd.dsf", EX_PCM),
+            (Some("dac"), Some(64), "a.flac", EX_PCM),
+            (None, Some(64), "sacd.dsf", SH_PCM),
+        ] {
+            let (p, ctl) = new_player();
+            p.send(set_dop(dev, max));
+            open(&p, file, true);
+            let s = playing_past(&p, 100);
+            assert_eq!(wire_of(&s), Some(want), "{dev:?} {max:?} {file}");
+            assert_eq!(s.fallback, None);
+            let dop = want == EX_DOP;
+            let info = s.info.as_ref().expect("info");
+            assert_eq!(info.kind == decode::StreamKind::Dop, dop);
+            assert_eq!(info.sample_rate, if dop { 4 * RATE } else { RATE });
+            assert_eq!(s.duration_secs(), Some(60.0));
+            drop(p);
+            assert!(!ctl.overload.load(Ordering::SeqCst));
+        }
+    });
+}
+
+#[test]
+fn rejected_dop_plays_pcm_at_same_position() {
+    let rejected = || OutputError::FormatRejected {
+        sample_rate: 4 * RATE,
+        channels: 2,
+        code: 0x8889_0008,
+    };
+    with_timeout(20, move || {
+        // (PCM Exclusive có mở được không, các lần mở mong đợi)
+        for (pcm_error, want) in [
+            (None, vec![EX_DOP, EX_PCM]),
+            (Some(rejected()), vec![EX_DOP, EX_PCM, SH_PCM]),
+        ] {
+            let (p, ctl) = new_player();
+            *ctl.dop_error.lock().expect("lock") = Some(rejected());
+            *ctl.exclusive_error.lock().expect("lock") = pcm_error;
+            p.send(set_dop(Some("dac"), Some(64)));
+            open(&p, "sacd.dsf", false);
+            p.send(Command::Seek(20.0));
+            p.send(Command::Play);
+            let s = playing_past(&p, 20 * u64::from(RATE));
+            assert!(s.position_secs() < 25.0);
+            assert_eq!(*ctl.modes.lock().expect("lock"), want);
+            assert!(s.fallback.expect("lý do").contains("đang phát PCM"));
+            assert_eq!(s.error, None);
+            drop(p);
+            assert!(!ctl.overload.load(Ordering::SeqCst));
+        }
+    });
+}
+
+#[test]
+fn busy_dop_is_reported_without_trying_pcm() {
+    with_timeout(10, || {
+        for err in [OutputError::Busy, OutputError::ExclusiveNotAllowed] {
+            let (p, ctl) = new_player();
+            *ctl.dop_error.lock().expect("lock") = Some(err.clone());
+            p.send(set_dop(Some("dac"), Some(64)));
+            open(&p, "sacd.dsf", true);
+            let s = wait_for(&p, "báo lỗi", |s| s.error.is_some());
+            assert_eq!(
+                s.error,
+                Some(PlayerError::OutputOpenFailed(err.to_string()))
+            );
+            assert_eq!(s.state, PlayState::Paused);
+            assert_eq!(*ctl.modes.lock().expect("lock"), [EX_DOP]);
+        }
+    });
+}
+
+#[test]
+fn toggling_dop_while_paused_keeps_position() {
+    with_timeout(10, || {
+        let (p, ctl) = new_player();
+        p.send(set_dop(Some("dac"), Some(64)));
+        open(&p, "sacd.dsf", true);
+        playing_past(&p, 1000);
+        p.send(Command::Seek(30.0));
+        let s = wait_for(&p, "seek", |s| s.position_secs() > 30.0);
+        assert!(s.position_secs() < 35.0);
+        p.send(Command::Pause);
+        wait_for(&p, "pause", |s| s.state == PlayState::Paused);
+        settled(&p);
+        let secs0 = p.status().position_secs();
+        for (max, want) in [(None, EX_PCM), (Some(64), EX_DOP)] {
+            p.send(set_dop(Some("dac"), max));
+            let s = wait_for(&p, "đổi dạng", |s| wire_of(s) == Some(want));
+            assert!((s.position_secs() - secs0).abs() <= 1.0 / f64::from(RATE));
+            assert_eq!(s.state, PlayState::Paused);
+        }
+        drop(p);
+        assert!(!ctl.overload.load(Ordering::SeqCst));
+    });
+}
+
+#[test]
+fn dop_track_ends_and_releases_device() {
+    with_timeout(10, || {
+        let (p, ctl) = new_player();
+        p.send(set_dop(Some("dac"), Some(64)));
+        open(&p, "sacd-short.dsf", true);
+        wait_for(&p, "phát", |s| s.state == PlayState::Playing);
+        wait_for(&p, "hết bài", |s| s.state == PlayState::Stopped);
+        assert_eq!(ctl.alive.load(Ordering::SeqCst), 0);
     });
 }
 

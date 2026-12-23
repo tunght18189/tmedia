@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use super::core::{Effect, Event, PlayState, PlayerCore};
 use super::{Backends, Command, OutputConfig, PlayerStatus, coalesce_seeks, lock, position};
-use crate::engine::decode::{Block, ReadStatus, Source, StreamInfo, StreamKind};
+use crate::engine::decode::{
+    Block, DecodeError, ReadStatus, Source, StreamInfo, StreamKind, dsd_multiple,
+};
 use crate::engine::output::{
     NegotiatedFormat, Output, OutputError, OutputRequest, OutputShared, ShareMode, WireFormat,
     new_ring, push_frames,
@@ -62,7 +64,7 @@ pub(super) struct Worker {
     /// Underrun của các output trước trong cùng bài.
     underruns_before: u64,
     late_before: u64,
-    /// Lý do phải dùng Shared thay cho Exclusive ở output hiện tại.
+    /// Output hiện tại khác cấu hình người dùng chọn: đang dùng gì và vì sao.
     fallback: Option<String>,
 
     volume: f32,
@@ -230,7 +232,7 @@ impl Worker {
         self.late_before = 0;
         match (self.backends.open_source)(&path) {
             Ok(src) if src.info().kind != StreamKind::Pcm => {
-                self.apply(Event::OpenFailed("DSD chưa hỗ trợ (giai đoạn 2)".into()));
+                self.apply(Event::OpenFailed("nguồn trả DSD thô cho đường PCM".into()));
             }
             Ok(src) => {
                 self.source = Some(src);
@@ -272,46 +274,124 @@ impl Worker {
         if self.out.is_some() {
             return;
         }
+        self.fallback = None;
         let Some(info) = self.source.as_ref().map(|s| s.info().clone()) else {
             return;
         };
+        let mut notes: Vec<String> = Vec::new();
+        let mut dop = self.wants_dop(&info);
+        if dop != (info.kind == StreamKind::Dop)
+            && let Err(e) = self.switch_source(dop)
+        {
+            if !dop {
+                return self.source_failed(e);
+            }
+            notes.push(format!("DoP: {e}; đang phát PCM"));
+            dop = false;
+        }
         if self.need_resync && !self.resync_source(self.latched) {
             return;
         }
-        self.fallback = None;
+        if dop {
+            match self.open_output(ShareMode::Exclusive) {
+                // Bận, bị cấm, đã rút: PCM Exclusive cũng sẽ hỏng, nên báo lỗi luôn.
+                Err(
+                    e @ (OutputError::FormatRejected { .. }
+                    | OutputError::Unsupported(_)
+                    | OutputError::Wasapi { .. }),
+                ) => {
+                    notes.push(format!("DoP: {e}; đang phát PCM"));
+                    if let Err(e) = self.switch_source(false) {
+                        return self.source_failed(e);
+                    }
+                    if !self.resync_source(self.latched) {
+                        return;
+                    }
+                }
+                r => return self.output_result(r, notes),
+            }
+        }
         let exclusive = self.config.exclusive && self.device_id.is_some();
         let result = if exclusive {
-            match self.open_output(&info, ShareMode::Exclusive) {
+            match self.open_output(ShareMode::Exclusive) {
                 // Chỉ khi thiết bị không nhận định dạng mới chuyển sang Shared, và ghi rõ lý do.
                 // Bận, bị cấm hay đã rút thì báo lỗi.
                 Err(e @ OutputError::FormatRejected { .. }) => {
-                    self.fallback = Some(e.to_string());
-                    self.open_output(&info, ShareMode::Shared)
+                    notes.push(format!("Exclusive: {e}; đang dùng Shared"));
+                    self.open_output(ShareMode::Shared)
                 }
                 r => r,
             }
         } else {
-            self.open_output(&info, ShareMode::Shared)
+            self.open_output(ShareMode::Shared)
         };
+        self.output_result(result, notes);
+    }
+
+    fn output_result(&mut self, result: Result<OutputSlot, OutputError>, notes: Vec<String>) {
         match result {
             Ok(slot) => {
                 self.negotiated = Some(slot.out.negotiated().clone());
                 self.base = self.latched;
                 self.out = Some(slot);
+                self.fallback = (!notes.is_empty()).then(|| notes.join("  ·  "));
                 self.core.output_opened();
             }
-            Err(e) => {
-                self.fallback = None;
-                self.apply(match e {
-                    OutputError::DeviceLost => Event::OutputLost,
-                    e => Event::OutputOpenFailed(e.to_string()),
-                });
-            }
+            Err(OutputError::DeviceLost) => self.apply(Event::OutputLost),
+            Err(e) => self.apply(Event::OutputOpenFailed(e.to_string())),
         }
     }
 
+    fn wants_dop(&self, info: &StreamInfo) -> bool {
+        self.config.exclusive
+            && self.device_id.is_some()
+            && match (info.dsd_rate.and_then(dsd_multiple), self.config.dop_max) {
+                (Some((mult, _)), Some(max)) => mult <= max,
+                _ => false,
+            }
+    }
+
+    /// Mở lại file ở dạng DoP hoặc PCM, giữ nguyên vị trí. Chỉ gọi khi không có output.
+    /// Lỗi thì nguồn cũ còn nguyên.
+    fn switch_source(&mut self, dop: bool) -> Result<(), DecodeError> {
+        let (Some(old), Some(path)) = (&self.source, &self.path) else {
+            return Ok(());
+        };
+        let open = if dop {
+            &self.backends.open_dop_source
+        } else {
+            &self.backends.open_source
+        };
+        let new = open(path)?;
+        let want = if dop {
+            StreamKind::Dop
+        } else {
+            StreamKind::Pcm
+        };
+        if new.info().kind != want {
+            return Err(DecodeError::Unsupported("nguồn sai dạng".into()));
+        }
+        self.latched =
+            position::rescale(self.latched, old.info().sample_rate, new.info().sample_rate);
+        self.source = Some(new);
+        self.discard_block();
+        self.need_resync = true;
+        Ok(())
+    }
+
     /// Mở output với ring mới (lần mở hỏng đã tiêu thụ ring cũ).
-    fn open_output(&self, info: &StreamInfo, mode: ShareMode) -> Result<OutputSlot, OutputError> {
+    /// Dạng dữ liệu luôn suy ra từ nguồn: từ DoP lọt vào đường PCM sẽ thành tiếng ồn cực lớn.
+    fn open_output(&self, mode: ShareMode) -> Result<OutputSlot, OutputError> {
+        let Some(info) = self.source.as_ref().map(|s| s.info()) else {
+            return Err(OutputError::other("chưa có nguồn"));
+        };
+        let wire = match info.kind {
+            StreamKind::Pcm => WireFormat::Pcm,
+            StreamKind::Dop => WireFormat::Dop,
+            StreamKind::Dsd => {
+                return Err(OutputError::Unsupported("nguồn DSD thô".into()));
+            }
+        };
         let shared = OutputShared::new();
         shared.set_volume(self.volume);
         shared.set_paused(self.core.state() == PlayState::Paused);
@@ -322,7 +402,7 @@ impl Worker {
         let req = OutputRequest {
             device_id: self.device_id.clone(),
             mode,
-            wire: WireFormat::Pcm,
+            wire,
             sample_rate: info.sample_rate,
             channels: info.channels,
         };
@@ -345,14 +425,18 @@ impl Worker {
                 true
             }
             Err(e) => {
-                self.need_resync = false;
-                self.apply(Event::DecodeFailed(e.to_string()));
-                // Không có output để phát nốt và báo drained: dừng hẳn, giữ thông báo lỗi.
-                if self.out.is_none() && self.core.state() != PlayState::Stopped {
-                    self.apply(Event::Stop);
-                }
+                self.source_failed(e);
                 false
             }
+        }
+    }
+
+    fn source_failed(&mut self, e: DecodeError) {
+        self.need_resync = false;
+        self.apply(Event::DecodeFailed(e.to_string()));
+        // Không có output để phát nốt và báo drained: dừng hẳn, giữ thông báo lỗi.
+        if self.out.is_none() && self.core.state() != PlayState::Stopped {
+            self.apply(Event::Stop);
         }
     }
 
@@ -510,7 +594,11 @@ impl Worker {
         }
         if st.path != self.path {
             st.path = self.path.clone();
-            st.info = self.source.as_ref().map(|s| s.info().clone());
+        }
+        // Cùng khoá với vị trí: đổi giữa PCM và DoP thì đơn vị frame đổi theo.
+        let info = self.source.as_ref().map(|s| s.info());
+        if st.info.as_ref() != info {
+            st.info = info.cloned();
         }
         if st.negotiated != self.negotiated {
             st.negotiated = self.negotiated.clone();

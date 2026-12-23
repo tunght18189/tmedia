@@ -73,6 +73,7 @@ impl TMediaApp {
             device_id,
             config: OutputConfig {
                 exclusive: self.exclusive,
+                dop_max: None,
             },
         });
     }

@@ -19,8 +19,8 @@ use wasapi::{
 
 use super::fill::{FillState, fill};
 use super::{
-    DeviceInfo, NegotiatedFormat, Output, OutputError, OutputRequest, OutputShared, SampleLayout,
-    ShareMode, WireFormat, encode_pcm, hresult,
+    DeviceInfo, DopFillState, NegotiatedFormat, Output, OutputError, OutputRequest, OutputShared,
+    SampleLayout, ShareMode, WireFormat, encode_dop, encode_pcm, fill_dop, hresult,
 };
 
 /// Bộ đệm thiết bị yêu cầu (100 ns): 50 ms.
@@ -364,6 +364,41 @@ fn run(
     // `_finish` đặt finished khi ra khỏi hàm.
 }
 
+/// Phần lấp buffer theo dạng dữ liệu: PCM (volume, ramp) hoặc DoP (nguyên từng bit).
+enum Feed {
+    Pcm { st: FillState, buf: Vec<f32> },
+    Dop { st: DopFillState, buf: Vec<u32> },
+}
+
+impl Feed {
+    fn new(req: &OutputRequest, samples: usize, shared: &OutputShared) -> Self {
+        match req.wire {
+            WireFormat::Pcm => Feed::Pcm {
+                st: FillState::new(req.channels, req.sample_rate, shared),
+                buf: vec![0.0; samples],
+            },
+            WireFormat::Dop => Feed::Dop {
+                st: DopFillState::new(req.channels, req.sample_rate, shared),
+                buf: vec![0; samples],
+            },
+        }
+    }
+
+    fn begin_close(&mut self) {
+        match self {
+            Feed::Pcm { st, .. } => st.begin_close(),
+            Feed::Dop { st, .. } => st.begin_close(),
+        }
+    }
+
+    fn close_done(&self) -> bool {
+        match self {
+            Feed::Pcm { st, .. } => st.close_done(),
+            Feed::Dop { st, .. } => st.close_done(),
+        }
+    }
+}
+
 struct Stream {
     device: Device,
     client: AudioClient,
@@ -374,9 +409,8 @@ struct Stream {
     repeat: usize,
     channels: usize,
     late: LateMeter,
-    fbuf: Vec<f32>,
     bbuf: Vec<u8>,
-    fill: FillState,
+    feed: Feed,
     negotiated: NegotiatedFormat,
 }
 
@@ -408,9 +442,12 @@ impl Stream {
                 // DAC thường không nhận mono: nhân đôi thành 2 kênh, vẫn đúng từng bit.
                 let repeat = if req.channels == 1 { 2 } else { 1 };
                 let ch = req.channels * repeat;
-                let (client, layout) = first_accepted(&SampleLayout::PCM_EXCLUSIVE, |l| {
-                    open_exclusive(&device, req.sample_rate, ch, l)
-                })?;
+                let layouts: &[SampleLayout] = match req.wire {
+                    WireFormat::Pcm => &SampleLayout::PCM_EXCLUSIVE,
+                    WireFormat::Dop => &SampleLayout::DOP,
+                };
+                let (client, layout) =
+                    first_accepted(layouts, |l| open_exclusive(&device, req.sample_rate, ch, l))?;
                 (client, layout, repeat, 0)
             }
         };
@@ -429,14 +466,13 @@ impl Stream {
             repeat: usize::from(repeat),
             channels,
             late: LateMeter::new(buffer_frames, req.sample_rate),
-            fbuf: vec![0.0; samples],
             bbuf: vec![0; samples * usize::from(repeat) * layout.container_bytes()],
-            fill: FillState::new(req.channels, req.sample_rate, shared),
+            feed: Feed::new(req, samples, shared),
             negotiated: NegotiatedFormat {
                 device_id,
                 device_name,
                 mode: req.mode,
-                wire: WireFormat::Pcm,
+                wire: req.wire,
                 sample_rate: req.sample_rate,
                 channels: req.channels * repeat,
                 layout,
@@ -458,11 +494,18 @@ impl Stream {
         if n == 0 {
             return Ok(());
         }
-        let samples = &mut self.fbuf[..n];
-        fill(&mut self.fill, rx, shared, samples, padding);
         let layout = self.negotiated.layout;
         let bytes = &mut self.bbuf[..n * self.repeat * layout.container_bytes()];
-        encode_pcm(samples, layout, self.repeat, bytes);
+        match &mut self.feed {
+            Feed::Pcm { st, buf } => {
+                fill(st, rx, shared, &mut buf[..n], padding);
+                encode_pcm(&buf[..n], layout, self.repeat, bytes);
+            }
+            Feed::Dop { st, buf } => {
+                fill_dop(st, rx, shared, &mut buf[..n], padding);
+                encode_dop(&buf[..n], layout, self.repeat, bytes);
+            }
+        }
         self.render.write_to_device(bytes, None)?;
         Ok(())
     }
@@ -481,12 +524,12 @@ impl Stream {
         let mut close_deadline: Option<Instant> = None;
         loop {
             if close_deadline.is_none() && stop.load(Ordering::Acquire) {
-                // Ramp xuống 0 rồi chờ thiết bị phát hết trước khi stop_stream.
-                self.fill.begin_close();
+                // Ramp xuống 0 (DoP: phát im lặng 0x69) rồi chờ thiết bị phát hết trước khi stop_stream.
+                self.feed.begin_close();
                 close_deadline = Some(Instant::now() + CLOSE_TIMEOUT);
             }
             if let Some(d) = close_deadline
-                && (self.fill.close_done() || Instant::now() >= d)
+                && (self.feed.close_done() || Instant::now() >= d)
             {
                 return Ok(());
             }

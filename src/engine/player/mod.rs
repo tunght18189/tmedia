@@ -30,6 +30,8 @@ pub type OpenOutputFn = dyn Fn(
 /// Cách mở nguồn và output. Bản thật: [`Backends::real`].
 pub struct Backends {
     pub open_source: Box<OpenSourceFn>,
+    /// Mở file DSD để phát qua DoP.
+    pub open_dop_source: Box<OpenSourceFn>,
     pub open_output: Box<OpenOutputFn>,
 }
 
@@ -37,6 +39,7 @@ impl Backends {
     pub fn real() -> Self {
         Self {
             open_source: Box::new(decode::open),
+            open_dop_source: Box::new(decode::open_dop),
             open_output: Box::new(output::open),
         }
     }
@@ -48,6 +51,9 @@ pub struct OutputConfig {
     /// Dùng WASAPI Exclusive. Chỉ có tác dụng khi chọn đích danh thiết bị: "mặc định của Windows"
     /// có thể đổi bất cứ lúc nào nên luôn là Shared.
     pub exclusive: bool,
+    /// Mức DSD cao nhất gửi qua DoP (64, 128, 256...); `None`: tắt DoP, đổi DSD sang PCM.
+    /// Chỉ có tác dụng khi `exclusive` bật.
+    pub dop_max: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,7 +103,7 @@ pub struct PlayerStatus {
     /// Thiết bị người dùng chọn (`None` = mặc định Windows).
     pub device_id: Option<String>,
     pub config: OutputConfig,
-    /// Lý do đang dùng Shared dù người dùng chọn Exclusive.
+    /// Đang phát khác cấu hình người dùng chọn (Shared thay Exclusive, PCM thay DoP) và lý do.
     pub fallback: Option<String>,
     pub error: Option<PlayerError>,
     /// Tổng underrun của bài hiện tại (cộng qua các lần mở lại output).

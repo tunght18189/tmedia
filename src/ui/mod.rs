@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::engine::decode::{StreamInfo, dsd_multiple};
+use crate::engine::decode::{StreamInfo, StreamKind, dsd_multiple};
 use crate::engine::output::{DeviceInfo, ShareMode};
 use crate::engine::player::position::{format_time, fraction_of};
 use crate::engine::player::{Command, PlayState, PlayerStatus};
@@ -107,7 +107,14 @@ fn dsd_name(rate: u32) -> String {
 fn source_format(info: &StreamInfo) -> String {
     let codec = info.codec.to_uppercase();
     let format = match info.dsd_rate {
-        Some(rate) => format!("{} → PCM {} Hz", dsd_name(rate), info.sample_rate),
+        Some(rate) => {
+            let to = if info.kind == StreamKind::Dop {
+                "DoP"
+            } else {
+                "PCM"
+            };
+            format!("{} → {to} {} Hz", dsd_name(rate), info.sample_rate)
+        }
         None => format!(
             "{} Hz · {}",
             info.sample_rate,
@@ -143,7 +150,7 @@ pub fn format_line(s: &PlayerStatus) -> String {
         }
     }
     if let Some(reason) = &s.fallback {
-        line.push_str(&format!("  ·  Exclusive: {reason}; đang dùng Shared"));
+        line.push_str(&format!("  ·  {reason}"));
     }
     line.push_str(&format!("  ·  underrun: {}", s.underruns));
     if s.config.exclusive {
@@ -346,7 +353,6 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::decode::StreamKind;
     use crate::engine::output::{NegotiatedFormat, SampleLayout, WireFormat};
 
     #[test]
@@ -445,6 +451,27 @@ mod tests {
     }
 
     #[test]
+    fn format_line_shows_dop() {
+        let s = PlayerStatus {
+            info: Some(StreamInfo {
+                kind: StreamKind::Dop,
+                sample_rate: 352_800,
+                channels: 2,
+                bits_per_sample: Some(1),
+                total_frames: Some(1),
+                codec: "dsf".into(),
+                dsd_rate: Some(5_644_800),
+            }),
+            ..Default::default()
+        };
+        let l = format_line(&s);
+        assert!(
+            l.starts_with("DSF · DSD128 → DoP 352800 Hz · 2 kênh"),
+            "{l}"
+        );
+    }
+
+    #[test]
     fn format_line_shows_source_output_and_underruns() {
         let mut s = PlayerStatus::default();
         assert_eq!(format_line(&s), "");
@@ -478,10 +505,8 @@ mod tests {
         assert!(!l.contains("bit-perfect") && !l.contains("trễ"));
 
         s.config.exclusive = true;
-        s.fallback = Some("thiết bị không nhận 96000 Hz, 2 kênh (0x88890008)".into());
-        assert!(
-            format_line(&s).contains("không nhận 96000 Hz, 2 kênh (0x88890008); đang dùng Shared")
-        );
+        s.fallback = Some("Exclusive: lý do; đang dùng Shared".into());
+        assert!(format_line(&s).contains("Exclusive: lý do; đang dùng Shared"));
 
         s.fallback = None;
         s.volume = 1.0;
