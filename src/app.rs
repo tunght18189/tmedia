@@ -13,6 +13,7 @@ use crate::engine::dop_test::play_tone;
 use crate::engine::output::{self, DeviceInfo};
 use crate::engine::player::{Backends, Command, OutputConfig, PlayState, Player, PlayerError};
 use crate::settings::{DeviceProfile, Settings};
+use crate::ui::about::{self, About};
 use crate::ui::devices::{DeviceLoader, DeviceSel, resolve};
 use crate::ui::dop_dialog::{self, DopDialogAction, DopTest};
 use crate::ui::{UiAction, UiState, UiView, slider_to_gain};
@@ -75,6 +76,8 @@ pub struct TMediaApp {
     /// Thiết bị và cấu hình đã gửi player lần gần nhất.
     sent: (Option<String>, OutputConfig),
     dop_test: Option<DopTest>,
+    /// Hộp "Giới thiệu" đang mở.
+    about: Option<About>,
     tone: Option<ToneJob>,
 }
 
@@ -107,6 +110,7 @@ impl TMediaApp {
             was_device_lost: false,
             sent: (device_id, config),
             dop_test: None,
+            about: None,
             tone: None,
         }
     }
@@ -257,6 +261,7 @@ impl TMediaApp {
 
     fn handle(&mut self, action: UiAction) {
         match action {
+            UiAction::About => self.about = Some(About::default()),
             UiAction::Player(cmd) => self.player.send(cmd),
             UiAction::OpenDialog => {
                 if self.dialog.is_some() {
@@ -324,6 +329,7 @@ impl eframe::App for TMediaApp {
             && ctx.input_mut(|i| crate::ui::take_space_press(&mut i.events))
             && self.device_missing.is_none()
             && self.dop_test.is_none()
+            && self.about.is_none()
         {
             self.player.send(Command::TogglePause);
         }
@@ -380,6 +386,9 @@ impl eframe::App for TMediaApp {
 
         let idle = status.state == PlayState::Stopped && status.negotiated.is_none();
         self.dop_dialog(&ctx, idle);
+        if self.about.as_mut().is_some_and(|a| about::draw(&ctx, a)) {
+            self.about = None;
+        }
 
         let busy = status.state == PlayState::Playing
             || self.loader.is_loading()

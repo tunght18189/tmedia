@@ -35,5 +35,9 @@ Vặn nhỏ âm lượng trên DAC hoặc ampli trước. Khi bật DoP, TMedia 
 - Chưa có danh sách phát, gapless, thư viện nhạc, ASIO. Chưa đọc được DFF nén DST và SACD ISO.
 - Khi TMedia dùng Exclusive, ứng dụng khác mất tiếng; trình duyệt có thể phải tải lại trang sau khi bấm Dừng.
 
-Giấy phép của các thư viện đi kèm:
+## Giấy phép
+
+TMedia dùng giấy phép [MIT](https://github.com/tunght18189/tmedia/blob/v0.1.0/LICENSE). Các thư viện đi kèm có giấy
+phép riêng, ghi trong
 [THIRD-PARTY-LICENSES.txt](https://github.com/tunght18189/tmedia/blob/v0.1.0/THIRD-PARTY-LICENSES.txt).
+Xem toàn văn trong app bằng cách bấm vào số phiên bản ở góc phải dưới cửa sổ.

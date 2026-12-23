@@ -11,6 +11,7 @@ use crate::engine::player::position::{format_time, fraction_of};
 use crate::engine::player::{Command, PlayState, PlayerStatus};
 use crate::settings::{DOP_LEVELS, DeviceProfile};
 
+pub mod about;
 pub mod devices;
 pub mod dop_dialog;
 
@@ -33,6 +34,8 @@ pub enum UiAction {
     DopMax(u32),
     /// Mở hộp "Thử DoP".
     TestDop,
+    /// Mở hộp "Giới thiệu".
+    About,
     /// Vị trí thanh âm lượng mới (0..=1, chưa qua đường cong).
     Volume(f32),
 }
@@ -226,7 +229,11 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         .show_separator_line(false)
         .show(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak(APP_VERSION);
+                let text = egui::RichText::new(APP_VERSION).weak();
+                let button = egui::Button::new(text).frame(false);
+                if ui.add(button).on_hover_text("Giới thiệu").clicked() {
+                    actions.push(UiAction::About);
+                }
             });
         });
     egui::CentralPanel::default().show(ui, |ui| {
@@ -590,6 +597,54 @@ mod tests {
             );
             assert_eq!(state.volume, 0.3, "khoá không đổi giá trị thanh trượt");
         }
+    }
+
+    #[test]
+    fn clicking_version_opens_about() {
+        let ctx = egui::Context::default();
+        let status = PlayerStatus::default();
+        let mut state = UiState::new(0.3);
+        let size = egui::vec2(900.0, 600.0);
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(input, |ui| {
+                let view = UiView {
+                    status: &status,
+                    devices: &[],
+                    devices_loading: false,
+                    device_list_error: None,
+                    device_missing: None,
+                    selected_id: None,
+                    profile: DeviceProfile::default(),
+                };
+                actions.extend(draw_main(ui, &mut state, &view));
+            });
+            out.textures_delta.clear();
+            let version = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == APP_VERSION => {
+                    Some(t.pos + t.galley.size() / 2.0)
+                }
+                _ => None,
+            });
+            (actions, version)
+        };
+        frame(vec![]);
+        let pos = frame(vec![]).1.expect("có chữ phiên bản");
+        assert!(pos.x > size.x - 80.0 && pos.y > size.y - 40.0, "{pos:?}");
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        assert_eq!(frame(vec![button(true)]).0, []);
+        assert_eq!(frame(vec![button(false)]).0, [UiAction::About]);
     }
 
     #[test]
