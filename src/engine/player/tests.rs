@@ -11,7 +11,7 @@ use super::queue::Rng;
 use super::*;
 
 /// Chạy `f` trong luồng riêng; quá `secs` giây thì test hỏng (thay vì treo cả bộ test).
-fn with_timeout(secs: u64, f: impl FnOnce() + Send + 'static) {
+pub(super) fn with_timeout(secs: u64, f: impl FnOnce() + Send + 'static) {
     let (tx, rx) = mpsc::channel();
     let h = thread::spawn(move || {
         f();
@@ -30,7 +30,11 @@ fn with_timeout(secs: u64, f: impl FnOnce() + Send + 'static) {
     }
 }
 
-fn wait_for(p: &Player, what: &str, cond: impl Fn(&PlayerStatus) -> bool) -> PlayerStatus {
+pub(super) fn wait_for(
+    p: &Player,
+    what: &str,
+    mut cond: impl FnMut(&PlayerStatus) -> bool,
+) -> PlayerStatus {
     let t = Instant::now();
     loop {
         let s = p.status();
@@ -69,7 +73,7 @@ fn open(p: &Player, name: &str, autoplay: bool) {
     open_all(p, &[name], autoplay);
 }
 
-fn open_all(p: &Player, names: &[&str], autoplay: bool) {
+pub(super) fn open_all(p: &Player, names: &[&str], autoplay: bool) {
     p.send(Command::Open {
         paths: names.iter().map(Into::into).collect(),
         autoplay,
@@ -86,7 +90,7 @@ fn set_output(device: Option<&str>, exclusive: bool) -> Command {
     }
 }
 
-fn set_dop(device: Option<&str>, dop_max: Option<u32>) -> Command {
+pub(super) fn set_dop(device: Option<&str>, dop_max: Option<u32>) -> Command {
     Command::SetOutput {
         device_id: device.map(Into::into),
         config: OutputConfig {
@@ -1080,11 +1084,11 @@ fn stopped(p: &Player) -> PlayerStatus {
     })
 }
 
-fn ids(p: &Player) -> Vec<ItemId> {
+pub(super) fn ids(p: &Player) -> Vec<ItemId> {
     p.status().queue.items.iter().map(|x| x.id).collect()
 }
 
-fn opens(ctl: &FakeCtl) -> usize {
+pub(super) fn opens(ctl: &FakeCtl) -> usize {
     ctl.opened.load(Ordering::SeqCst)
 }
 
@@ -1260,14 +1264,20 @@ fn queue_of_only_bad_files_stops() {
                 p.send(Command::SetRepeat(repeat));
                 open_all(&p, names, true);
                 wait_for(&p, "dừng", |s| {
-                    s.state == PlayState::Stopped && s.queue.items.iter().all(|x| x.failed)
+                    s.state == PlayState::Stopped
+                        && s.queue.items.len() == names.len()
+                        && s.queue.items.iter().all(|x| x.failed)
                 });
                 thread::sleep(Duration::from_millis(30));
                 let n = ctl.source_opens.lock().expect("lock").len();
                 thread::sleep(Duration::from_millis(50));
                 let s = p.status();
                 assert_eq!(s.state, PlayState::Stopped, "{repeat:?} {names:?}");
-                assert_eq!(ctl.source_opens.lock().expect("lock").len(), n);
+                assert_eq!(
+                    ctl.source_opens.lock().expect("lock").len(),
+                    n,
+                    "{repeat:?} {names:?}"
+                );
                 assert!(s.notice.is_some());
                 assert_eq!(ctl.alive.load(Ordering::SeqCst), 0);
             }
@@ -1504,6 +1514,7 @@ fn mismatched_output_gets_no_samples_and_pauses() {
             let halted = |opened| {
                 let s = wait_for(&p, "tạm dừng kèm lỗi", |s| {
                     ctl.opened.load(Ordering::SeqCst) == opened
+                        && ctl.alive.load(Ordering::SeqCst) == 0
                         && s.state == PlayState::Paused
                         && matches!(s.error, Some(PlayerError::OutputFailed(_)))
                 });

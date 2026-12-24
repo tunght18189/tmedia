@@ -252,6 +252,9 @@ pub fn fill(
             .frames_played
             .fetch_add(take as u64, Ordering::Release);
     }
+    if at_stop {
+        shared.hold_at_stop();
+    }
 
     st.tail.update(device_padding, fade + take, missing);
     if eof && rx.is_empty() && st.tail.real_in_device() == 0 {
@@ -636,8 +639,10 @@ mod tests {
         let mut out = vec![9.0; 700];
         fill(&mut st, &mut rx, &sh, &mut out, 0);
         sh.set_stop_at(1000);
+        assert!(!sh.held_at_stop(), "output chưa thấy vạch");
         let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
         assert_eq!((r.frames_from_ring, r.underrun), (300, false));
+        assert!(sh.held_at_stop());
         assert!(out[..300].iter().all(|&s| s == 1.0));
         assert!(
             out[300..].iter().all(|&s| s == 0.0),
@@ -655,6 +660,7 @@ mod tests {
         let e = sh.request_flush();
         fill(&mut st, &mut rx, &sh, &mut out, 0);
         assert!(sh.flush_acked(e) && sh.frames_to_stop().is_none());
+        assert!(!sh.held_at_stop());
         assert!(out.iter().all(|&s| s == 0.0));
         push_frames(&mut tx, &ones(1500, 1), 1);
         assert_eq!(

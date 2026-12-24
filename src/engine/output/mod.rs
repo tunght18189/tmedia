@@ -213,7 +213,8 @@ impl std::error::Error for OutputError {}
 ///   đặt `frames_played = 0` rồi mới ack.
 /// - Vạch `stop_at`: decode đặt sau khi đã đẩy hết các frame trước vạch. Chỉ output gỡ vạch, lúc
 ///   xử lý flush và trước khi ack; decode chỉ đặt vạch mới sau khi thấy ack. Một lần lấp đang chạy
-///   có thể đã đọc giá trị cũ, nên decode phải tự kiểm tra `frames_played` đã vượt vạch chưa.
+///   có thể đã đọc giá trị cũ, nên decode phải tự kiểm tra `frames_played` đã vượt vạch chưa, và
+///   chỉ coi là đã dừng ở vạch khi output báo `held_at_stop()` (đọc TRƯỚC `frames_played`).
 #[derive(Debug)]
 pub struct OutputShared {
     volume_bits: AtomicU32,
@@ -228,6 +229,8 @@ pub struct OutputShared {
     frames_played: AtomicU64,
     /// Không lấy quá frame này (theo `frames_played`); `u64::MAX`: không có vạch.
     stop_at: AtomicU64,
+    /// Output đã thấy vạch và đang đứng ở đó.
+    held: AtomicBool,
     underruns: AtomicU64,
     late_wakes: AtomicU64,
 }
@@ -246,6 +249,7 @@ impl Default for OutputShared {
             flush_ack: AtomicU32::new(0),
             frames_played: AtomicU64::new(0),
             stop_at: AtomicU64::new(u64::MAX),
+            held: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
             late_wakes: AtomicU64::new(0),
         }
@@ -349,6 +353,22 @@ impl OutputShared {
     /// Chỉ luồng output gọi, khi xử lý flush và trước khi ack.
     fn clear_stop_at(&self) {
         self.stop_at.store(u64::MAX, Ordering::Release);
+        self.held.store(false, Ordering::Release);
+    }
+    /// Chỉ luồng output gọi, sau khi đã cộng `frames_played` của lần lấp chạm vạch.
+    fn hold_at_stop(&self) {
+        self.held.store(true, Ordering::Release);
+    }
+    /// Output đã thấy vạch và không lấy thêm frame nào cho tới lần flush. Chỉ nhìn `frames_played`
+    /// bằng vạch thì chưa đủ: một lần lấp đọc vạch cũ có thể đang lấy tiếp.
+    pub fn held_at_stop(&self) -> bool {
+        self.held.load(Ordering::Acquire)
+    }
+    /// Chỉ cho output giả: nhấc vạch ra để lấp như thể chưa thấy nó, rồi đặt lại.
+    #[cfg(test)]
+    pub fn take_stop_at(&self) -> Option<u64> {
+        let at = self.stop_at.swap(u64::MAX, Ordering::AcqRel);
+        (at != u64::MAX).then_some(at)
     }
     pub fn underruns(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)

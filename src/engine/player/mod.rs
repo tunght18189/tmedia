@@ -15,10 +15,8 @@ use crate::engine::output::{
 
 mod core;
 pub mod position;
-#[expect(dead_code)]
 mod preload;
 mod queue;
-#[expect(dead_code)]
 mod timeline;
 mod worker;
 
@@ -284,6 +282,8 @@ impl Drop for Player {
 
 #[cfg(test)]
 mod fakes;
+#[cfg(test)]
+mod gapless_tests;
 #[cfg(test)]
 mod tests;
 

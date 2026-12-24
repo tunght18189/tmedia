@@ -189,9 +189,10 @@ pub fn open(path: &Path) -> Result<Box<dyn Source>, DecodeError> {
 }
 
 /// Mở file DSD để phát qua DoP ([`StreamKind::Dop`]). File không phải DSD thì trả lỗi.
+/// Phần lẻ cuối bài phải lấy bằng [`Source::take_tail`].
 pub fn open_dop(path: &Path) -> Result<Box<dyn Source>, DecodeError> {
     match open_dsd(path)? {
-        Some(dsd) => Ok(Box::new(DopSource::new(dsd)?)),
+        Some(dsd) => Ok(Box::new(DopSource::new(dsd)?.holding_tail())),
         None => Err(DecodeError::Unsupported("file không phải DSD".into())),
     }
 }

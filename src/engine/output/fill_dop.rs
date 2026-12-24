@@ -128,7 +128,8 @@ pub fn fill_dop(
     if st.closing {
         st.lead_out = st.lead_out.saturating_sub(wanted);
     }
-    let underrun = missing > 0 && !paused && !eof && !flushed && !st.priming && take != until(stop);
+    let at_stop = take == until(stop);
+    let underrun = missing > 0 && !paused && !eof && !flushed && !st.priming && !at_stop;
     if underrun {
         shared.underruns.fetch_add(1, Ordering::Relaxed);
     }
@@ -136,6 +137,9 @@ pub fn fill_dop(
         shared
             .frames_played
             .fetch_add(take as u64, Ordering::Release);
+    }
+    if at_stop {
+        shared.hold_at_stop();
     }
     st.tail.update(device_padding, take, wanted - take);
     if eof && rx.is_empty() && st.tail.real_in_device() == 0 {
@@ -346,6 +350,7 @@ mod tests {
         r.push(2_000);
         r.sh.set_stop_at(1_000);
         r.skip_lead_in();
+        assert!(!r.sh.held_at_stop());
         while r.sh.frames_played() < 1_000 {
             r.step();
         }
@@ -356,12 +361,14 @@ mod tests {
         assert_eq!((rep.frames_from_ring, rep.underrun), (0, false));
         assert!(silent(r.last()));
         assert_eq!((r.sh.frames_played(), r.sh.underruns()), (1_000, 0));
+        assert!(r.sh.held_at_stop());
         // Từ đầu tiên sau vạch là 2000: không được ra thiết bị.
         assert!(r.written.iter().all(|w| w & 0xFFFF != 2_000));
         assert!(r.written.iter().any(|w| w & 0xFFFF == 1_999));
         let e = r.sh.request_flush();
         r.step();
         assert!(r.sh.flush_acked(e) && r.sh.frames_to_stop().is_none());
+        assert!(!r.sh.held_at_stop());
         r.push(30_000);
         assert_eq!(r.step().frames_from_ring, B);
         r.assert_markers();

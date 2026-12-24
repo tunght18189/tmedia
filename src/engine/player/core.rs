@@ -50,6 +50,8 @@ pub enum Event {
     Opened {
         state: PlayState,
     },
+    /// Bài kế đã nối liền và vừa thành bài đang nghe: output và trạng thái giữ nguyên.
+    Advanced,
     /// File lỗi, đang thử bài khác: chưa có bài nào.
     Skipped,
     OpenFailed(String),
@@ -125,6 +127,12 @@ impl PlayerCore {
                 } else {
                     vec![]
                 }
+            }
+            Event::Advanced => {
+                if !self.error.as_ref().is_some_and(PlayerError::is_output) {
+                    self.error = None;
+                }
+                vec![]
             }
             Event::Skipped => {
                 self.has_track = false;
