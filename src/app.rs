@@ -13,7 +13,7 @@ use eframe::egui;
 use crate::engine::dop_test::play_tone;
 use crate::engine::output::{self, DeviceInfo};
 use crate::engine::player::{Backends, Command, OutputConfig, PlayState, Player, PlayerError};
-use crate::library::scan::{AUDIO_EXTS, Found, Scan};
+use crate::library::scan::{AUDIO_EXTS, Found, Origin, Scan};
 use crate::settings::{DeviceProfile, Settings};
 use crate::ui::about::{self, About};
 use crate::ui::devices::{DeviceLoader, DeviceSel, resolve};
@@ -123,7 +123,7 @@ impl TMediaApp {
             tone: None,
         };
         if !initial_files.is_empty() {
-            app.scan(initial_files, false, false);
+            app.scan(initial_files, false, Origin::CommandLine);
         }
         app
     }
@@ -220,12 +220,12 @@ impl TMediaApp {
     }
 
     /// Mọi đường mở file đều qua đây. Mở mới (không phải thêm) thì bỏ các lần quét cũ.
-    fn scan(&mut self, inputs: Vec<PathBuf>, add: bool, sort: bool) {
+    fn scan(&mut self, inputs: Vec<PathBuf>, add: bool, origin: Origin) {
         self.scan_notice = None;
         if !add {
             self.scans.clear();
         }
-        match Scan::spawn(inputs, sort) {
+        match Scan::spawn(inputs, origin) {
             Ok(s) => self.scans.push_back((add, s)),
             Err(e) => self.scan_notice = Some(format!("Không quét được: {e}")),
         }
@@ -392,7 +392,7 @@ impl eframe::App for TMediaApp {
         });
         // Đang thử DoP thì thiết bị phải để trống cho sin.
         if !dropped.is_empty() && self.dop_test.is_none() {
-            self.scan(dropped, true, true);
+            self.scan(dropped, true, Origin::Drop);
         }
 
         // Hộp thoại mở file (chạy ở luồng riêng).
@@ -402,7 +402,7 @@ impl eframe::App for TMediaApp {
                     let add = d.add;
                     self.dialog = None;
                     if let Some(paths) = picked {
-                        self.scan(paths, add, true);
+                        self.scan(paths, add, Origin::Dialog);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -462,6 +462,9 @@ fn scan_notice(found: &Found) -> Option<String> {
     let mut parts = Vec::new();
     if found.files.is_empty() {
         parts.push("Không tìm thấy file nhạc nào".to_string());
+    }
+    if found.not_audio > 0 {
+        parts.push(format!("Đã bỏ {} file không phải nhạc", found.not_audio));
     }
     if let Some(dir) = found.unreadable.first() {
         parts.push(format!(
@@ -552,9 +555,15 @@ mod tests {
     fn scan_notice_reports_only_problems() {
         let mut f = Found {
             files: vec!["a.flac".into()],
-            unreadable: vec![],
+            ..Default::default()
         };
         assert_eq!(scan_notice(&f), None);
+        f.not_audio = 3;
+        assert_eq!(
+            scan_notice(&f).as_deref(),
+            Some("Đã bỏ 3 file không phải nhạc")
+        );
+        f.not_audio = 0;
         f.unreadable.push("D:/kin".into());
         assert!(scan_notice(&f).is_some_and(|t| t.starts_with("Bỏ qua 1 thư mục")));
         assert!(scan_notice(&Found::default()).is_some_and(|t| t.starts_with("Không tìm thấy")));

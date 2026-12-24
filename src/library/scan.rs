@@ -21,6 +21,17 @@ fn is_audio(path: &Path) -> bool {
         .is_some_and(|e| AUDIO_EXTS.iter().any(|a| a.eq_ignore_ascii_case(e)))
 }
 
+/// Danh sách đầu vào đến từ đâu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// Dòng lệnh: giữ thứ tự người dùng gõ, nhận mọi đuôi.
+    CommandLine,
+    /// Hộp chọn file: sắp lại, nhận mọi đuôi (người dùng chỉ đích danh).
+    Dialog,
+    /// Thả từ Explorer: sắp lại, bỏ file không phải nhạc (bìa, .cue, .log đi kèm album).
+    Drop,
+}
+
 /// So sánh tự nhiên, không phân biệt hoa thường: "2.flac" đứng trước "10.flac".
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     /// Lấy hết dãy chữ số, bỏ các số 0 ở đầu.
@@ -78,14 +89,29 @@ pub struct Found {
     pub files: Vec<PathBuf>,
     /// Thư mục không đọc được, đã bỏ qua.
     pub unreadable: Vec<PathBuf>,
+    /// Số file được thả vào mà không phải nhạc, đã bỏ.
+    pub not_audio: usize,
 }
 
-/// Đi hết `inputs`. File chỉ định đích danh được nhận với mọi đuôi, kể cả khi không tồn tại
-/// (player sẽ báo lỗi). `None` nếu bị huỷ.
-fn collect(inputs: Vec<PathBuf>, cancel: &AtomicBool, count: &AtomicUsize) -> Option<Found> {
+/// Đi hết `inputs`. File chỉ định đích danh được nhận kể cả khi không tồn tại (player sẽ báo
+/// lỗi), và với mọi đuôi trừ khi được thả vào. `None` nếu bị huỷ.
+fn collect(
+    mut inputs: Vec<PathBuf>,
+    origin: Origin,
+    cancel: &AtomicBool,
+    count: &AtomicUsize,
+) -> Option<Found> {
+    // Explorer trả các mục đã chọn theo thứ tự khó đoán.
+    if origin != Origin::CommandLine {
+        sort_paths(&mut inputs);
+    }
     let mut found = Found::default();
     for input in inputs {
         if !input.is_dir() {
+            if origin == Origin::Drop && !is_audio(&input) {
+                found.not_audio += 1;
+                continue;
+            }
             found.files.push(input);
             count.fetch_add(1, Atomic::Relaxed);
             continue;
@@ -135,9 +161,7 @@ pub struct Scan {
 }
 
 impl Scan {
-    /// `sort`: sắp `inputs` trước (Explorer trả các mục đã chọn theo thứ tự khó đoán). Dòng lệnh
-    /// thì giữ thứ tự người dùng gõ.
-    pub fn spawn(mut inputs: Vec<PathBuf>, sort: bool) -> std::io::Result<Self> {
+    pub fn spawn(inputs: Vec<PathBuf>, origin: Origin) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let count = Arc::new(AtomicUsize::new(0));
@@ -145,10 +169,7 @@ impl Scan {
         thread::Builder::new()
             .name("tmedia-scan".into())
             .spawn(move || {
-                if sort {
-                    sort_paths(&mut inputs);
-                }
-                let _ = tx.send(collect(inputs, &stop, &n));
+                let _ = tx.send(collect(inputs, origin, &stop, &n));
             })?;
         Ok(Self { rx, cancel, count })
     }
@@ -180,7 +201,16 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn run(inputs: Vec<PathBuf>) -> Found {
-        collect(inputs, &AtomicBool::new(false), &AtomicUsize::new(0)).expect("không bị huỷ")
+        run_from(inputs, Origin::CommandLine)
+    }
+    fn run_from(inputs: Vec<PathBuf>, origin: Origin) -> Found {
+        collect(
+            inputs,
+            origin,
+            &AtomicBool::new(false),
+            &AtomicUsize::new(0),
+        )
+        .expect("không bị huỷ")
     }
 
     fn touch(dir: &Path, name: &str) -> PathBuf {
@@ -234,6 +264,28 @@ mod tests {
         assert_eq!(run(inputs.clone()).files, inputs);
     }
 
+    #[test]
+    fn only_dropped_files_are_filtered_by_extension() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let d = tmp.path();
+        let song = touch(d, "a.DSF");
+        let inner = touch(d, "cd/b.flac");
+        touch(d, "cd/c.log");
+        let extra = [touch(d, "cover.jpg"), touch(d, "x.cue"), touch(d, "y.log")];
+        let mut inputs = vec![song.clone(), d.join("cd")];
+        inputs.extend(extra.clone());
+
+        let found = run_from(inputs.clone(), Origin::Drop);
+        assert_eq!(found.files, [song.clone(), inner]);
+        // File lạ nằm trong thư mục là chuyện bình thường, không tính.
+        assert_eq!(found.not_audio, 3);
+        for origin in [Origin::Dialog, Origin::CommandLine] {
+            let found = run_from(inputs.clone(), origin);
+            assert!(extra.iter().all(|x| found.files.contains(x)), "{origin:?}");
+            assert_eq!(found.not_audio, 0);
+        }
+    }
+
     /// Junction tạo được mà không cần quyền quản trị.
     #[cfg(windows)]
     #[test]
@@ -260,10 +312,15 @@ mod tests {
         let a = touch(tmp.path(), "b9.flac");
         let dir = vec![tmp.path().to_path_buf()];
         assert_eq!(
-            collect(dir, &AtomicBool::new(true), &AtomicUsize::new(0)),
+            collect(
+                dir,
+                Origin::Dialog,
+                &AtomicBool::new(true),
+                &AtomicUsize::new(0)
+            ),
             None
         );
-        let scan = Scan::spawn(vec![b.clone(), a.clone()], true).expect("tạo luồng");
+        let scan = Scan::spawn(vec![b.clone(), a.clone()], Origin::Dialog).expect("tạo luồng");
         let t = Instant::now();
         let found = loop {
             if let Some(f) = scan.poll() {

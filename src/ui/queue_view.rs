@@ -236,6 +236,11 @@ impl QueueView {
                 extend,
             )
         });
+        // Đang kéo thì vùng chọn chính là các bài đang kéo: không phím nào được đổi nó.
+        if self.dragging {
+            self.dragging = !delete;
+            return None;
+        }
         if all {
             self.sel.all(items);
         }
@@ -773,7 +778,7 @@ mod tests {
         assert_eq!(a, [UiAction::Jump(b.q.items[1].id)]);
     }
 
-    fn drag(b: &mut Bench, from: usize, to: usize, escape: bool) -> Vec<UiAction> {
+    fn drag(b: &mut Bench, from: usize, to: usize, keys: &[Key]) -> Vec<UiAction> {
         b.time += 2.0;
         let (p, t) = (b.pos(from), b.pos(to));
         // Nửa dưới của dòng đích: thả vào ngay sau nó.
@@ -784,8 +789,8 @@ mod tests {
             .frame(vec![egui::Event::PointerMoved(p + vec2(0.0, 12.0))])
             .0;
         a.extend(b.frame(vec![egui::Event::PointerMoved(t)]).0);
-        if escape {
-            a.extend(b.key(Key::Escape));
+        for &k in keys {
+            a.extend(b.key(k));
         }
         a.extend(b.frame(vec![b.button(t, false)]).0);
         a
@@ -794,7 +799,7 @@ mod tests {
     #[test]
     fn dragging_moves_rows() {
         let mut b = Bench::new(8);
-        let got = drag(&mut b, 1, 4, false);
+        let got = drag(&mut b, 1, 4, &[]);
         let want = Command::MoveBefore {
             ids: ids(&b.q, &[1]),
             before: Some(b.q.items[5].id),
@@ -805,13 +810,31 @@ mod tests {
         b.mods = Modifiers::COMMAND;
         b.single(2);
         b.mods = Modifiers::NONE;
-        let got = drag(&mut b, 2, 7, false);
+        let got = drag(&mut b, 2, 7, &[]);
         let want = Command::MoveBefore {
             ids: ids(&b.q, &[0, 2]),
             before: None,
         };
         assert_eq!(got, [UiAction::Player(want)]);
-        assert_eq!(drag(&mut b, 1, 4, true), [], "Esc thì huỷ kéo");
+        assert_eq!(drag(&mut b, 1, 4, &[Key::Escape]), [], "Esc thì huỷ kéo");
+    }
+
+    #[test]
+    fn keys_while_dragging_never_change_what_is_dragged() {
+        let mut b = Bench::new(8);
+        // Delete: chỉ huỷ kéo, không xoá, vùng chọn đứng yên.
+        assert_eq!(drag(&mut b, 1, 4, &[Key::Delete]), []);
+        assert_eq!(b.selected(), ids(&b.q, &[1]));
+        // Huỷ kéo rồi thì Delete lại xoá như thường.
+        let removed = Command::Remove(ids(&b.q, &[1]));
+        assert_eq!(b.key(Key::Delete), [UiAction::Player(removed)]);
+
+        let got = drag(&mut b, 1, 4, &[Key::ArrowDown, Key::Enter]);
+        let want = Command::MoveBefore {
+            ids: ids(&b.q, &[1]),
+            before: Some(b.q.items[5].id),
+        };
+        assert_eq!(got, [UiAction::Player(want)]);
     }
 
     #[test]
