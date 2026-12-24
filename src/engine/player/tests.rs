@@ -1488,3 +1488,42 @@ fn status_shares_queue_until_it_changes() {
         stopped(&p);
     });
 }
+
+/// Chốt chặn cuối trong `push()`: từ DoP lọt vào đường PCM là tiếng ồn cực lớn.
+#[test]
+fn mismatched_output_gets_no_samples_and_pauses() {
+    with_timeout(20, || {
+        for (dop, wire) in [
+            (Some(64), WireFormat::Pcm), // nguồn DoP gặp output PCM
+            (None, WireFormat::Dop),     // nguồn PCM gặp output DoP
+        ] {
+            let (p, ctl) = new_player();
+            ctl.swap_wire.store(true, Ordering::SeqCst);
+            p.send(set_dop(Some("dac"), dop));
+            open(&p, "sacd.dsf", false);
+            let halted = |opened| {
+                let s = wait_for(&p, "tạm dừng kèm lỗi", |s| {
+                    ctl.opened.load(Ordering::SeqCst) == opened
+                        && s.state == PlayState::Paused
+                        && matches!(s.error, Some(PlayerError::OutputFailed(_)))
+                });
+                assert_eq!(s.negotiated, None, "đã trả thiết bị");
+                assert_eq!(s.position_frames, 0);
+                assert_eq!(ctl.received.load(Ordering::SeqCst), 0, "{wire:?}");
+                assert_eq!(ctl.alive.load(Ordering::SeqCst), 0);
+            };
+            p.send(Command::Play);
+            halted(1);
+            // Phát lại vẫn bị chặn; output đúng dạng thì phát bình thường.
+            p.send(Command::Play);
+            halted(2);
+            ctl.swap_wire.store(false, Ordering::SeqCst);
+            p.send(Command::Play);
+            let s = playing_past(&p, 1000);
+            assert_eq!(s.error, None);
+            assert_ne!(s.negotiated.map(|n| n.wire), Some(wire));
+            assert!(ctl.received.load(Ordering::SeqCst) > 0);
+            assert!(!ctl.overload.load(Ordering::SeqCst));
+        }
+    });
+}

@@ -82,6 +82,10 @@ pub struct FakeCtl {
     pub exclusive_error: Mutex<Option<OutputError>>,
     /// Chế độ và dạng dữ liệu của từng lần mở, kể cả lần bị từ chối.
     pub modes: Mutex<Vec<(ShareMode, WireFormat)>>,
+    /// Output mở ra ở dạng ngược với yêu cầu (PCM thay DoP, DoP thay PCM), và báo đúng như thế.
+    pub swap_wire: AtomicBool,
+    /// Số mẫu nhiều nhất từng thấy trong ring.
+    pub received: AtomicUsize,
     pub alive: AtomicUsize,
     pub opened: AtomicUsize,
     pub stall: AtomicBool,
@@ -123,7 +127,7 @@ impl Drop for FakeOutput {
 
 fn open_fake_output(
     ctl: &Arc<FakeCtl>,
-    req: OutputRequest,
+    mut req: OutputRequest,
     mut rx: rtrb::Consumer<f32>,
     shared: Arc<OutputShared>,
 ) -> Result<Box<dyn Output>, OutputError> {
@@ -145,6 +149,12 @@ fn open_fake_output(
     }
     if ctl.refuse_open.load(Ordering::SeqCst) {
         return Err(OutputError::DeviceNotFound("giả".into()));
+    }
+    if ctl.swap_wire.load(Ordering::SeqCst) {
+        req.wire = match req.wire {
+            WireFormat::Pcm => WireFormat::Dop,
+            WireFormat::Dop => WireFormat::Pcm,
+        };
     }
     ctl.opened.fetch_add(1, Ordering::SeqCst);
     ctl.alive.fetch_add(1, Ordering::SeqCst);
@@ -178,6 +188,7 @@ fn open_fake_output(
                     g.push(now);
                 }
             }
+            c.received.fetch_max(rx.slots(), Ordering::SeqCst);
             if !c.stall.load(Ordering::SeqCst) {
                 match req.wire {
                     WireFormat::Pcm => {
@@ -193,6 +204,7 @@ fn open_fake_output(
             }
             thread::sleep(Duration::from_millis(1));
         }
+        c.received.fetch_max(rx.slots(), Ordering::SeqCst);
         shared.mark_finished();
         c.alive.fetch_sub(1, Ordering::SeqCst);
     });
