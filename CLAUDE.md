@@ -64,6 +64,7 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 ## Tiến độ bàn giao hiện tại
 - Tech stack: khung đã dựng (xem trên).
 - Đã hoàn thành: giai đoạn 0 (khung, CI, build Windows); giai đoạn 1 (phát PCM qua WASAPI Shared: play/pause/stop/seek/volume, chọn thiết bị, rút thiết bị thì tạm dừng, mở file qua dòng lệnh/hộp thoại/kéo thả). Đã nghe thử đạt trên HiBy FC4 (44.1/48/96 kHz, rút thiết bị); giai đoạn 2 (DSD sang PCM). Đã đo và nghe thử đạt ba file DSF DSD128 thật trên HiBy FC4; giai đoạn 3 (WASAPI Exclusive bit-perfect, DoP, cấu hình theo thiết bị, nút "Thử DoP"). Đã nghe thử và thử tay đạt trên HiBy FC4; DoP bằng DSD128 thật: 352800 Hz, 24 bit 3 byte, đèn chuyển trắng (DSD), underrun 0, trễ 0. Tất cả đã merge vào main.
+- Đã phát hành v0.1.0 ngày 2026-12-24 (tag `v0.1.0`, giấy phép MIT; đã cài và gỡ thử bộ cài đạt). Bản phát hành sau: nâng `version` rồi mới tạo ghi chú mới.
 - Chưa thử bằng file thật: DSD64, DSD256 trở lên, .dff, file nhiều kênh. Chưa thử: DoP với DSD64 và DSD256, DAC thứ hai (roadmap yêu cầu ít nhất 2 DAC).
 - Đang làm dở: chưa có. Kế tiếp: giai đoạn 4 (hàng đợi, gapless).
 - Khi TMedia giữ Exclusive, trình duyệt (vd. YouTube) mất tiếng và phải tải lại trang sau khi Dừng: hành vi của trình duyệt, không sửa.
