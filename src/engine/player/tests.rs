@@ -56,7 +56,7 @@ fn new_player() -> (Player, Arc<FakeCtl>) {
 
 /// Seed của test ngẫu nhiên, khác nhau mỗi lần chạy. In ra (chỉ hiện khi test hỏng); chạy lại
 /// đúng chuỗi cũ bằng biến môi trường `TMEDIA_SEED`.
-pub(super) fn random_seed() -> u64 {
+pub(in crate::engine) fn random_seed() -> u64 {
     let seed = std::env::var("TMEDIA_SEED")
         .ok()
         .and_then(|s| s.parse().ok())

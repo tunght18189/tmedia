@@ -43,7 +43,7 @@ pub struct Backends {
 impl Backends {
     pub fn real() -> Self {
         Self {
-            open_source: Arc::new(decode::open),
+            open_source: Arc::new(decode::open_joinable),
             open_dop_source: Arc::new(decode::open_dop),
             open_output: Box::new(output::open),
         }
@@ -286,6 +286,13 @@ mod fakes;
 mod gapless_tests;
 #[cfg(test)]
 mod tests;
+
+/// Số ngẫu nhiên có seed, cho test của các module khác trong engine.
+#[cfg(test)]
+pub(in crate::engine) mod testing {
+    pub(in crate::engine) use super::queue::Rng;
+    pub(in crate::engine) use super::tests::random_seed;
+}
 
 #[cfg(test)]
 mod coalesce_tests {

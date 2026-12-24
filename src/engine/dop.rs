@@ -81,11 +81,11 @@ impl Source for DopSource {
                 self.left = self.left.saturating_sub(bits);
                 Ok(ReadStatus::Data)
             }
-            ReadStatus::EndOfStream if self.hold_tail || self.packer.tail().is_empty() => {
+            ReadStatus::EndOfStream if self.hold_tail || self.packer.is_empty() => {
                 Ok(ReadStatus::EndOfStream)
             }
             ReadStatus::EndOfStream => {
-                words.extend(self.packer.tail().padded());
+                words.extend(self.packer.padded());
                 self.packer.clear();
                 Ok(ReadStatus::Data)
             }
@@ -113,8 +113,13 @@ impl Source for DopSource {
         self.packer.take_tail()
     }
 
-    fn start_after(&mut self, tail: DsdTail) {
-        self.packer.start_after(tail);
+    fn start_after(&mut self, tail: &DsdTail) -> Result<Vec<f32>, DecodeError> {
+        // Phần lẻ thành đầu frame đầu tiên của bài này, bài trước không còn nợ frame nào.
+        Ok(if self.packer.start_after(tail) {
+            Vec::new()
+        } else {
+            tail.padded().to_vec()
+        })
     }
 }
 
@@ -123,7 +128,7 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::engine::decode::testutil::{DsfSpec, dff_bytes, dsf_bytes, noise_bytes};
+    use crate::engine::decode::testutil::{DsfSpec, bit_slice, dff_bytes, dsf_bytes, noise_bytes};
     use crate::engine::decode::{DffSource, DsfSource};
 
     fn read_words(s: &mut DopSource) -> Vec<u16> {
@@ -210,16 +215,6 @@ mod tests {
         }
     }
 
-    /// Các bit `from..from + n` của `src` (MSB trước), đóng lại thành byte.
-    fn bit_slice(src: &[u8], from: usize, n: usize) -> Vec<u8> {
-        let bit = |i: usize| src[i / 8] >> (7 - i % 8) & 1;
-        let mut out = vec![0u8; n.div_ceil(8)];
-        for i in 0..n {
-            out[i / 8] |= bit(from + i) << (7 - i % 8);
-        }
-        out
-    }
-
     #[test]
     fn pieces_joined_at_any_bit_equal_the_uncut_stream() {
         let whole = [noise_bytes(7, 9_000), noise_bytes(8, 9_000)];
@@ -250,7 +245,7 @@ mod tests {
             for e in edges.windows(2) {
                 let mut s = piece(e[0], e[1]).holding_tail();
                 if let Some(t) = tail.take() {
-                    s.start_after(t);
+                    assert!(s.start_after(&t).expect("nối").is_empty());
                 }
                 got.extend(read_words(&mut s));
                 tail = s.take_tail();
@@ -266,7 +261,8 @@ mod tests {
         let mut second = piece(40_001, total);
         let own = read_words(&mut second);
         second.seek(0).expect("seek");
-        second.start_after(first.take_tail().expect("có phần lẻ"));
+        let tail = first.take_tail().expect("có phần lẻ");
+        second.start_after(&tail).expect("nối");
         assert_ne!(read_words(&mut second), own);
         assert_eq!(second.seek(5).expect("seek"), 5);
         assert_eq!(read_words(&mut second), own[10..]);

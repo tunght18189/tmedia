@@ -10,6 +10,8 @@ use super::fakes::{self, FakeCtl, RATE, TAG_STEP};
 use super::queue::Rng;
 use super::tests::{ids, open_all, opens, random_seed, set_dop, wait_for, with_timeout};
 use super::*;
+use crate::engine::decode::testutil::{DsfSpec, bit_slice, dsf_bytes, noise_bytes};
+use crate::engine::decode::{Block, ReadStatus};
 use crate::engine::gapless_files;
 
 /// "mid" và "short" của nguồn giả, tính bằng frame của bản PCM.
@@ -623,29 +625,56 @@ fn published_track_and_position_match_what_was_heard() {
 
 // ---------- file thật, bộ giải mã thật ----------
 
-/// Phát các file bằng bộ giải mã thật, trả mọi thứ output đã ghi, bỏ im lặng hai đầu.
-fn play_real(files: &[&PathBuf], dop: bool, extra_ms: usize) -> Vec<[u32; 2]> {
+/// Player với bộ giải mã thật, output giả đang ghi lại.
+fn real_player(extra_ms: usize) -> (Player, Arc<FakeCtl>) {
     let ctl = Arc::new(FakeCtl::default());
     ctl.extra_ms.store(extra_ms, Ordering::SeqCst);
     ctl.record.store(true, Ordering::SeqCst);
     let b = Backends {
-        open_source: Arc::new(decode::open),
+        open_source: Arc::new(decode::open_joinable),
         open_dop_source: Arc::new(decode::open_dop),
         ..fakes::backends(&ctl)
     };
-    let p = Player::new(b, 1.0, None, OutputConfig::default());
-    if dop {
-        p.send(set_dop(Some("dac"), Some(64)));
+    (Player::new(b, 1.0, None, OutputConfig::default()), ctl)
+}
+
+/// Mở và phát, nhưng output đứng yên tới khi 1,5 s đầu (hoặc mọi bài đọc được) đã vào ring: bộ
+/// giải mã DSD bản debug quá chậm so với output giả.
+fn open_buffered(p: &Player, ctl: &FakeCtl, files: &[&PathBuf], dop: bool) {
+    let open = if dop { decode::open_dop } else { decode::open };
+    let mut frames = 0;
+    let mut limit = 0;
+    for info in files.iter().filter_map(|f| open(f).ok()) {
+        let info = info.info();
+        frames += info.total_frames.expect("biết độ dài") as usize;
+        limit = info.sample_rate as usize * 3 / 2;
     }
+    ctl.stall.store(true, Ordering::SeqCst);
     p.send(Command::Open {
         paths: files.iter().map(|p| p.to_path_buf()).collect(),
         autoplay: true,
     });
     p.send(Command::Play);
+    // Vài frame cuối của bài cuối chỉ vào ring khi chắc không có bài kế.
+    let want = (frames.min(limit) - 50) * 2;
+    wait_for(p, "đã vào ring", |_| {
+        ctl.received.load(Ordering::SeqCst) >= want
+    });
+    thaw(ctl);
+}
+
+/// Phát các file bằng bộ giải mã thật, trả mọi thứ output đã ghi, bỏ im lặng hai đầu.
+fn play_real(files: &[&PathBuf], dop: bool, extra_ms: usize) -> Vec<[u32; 2]> {
+    let (p, ctl) = real_player(extra_ms);
+    if dop {
+        p.send(set_dop(Some("dac"), Some(64)));
+    }
+    open_buffered(&p, &ctl, files, dop);
     wait_for(&p, "đang phát", |s| s.state == PlayState::Playing);
     let last = files.last().map(|p| p.to_path_buf());
     let s = finished(&p);
     assert_eq!((s.path, s.error, s.notice), (last, None, None));
+    assert!(s.queue.items.iter().all(|x| !x.failed), "không bài nào lỗi");
     assert_eq!((s.underruns, opens(&ctl)), (0, 1));
     let (out, silence): (Vec<[u32; 2]>, u32) = if dop {
         let out = ctl.dop_out.lock().expect("lock");
@@ -690,7 +719,167 @@ fn cut_sine_plays_identical_to_the_uncut_one() {
             let total = total.expect("biết độ dài") as usize;
             assert!(whole.len() <= total && whole.len() + 100 > total);
         }
-        // DSD sang PCM: ở lát này luồng đã liền và đủ frame, bộ lọc ở chỗ nối làm ở lát 4.
-        play_real(&[&f.dsf.first, &f.dsf.second], false, 5);
+        // DSD sang PCM: bộ lọc chạy liền qua chỗ nối.
+        let whole = play_real(&[&f.dsf.whole], false, 5);
+        let cut = play_real(&[&f.dsf.first, &f.dsf.second], false, 5);
+        assert_eq!(whole.len(), cut.len());
+        assert_eq!(whole.iter().zip(&cut).position(|(a, b)| a != b), None);
+    });
+}
+
+/// Nhiễu DSD stereo; cắt ở `edges` thành các file.
+fn dsf_pieces(dir: &Path, rate: u32, seed: u64, edges: &[usize]) -> Vec<PathBuf> {
+    let bytes = edges[edges.len() - 1].div_ceil(8);
+    let chans = [noise_bytes(seed, bytes), noise_bytes(seed + 1, bytes)];
+    let pieces = edges.windows(2).enumerate().map(|(i, e)| {
+        let part = chans.each_ref().map(|c| bit_slice(c, e[0], e[1] - e[0]));
+        let spec = DsfSpec {
+            rate,
+            sample_count: Some((e[1] - e[0]) as u64),
+            ..Default::default()
+        };
+        let path = dir.join(format!("{rate}-{seed}-{i}-{}.dsf", edges.len()));
+        std::fs::write(&path, dsf_bytes(&part, &spec)).expect("ghi");
+        path
+    });
+    pieces.collect()
+}
+
+/// Toàn bộ mẫu của một file khi giải mã riêng.
+fn decoded(path: &Path) -> Vec<[u32; 2]> {
+    let mut s = decode::open(path).expect("mở");
+    let (mut out, mut all) = (Block::default(), Vec::new());
+    while s.read(&mut out).expect("read") == ReadStatus::Data {
+        let Block::Pcm(v) = &out else {
+            panic!("không phải PCM")
+        };
+        all.extend(v.as_chunks::<2>().0.iter().map(|f| f.map(f32::to_bits)));
+    }
+    all
+}
+
+/// Đoạn đầu còn đang ramp âm lượng (5 ms), không so được.
+const RAMP: usize = 450;
+
+#[test]
+fn dsd_cut_at_random_bits_plays_as_one_file() {
+    with_timeout(60, || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut rng = Rng::new(random_seed());
+        for round in 0..6 {
+            let rate = [2_822_400, 5_644_800][round % 2];
+            let total = rate as usize / 2 + rng.below(100);
+            let a = total / 4 + rng.below(total / 4);
+            // Bài giữa ngắn hơn bộ lọc (khoảng 900 bit ở DSD64), nhưng có ít nhất một mẫu ra.
+            let b = a + 64 + rng.below(400);
+            let c = b + total / 8 + rng.below(1000);
+            let seed = 100 + round as u64 * 10;
+            let whole = dsf_pieces(dir.path(), rate, seed, &[0, total]);
+            let parts = dsf_pieces(dir.path(), rate, seed, &[0, a, b, c, total]);
+            let want = play_real(&[&whole[0]], false, 5);
+            let got = play_real(&parts.iter().collect::<Vec<_>>(), false, 5);
+            let ctx = format!("{rate}, cắt ở {a}, {b}, {c} / {total}");
+            assert_eq!(got.len(), want.len(), "{ctx}");
+            let diff = got.iter().zip(&want).position(|(x, y)| x != y);
+            assert_eq!(diff, None, "{ctx}");
+            // Một bài phát trong player: đủ từng mẫu tới cuối, như giải mã riêng.
+            let alone = decoded(&whole[0]);
+            assert_eq!(want.len(), alone.len(), "{ctx}");
+            assert!(want[RAMP..] == alone[RAMP..], "{ctx}");
+        }
+    });
+}
+
+/// Bài chỉ 10 bit, có đúng một mẫu ra, nằm trọn trong phần cuối mà bộ lọc đang giữ: ở giữa thì
+/// không bị coi là file lỗi, đứng đầu danh sách cũng vậy.
+#[test]
+fn dsd_track_inside_the_filter_overlap_is_not_an_error() {
+    with_timeout(60, || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for edges in [&[0, 320_000, 320_010, 700_003][..], &[0, 10, 700_003]] {
+            let total = edges[edges.len() - 1];
+            let whole = dsf_pieces(dir.path(), 2_822_400, 70, &[0, total]);
+            let parts = dsf_pieces(dir.path(), 2_822_400, 70, edges);
+            let want = play_real(&[&whole[0]], false, 5);
+            let got = play_real(&parts.iter().collect::<Vec<_>>(), false, 5);
+            assert_eq!(got.len(), want.len(), "{edges:?}");
+            assert!(got == want, "{edges:?}");
+        }
+    });
+}
+
+/// Bài kế không nối bit được (khác tốc độ DSD, hỏng, không có): bài trước đủ từng mẫu cuối.
+#[test]
+fn dsd_end_is_complete_when_the_next_track_cannot_join() {
+    with_timeout(60, || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dsf_pieces(dir.path(), 2_822_400, 1, &[0, 1_000_003]).remove(0);
+        let b = dsf_pieces(dir.path(), 5_644_800, 3, &[0, 2_000_005]).remove(0);
+        let bad = dir.path().join("hong.dsf");
+        std::fs::write(&bad, [0x55; 4000]).expect("ghi");
+        let (alone_a, alone_b) = (decoded(&a), decoded(&b));
+        // DSD64 rồi DSD128 đều ra 88,2 kHz: liền luồng, mỗi bài lọc riêng.
+        let got = play_real(&[&a, &b], false, 5);
+        assert_eq!(got.len(), alone_a.len() + alone_b.len());
+        let (x, y) = got.split_at(alone_a.len());
+        assert!(x[RAMP..] == alone_a[RAMP..] && *y == alone_b[..]);
+
+        let (p, ctl) = real_player(5);
+        open_buffered(&p, &ctl, &[&a, &bad], false);
+        wait_for(&p, "đang phát", |s| s.state == PlayState::Playing);
+        wait_for(&p, "dừng", |s| s.state == PlayState::Stopped);
+        let parts = loud_parts(&ctl);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].len(), alone_a.len());
+        assert!(parts[0][RAMP..] == alone_a[RAMP..]);
+    });
+}
+
+/// Các đoạn có tiếng, tách bởi im lặng. Nhiễu đã lọc không bao giờ đúng bằng 0 ở cả hai kênh.
+fn loud_parts(ctl: &FakeCtl) -> Vec<Vec<[u32; 2]>> {
+    let out = ctl.pcm_out.lock().expect("lock");
+    let frames = out.as_chunks::<2>().0;
+    frames
+        .split(|f| *f == [0.0; 2])
+        .filter(|p| !p.is_empty())
+        .map(|p| p.iter().map(|f| f.map(f32::to_bits)).collect())
+        .collect()
+}
+
+/// Xoá bài kế sau khi bit của nó đã được dùng để lọc cuối bài đang nghe.
+#[test]
+fn removed_dsd_neighbour_only_touches_the_filter_overlap() {
+    with_timeout(60, || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = dsf_pieces(
+            dir.path(),
+            2_822_400,
+            50,
+            &[0, 1_000_003, 1_900_010, 2_800_021],
+        );
+        let (p, ctl) = real_player(5);
+        ctl.stall.store(true, Ordering::SeqCst);
+        p.send(Command::Open {
+            paths: files.clone(),
+            autoplay: true,
+        });
+        let (a, c) = (decoded(&files[0]), decoded(&files[2]));
+        let all = 2_800_021usize.div_ceil(32) * 2;
+        wait_for(&p, "cả ba bài đã vào ring", |_| {
+            ctl.received.load(Ordering::SeqCst) + 100 >= all
+        });
+        p.send(Command::Remove(vec![ids(&p)[1]]));
+        wait_for(&p, "xoá", |s| s.queue.items.len() == 2);
+        thaw(&ctl);
+        finished(&p);
+        let parts = loud_parts(&ctl);
+        assert_eq!(parts.len(), 2, "bài 1, hở, bài 3");
+        assert_eq!(parts[0].len(), a.len(), "bài đang nghe đủ từng mẫu");
+        let safe = a.len() - 16;
+        assert!(parts[0][RAMP..safe] == a[RAMP..safe]);
+        assert!(parts[0][safe..] != a[safe..], "bài 2 đã được nối");
+        // Bài 3 không còn dấu vết của bài 2.
+        assert_eq!(parts[1].len(), c.len());
+        assert!(parts[1][RAMP..] == c[RAMP..]);
     });
 }

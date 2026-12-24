@@ -40,10 +40,10 @@ pub struct QueueSnapshot {
 
 /// PRNG nhỏ (splitmix64), chỉ để trộn bài.
 #[derive(Clone, Debug)]
-pub(super) struct Rng(u64);
+pub(in crate::engine) struct Rng(u64);
 
 impl Rng {
-    pub(super) fn new(seed: u64) -> Self {
+    pub(in crate::engine) fn new(seed: u64) -> Self {
         Self(seed)
     }
 
@@ -56,7 +56,7 @@ impl Rng {
     }
 
     /// Số trong `0..n` (`n` = 0 thì trả 0).
-    pub(super) fn below(&mut self, n: usize) -> usize {
+    pub(in crate::engine) fn below(&mut self, n: usize) -> usize {
         (self.next() % n.max(1) as u64) as usize
     }
 

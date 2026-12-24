@@ -167,15 +167,21 @@ pub trait Source: Send {
     /// DSD: làm tròn xuống bội số của 8 (một byte mỗi kênh).
     fn seek(&mut self, frame: u64) -> Result<u64, DecodeError>;
 
-    /// Sau [`ReadStatus::EndOfStream`]: phần lẻ cuối bài mà nguồn đã giữ lại thay vì tự đệm, để
-    /// nối sang bài kế. Không nối được thì người gọi tự phát [`DsdTail::padded`].
+    /// Sau [`ReadStatus::EndOfStream`]: phần cuối bài mà nguồn đã giữ lại thay vì tự đệm, để nối
+    /// sang bài kế. Không nối được thì người gọi tự phát [`DsdTail::padded`].
     fn take_tail(&mut self) -> Option<DsdTail> {
         None
     }
 
-    /// Bắt đầu bài ngay sau phần lẻ của bài trước. Chỉ gọi khi chưa đọc gì. Seek thì bài trở về
-    /// lưới frame của riêng nó (lệch dưới một frame).
-    fn start_after(&mut self, _tail: DsdTail) {}
+    /// Bắt đầu bài ngay sau phần cuối của bài trước, trả các frame cuối của BÀI TRƯỚC (hoàn tất
+    /// bằng dữ liệu của bài này, hoặc bằng im lặng nếu hai bài không nối được). Bài này quá ngắn
+    /// để hoàn tất thì trả rỗng, và các frame đó đi cùng phần cuối của chính nó.
+    ///
+    /// Chỉ gọi khi chưa đọc gì. Lỗi thì bỏ nguồn này; `tail` vẫn dùng được cho bài khác. Seek thì
+    /// bài trở về lưới frame của riêng nó (lệch dưới một frame), không còn dấu vết bài trước.
+    fn start_after(&mut self, tail: &DsdTail) -> Result<Vec<f32>, DecodeError> {
+        Ok(tail.padded().to_vec())
+    }
 }
 
 /// Mở file nhạc. DSD (.dsf, .dff) được đổi sang PCM; còn lại đi qua symphonia.
@@ -184,6 +190,14 @@ pub trait Source: Send {
 pub fn open(path: &Path) -> Result<Box<dyn Source>, DecodeError> {
     match open_dsd(path)? {
         Some(dsd) => Ok(Box::new(Dsd2PcmSource::new(dsd)?)),
+        None => Ok(Box::new(SymphoniaSource::open(path)?)),
+    }
+}
+
+/// Như [`open`], nhưng phần cuối bài DSD phải lấy bằng [`Source::take_tail`], để nối bài.
+pub fn open_joinable(path: &Path) -> Result<Box<dyn Source>, DecodeError> {
+    match open_dsd(path)? {
+        Some(dsd) => Ok(Box::new(Dsd2PcmSource::new(dsd)?.holding_tail())),
         None => Ok(Box::new(SymphoniaSource::open(path)?)),
     }
 }
@@ -343,6 +357,16 @@ pub(crate) mod testutil {
                 (x >> 32) as u8
             })
             .collect()
+    }
+
+    /// Các bit `from..from + n` của `src` (MSB trước), đóng lại thành byte.
+    pub fn bit_slice(src: &[u8], from: usize, n: usize) -> Vec<u8> {
+        let bit = |i: usize| src[i / 8] >> (7 - i % 8) & 1;
+        let mut out = vec![0u8; n.div_ceil(8)];
+        for i in 0..n {
+            out[i / 8] |= bit(from + i) << (7 - i % 8);
+        }
+        out
     }
 
     /// Sin 1-bit (MSB trước).

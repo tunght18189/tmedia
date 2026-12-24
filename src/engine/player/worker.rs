@@ -56,6 +56,10 @@ impl OutputSlot {
     fn dead(&self) -> bool {
         self.shared.finished() || self.shared.device_lost() || self.shared.failed()
     }
+    /// Số frame còn đẩy được vào ring.
+    fn room(&self) -> usize {
+        self.tx.slots() / usize::from(self.channels.max(1))
+    }
     /// Ring còn dưới [`LAST_CALL_MS`].
     fn running_low(&self) -> bool {
         let used = self.tx.buffer().capacity() - self.tx.slots();
@@ -150,7 +154,7 @@ pub(super) struct Worker {
     ended_at: Option<Instant>,
     /// Đã báo eof cho output. Không gỡ được nếu chưa flush: output có thể ghi `drained` muộn.
     eof_sent: bool,
-    /// Bit lẻ cuối của bài vừa đọc hết, chờ nối sang bài kế.
+    /// Phần cuối của bài DSD vừa đọc hết, chờ dữ liệu của bài kế.
     tail: Option<DsdTail>,
     /// Bài đang nghe là `source`; các bài sau nó đã vào ring nằm trong đây.
     timeline: Timeline<Track>,
@@ -758,10 +762,13 @@ impl Worker {
     /// Bài đang đọc đã hết: nối bài kế vào ring nếu được.
     fn try_join(&mut self) -> Join {
         // Bài đang nghe không ra frame nào (file rỗng, hoặc seek tới cuối): đi đường hết bài.
-        if self.timeline.len() == 0 && self.timeline.reading_frames() == 0 {
+        // Còn phần cuối thì chưa hẳn: bài DSD rất ngắn nằm trọn trong đó.
+        if self.timeline.len() == 0 && self.timeline.reading_frames() == 0 && self.tail.is_none() {
             return Join::End;
         }
-        if self.timeline.len() >= MAX_AHEAD {
+        // Các frame cuối của bài trước phải vào ring trọn một lần, trước mốc của bài kế.
+        let owed = self.tail.as_ref().map_or(0, DsdTail::frames);
+        if self.timeline.len() >= MAX_AHEAD || self.out.as_ref().is_none_or(|s| s.room() < owed) {
             return Join::Wait;
         }
         // Không có gì để nối vẫn chờ ring sắp cạn mới báo eof: tới lúc đó người dùng còn có thể
@@ -787,8 +794,11 @@ impl Worker {
                 if let Some(path) = self.queue.path_of(id)
                     && let Some(Ok(l)) = self.preload.take(id)
                 {
-                    self.join(id, &path, l);
-                    return Join::Joined;
+                    match self.join(id, &path, l) {
+                        Ok(()) => return Join::Joined,
+                        // Mở được mà đọc hỏng ngay: như bài không mở được, thử bài sau nữa.
+                        Err(e) => self.skipped.push((id, e.to_string())),
+                    }
                 }
             }
             Some(Err(msg)) => {
@@ -807,10 +817,16 @@ impl Worker {
         if waited { nothing } else { Join::Wait }
     }
 
-    fn join(&mut self, id: ItemId, path: &Path, loaded: Loaded) {
+    fn join(&mut self, id: ItemId, path: &Path, loaded: Loaded) -> Result<(), DecodeError> {
         let Loaded { mut source, format } = loaded;
-        if let Some(tail) = self.tail.take() {
-            source.start_after(tail);
+        if let Some(tail) = &self.tail {
+            let end = source.start_after(tail)?;
+            if let Some(slot) = &mut self.out {
+                let pushed = push_frames(&mut slot.tx, &end, slot.channels);
+                let channels = usize::from(slot.channels.max(1));
+                self.timeline.add_pushed((pushed / channels) as u64);
+            }
+            self.tail = None;
         }
         self.timeline.join(Track {
             id,
@@ -821,6 +837,7 @@ impl Worker {
             failed: None,
         });
         self.source_eof = false;
+        Ok(())
     }
 
     /// Bài đang đọc vừa hết hoặc hỏng.
@@ -828,19 +845,21 @@ impl Worker {
         self.source_eof = true;
         self.ended_at = Some(Instant::now());
         self.discard_block();
-        if let Some(mut t) = self.timeline.drop_empty() {
-            // Đã nối mà không ra frame nào. Trả lại các bit lẻ nó đang giữ hộ bài trước.
-            self.tail = t.source.take_tail();
+        let reading = self.timeline.reading_mut().map(|t| &mut t.source);
+        self.tail = reading.or(self.source.as_mut()).and_then(|s| s.take_tail());
+        // Bài DSD rất ngắn có thể nằm trọn trong phần cuối: nó không rỗng.
+        let short = self.tail.as_ref().is_some_and(DsdTail::has_own_frames);
+        if !short && let Some(t) = self.timeline.drop_empty() {
+            // Đã nối mà không ra frame nào. Phần cuối nó đang giữ hộ bài trước vẫn nằm ở `tail`.
             self.skipped = t.skipped;
             self.skipped
                 .push((t.id, error.unwrap_or_else(|| NO_SAMPLES.into())));
             return;
         }
         let Some(msg) = error else {
-            let reading = self.timeline.reading_mut().map(|t| &mut t.source);
-            self.tail = reading.or(self.source.as_mut()).and_then(|s| s.take_tail());
             return;
         };
+        self.tail = None;
         // Bài hỏng giữa chừng: phát nốt rồi sang bài theo đường hết bài.
         match self.timeline.reading_mut() {
             Some(t) => {
@@ -1234,12 +1253,12 @@ impl Worker {
                         Join::Joined => {}
                         Join::Wait => return false,
                         Join::End => {
-                            // Không có gì để nối: bit lẻ được đệm im lặng thành frame cuối.
+                            // Không có gì để nối: phần cuối bài được đệm im lặng.
                             let Some(tail) = self.tail.take() else {
                                 self.send_eof();
                                 return false;
                             };
-                            self.block = Block::Pcm(tail.padded());
+                            self.block = Block::Pcm(tail.padded().to_vec());
                             self.block_off = 0;
                             continue;
                         }
