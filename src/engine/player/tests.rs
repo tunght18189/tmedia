@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::fakes::{self, FakeCtl, RATE};
+use super::queue::Rng;
 use super::*;
 
 /// Chạy `f` trong luồng riêng; quá `secs` giây thì test hỏng (thay vì treo cả bộ test).
@@ -49,9 +50,28 @@ fn new_player() -> (Player, Arc<FakeCtl>) {
     (p, ctl)
 }
 
+/// Seed của test ngẫu nhiên, khác nhau mỗi lần chạy. In ra (chỉ hiện khi test hỏng); chạy lại
+/// đúng chuỗi cũ bằng biến môi trường `TMEDIA_SEED`.
+pub(super) fn random_seed() -> u64 {
+    let seed = std::env::var("TMEDIA_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos() as u64)
+        });
+    println!("chạy lại với TMEDIA_SEED={seed}");
+    seed
+}
+
 fn open(p: &Player, name: &str, autoplay: bool) {
+    open_all(p, &[name], autoplay);
+}
+
+fn open_all(p: &Player, names: &[&str], autoplay: bool) {
     p.send(Command::Open {
-        path: name.into(),
+        paths: names.iter().map(Into::into).collect(),
         autoplay,
     });
 }
@@ -401,16 +421,20 @@ fn dropping_player_while_playing_ends_all_threads() {
 }
 
 #[test]
-fn random_commands_never_hang() {
+fn random_commands_never_hang_1() {
+    random_commands();
+}
+
+#[test]
+fn random_commands_never_hang_2() {
+    random_commands();
+}
+
+fn random_commands() {
     with_timeout(60, || {
         let (p, ctl) = new_player();
-        let mut seed: u64 = 0x005e_ed7a_3d1a_2024;
-        let mut rnd = |n: u64| {
-            seed = seed
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (seed >> 33) % n
-        };
+        let mut rng = Rng::new(random_seed());
+        let mut rnd = |n: u64| rng.below(n as usize) as u64;
         let names = [
             "a.flac",
             "short.wav",
@@ -419,13 +443,47 @@ fn random_commands_never_hang() {
             "x.dsd",
             "sacd.dsf",
             "sacd-2.dsf",
+            "r44-short.flac",
+            "sacd-short.dsf",
+            "dead.flac",
+            "zero.wav",
         ];
         for _ in 0..200 {
-            let cmd = match rnd(10) {
+            let ids: Vec<ItemId> = p.status().queue.items.iter().map(|x| x.id).collect();
+            let mut some = |n: u64| -> Vec<ItemId> {
+                (0..n)
+                    .filter_map(|_| ids.get(rnd(ids.len().max(1) as u64) as usize).copied())
+                    .collect()
+            };
+            let (picked, target) = (some(2), some(1).first().copied());
+            let mut files = |n: u64| -> Vec<PathBuf> {
+                (0..n)
+                    .map(|_| names[rnd(names.len() as u64) as usize].into())
+                    .collect()
+            };
+            let paths = files(4);
+            let cmd = match rnd(20) {
                 0 => Command::Open {
-                    path: names[rnd(names.len() as u64) as usize].into(),
+                    paths,
                     autoplay: rnd(2) == 0,
                 },
+                10 | 11 => Command::Enqueue {
+                    paths,
+                    autoplay: true,
+                },
+                12 | 13 => Command::Next,
+                14 => Command::Previous,
+                15 => Command::Remove(picked),
+                16 => Command::MoveBefore {
+                    ids: picked,
+                    before: target,
+                },
+                17 => match target {
+                    Some(id) => Command::Jump { id, autoplay: true },
+                    None => Command::ClearQueue,
+                },
+                18 => Command::SetRepeat([Repeat::Off, Repeat::One, Repeat::All][rnd(3) as usize]),
+                19 => Command::SetShuffle(rnd(2) == 0),
                 1 | 2 => Command::Play,
                 3 => Command::Pause,
                 4 => Command::TogglePause,
@@ -889,22 +947,27 @@ fn full_gain_never_leaks_under_random_switching() {
     with_timeout(30, || {
         let (p, ctl) = new_player();
         p.send(Command::SetVolume(0.5));
-        let mut seed: u64 = 20_261_224;
-        let mut rnd = |n: u64| {
-            seed = seed
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (seed >> 33) % n
-        };
+        let mut rng = Rng::new(random_seed());
+        let mut rnd = |n: u64| rng.below(n as usize) as u64;
         for _ in 0..400 {
-            p.send(match rnd(9) {
+            p.send(match rnd(12) {
+                9 => Command::Next,
+                10 => Command::Previous,
+                11 => Command::Enqueue {
+                    paths: vec!["sacd-short.dsf".into(), "short.flac".into()],
+                    autoplay: true,
+                },
                 0 => set_dop(Some("dac"), Some(64)),
                 1 => set_output(Some("loa"), false),
                 2 => set_output(Some("loa"), true),
                 3 => set_dop(None, Some(64)),
                 4 => Command::SetVolume(rnd(99) as f32 / 100.0),
                 5 => Command::Open {
-                    path: ["a.flac", "sacd.dsf"][rnd(2) as usize].into(),
+                    paths: vec![
+                        ["a.flac", "sacd.dsf"][rnd(2) as usize].into(),
+                        "short.flac".into(),
+                        "sacd-short.dsf".into(),
+                    ],
                     autoplay: true,
                 },
                 6 => Command::Seek(rnd(50) as f64),
@@ -994,5 +1057,434 @@ fn saved_dop_does_not_autoplay_first_file() {
         // Không bật DoP thì tự phát như trước.
         let (p, _ctl) = start(None);
         assert_eq!(playing_past(&p, 100).volume, 0.4);
+    });
+}
+
+// ---------- hàng đợi ----------
+
+fn name_of(s: &PlayerStatus) -> String {
+    s.path
+        .as_ref()
+        .map_or(String::new(), |p| p.to_string_lossy().into_owned())
+}
+
+fn playing(p: &Player, name: &str) -> PlayerStatus {
+    wait_for(p, name, |s| {
+        s.state == PlayState::Playing && name_of(s) == name && s.position_frames > 0
+    })
+}
+
+fn stopped(p: &Player) -> PlayerStatus {
+    wait_for(p, "dừng", |s| {
+        s.state == PlayState::Stopped && s.info.is_some()
+    })
+}
+
+fn ids(p: &Player) -> Vec<ItemId> {
+    p.status().queue.items.iter().map(|x| x.id).collect()
+}
+
+fn opens(ctl: &FakeCtl) -> usize {
+    ctl.opened.load(Ordering::SeqCst)
+}
+
+#[test]
+fn same_format_keeps_output_and_other_format_reopens() {
+    with_timeout(20, || {
+        let (p, ctl) = new_player();
+        open_all(
+            &p,
+            &["short-1.flac", "short-2.flac", "r44-short.flac", "b.flac"],
+            true,
+        );
+        let s = playing(&p, "b.flac");
+        assert_eq!((s.error, s.notice, s.underruns), (None, None, 0));
+        assert_eq!(s.queue.current, Some(s.queue.items[3].id));
+        // 48k (hai bài), 44,1k, rồi 48k.
+        assert_eq!(opens(&ctl), 3);
+        assert_eq!(s.negotiated.map(|n| n.sample_rate), Some(RATE));
+    });
+}
+
+#[test]
+fn dop_tracks_share_output_but_pcm_between_reopens() {
+    with_timeout(20, || {
+        let (p, ctl) = new_player();
+        p.send(set_dop(Some("dac"), Some(64)));
+        open_all(
+            &p,
+            &[
+                "sacd-short-1.dsf",
+                "sacd-short-2.dsf",
+                "short.flac",
+                "sacd.dsf",
+            ],
+            true,
+        );
+        p.send(Command::Play);
+        let s = playing(&p, "sacd.dsf");
+        assert_eq!(wire_of(&s), Some(EX_DOP));
+        let modes = ctl.modes.lock().expect("lock").clone();
+        assert_eq!(
+            modes,
+            [EX_DOP, (ShareMode::Exclusive, WireFormat::Pcm), EX_DOP]
+        );
+        assert!(!ctl.overload.load(Ordering::SeqCst));
+    });
+}
+
+#[test]
+fn rejected_dop_is_not_asked_again_for_same_format() {
+    with_timeout(20, || {
+        let (p, ctl) = new_player();
+        *ctl.dop_error.lock().expect("lock") = Some(OutputError::FormatRejected {
+            sample_rate: RATE,
+            channels: 2,
+            code: 0x8889_0008,
+        });
+        p.send(set_dop(Some("dac"), Some(64)));
+        open_all(&p, &["sacd-short.dsf", "sacd.dsf"], true);
+        p.send(Command::Play);
+        let s = playing(&p, "sacd.dsf");
+        assert_eq!(opens(&ctl), 1);
+        assert!(
+            s.fallback.is_some_and(|f| f.contains("DoP")),
+            "vẫn ghi lý do"
+        );
+        assert!(!ctl.overload.load(Ordering::SeqCst));
+    });
+}
+
+#[test]
+fn next_and_previous_keep_play_state() {
+    with_timeout(20, || {
+        let (p, ctl) = new_player();
+        open_all(&p, &["a.flac", "b.flac", "c.flac"], true);
+        playing(&p, "a.flac");
+        p.send(Command::Next);
+        playing(&p, "b.flac");
+        p.send(Command::Pause);
+        settled(&p);
+        p.send(Command::Next);
+        let s = wait_for(&p, "bài c", |s| name_of(s) == "c.flac");
+        assert_eq!((s.state, s.position_frames), (PlayState::Paused, 0));
+        assert_eq!(settled(&p), 0, "đang tạm dừng thì không chạy");
+        assert_eq!(opens(&ctl), 1);
+        // Hết hàng đợi: Kế không làm gì.
+        p.send(Command::Next);
+        p.send(Command::Play);
+        playing(&p, "c.flac");
+        // Dưới 3 giây: về bài trước. Quá 3 giây: về đầu bài.
+        p.send(Command::Seek(2.0));
+        p.send(Command::Previous);
+        playing(&p, "b.flac");
+        p.send(Command::Seek(10.0));
+        p.send(Command::Previous);
+        let s = wait_for(&p, "về đầu bài", |s| s.position_secs() < 3.0);
+        assert_eq!(name_of(&s), "b.flac");
+        p.send(Command::Stop);
+        p.send(Command::Previous);
+        wait_for(&p, "bài a", |s| name_of(s) == "a.flac");
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(p.status().state, PlayState::Stopped);
+        assert_eq!(ctl.alive.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+fn bad_files_are_skipped_with_notice() {
+    with_timeout(20, || {
+        let (p, _ctl) = new_player();
+        open_all(
+            &p,
+            &[
+                "missing-1",
+                "short.flac",
+                "missing-2",
+                "dead.flac",
+                "zero.wav",
+                "b.flac",
+            ],
+            true,
+        );
+        let s = playing(&p, "b.flac");
+        assert_eq!(s.error, None);
+        assert!(
+            s.notice
+                .is_some_and(|n| n.contains("3 bài") && n.contains("zero.wav"))
+        );
+        let failed: Vec<bool> = s.queue.items.iter().map(|x| x.failed).collect();
+        assert_eq!(failed, [true, false, true, true, true, false]);
+        // Lùi qua các bài lỗi, tới bài phát được.
+        p.send(Command::Previous);
+        let s = wait_for(&p, "lùi", |s| {
+            s.queue.current == Some(s.queue.items[1].id) || name_of(s) == "zero.wav"
+        });
+        assert!(s.error.is_none());
+    });
+}
+
+#[test]
+fn previous_skips_unopenable_files_backwards_then_turns_around() {
+    with_timeout(20, || {
+        let (p, _ctl) = new_player();
+        open_all(&p, &["a.flac", "missing-1", "missing-2", "b.flac"], true);
+        playing(&p, "a.flac");
+        p.send(Command::Next);
+        playing(&p, "b.flac");
+        p.send(Command::Previous);
+        playing(&p, "a.flac");
+        // Phía trước toàn file lỗi: quay lại bài đang nghe thay vì dừng.
+        open_all(&p, &["missing-1", "b.flac"], true);
+        playing(&p, "b.flac");
+        p.send(Command::Seek(0.0));
+        p.send(Command::Previous);
+        wait_for(&p, "quay lại", |s| {
+            s.notice.is_some() && name_of(s) == "b.flac" && s.state == PlayState::Playing
+        });
+    });
+}
+
+#[test]
+fn queue_of_only_bad_files_stops() {
+    with_timeout(20, || {
+        for repeat in [Repeat::Off, Repeat::One, Repeat::All] {
+            for names in [
+                &["missing-1", "missing-2", "missing-3"][..],
+                &["dead-1", "dead-2"],
+                &["zero-1", "zero-2"],
+                &["dead", "missing", "zero"],
+                &["zero"],
+            ] {
+                let (p, ctl) = new_player();
+                p.send(Command::SetRepeat(repeat));
+                open_all(&p, names, true);
+                wait_for(&p, "dừng", |s| {
+                    s.state == PlayState::Stopped && s.queue.items.iter().all(|x| x.failed)
+                });
+                thread::sleep(Duration::from_millis(30));
+                let n = ctl.source_opens.lock().expect("lock").len();
+                thread::sleep(Duration::from_millis(50));
+                let s = p.status();
+                assert_eq!(s.state, PlayState::Stopped, "{repeat:?} {names:?}");
+                assert_eq!(ctl.source_opens.lock().expect("lock").len(), n);
+                assert!(s.notice.is_some());
+                assert_eq!(ctl.alive.load(Ordering::SeqCst), 0);
+            }
+        }
+    });
+}
+
+#[test]
+fn stop_interrupts_a_long_run_of_bad_files() {
+    with_timeout(30, || {
+        let (p, ctl) = new_player();
+        p.send(Command::Open {
+            paths: (0..50_000).map(|i| format!("missing-{i}").into()).collect(),
+            autoplay: true,
+        });
+        wait_for(&p, "đang bỏ qua", |s| {
+            s.state == PlayState::Playing && s.notice.is_some()
+        });
+        p.send(Command::Stop);
+        wait_for(&p, "dừng", |s| s.state == PlayState::Stopped);
+        let n = ctl.source_opens.lock().expect("lock").len();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(ctl.source_opens.lock().expect("lock").len(), n);
+        assert!(n < 50_000);
+    });
+}
+
+#[test]
+fn track_failing_midway_moves_on_even_with_repeat_one() {
+    with_timeout(20, || {
+        let (p, _ctl) = new_player();
+        p.send(Command::SetRepeat(Repeat::One));
+        open_all(&p, &["fail.flac", "b.flac"], true);
+        let s = playing(&p, "b.flac");
+        assert!(s.notice.is_some_and(|n| n.contains("fail.flac")));
+        assert_eq!(s.error, None);
+    });
+}
+
+#[test]
+fn repeat_one_and_all_replay() {
+    with_timeout(20, || {
+        let (p, ctl) = new_player();
+        p.send(Command::SetRepeat(Repeat::One));
+        open_all(&p, &["short-1.flac", "short-2.flac"], true);
+        let count = |name: &str| {
+            let o = ctl.source_opens.lock().expect("lock");
+            o.iter().filter(|x| *x == name).count()
+        };
+        wait_for(&p, "lặp một bài", |_| count("short-1.flac") >= 3);
+        assert_eq!(count("short-2.flac"), 0);
+        p.send(Command::SetRepeat(Repeat::All));
+        wait_for(&p, "lặp tất cả", |_| count("short-2.flac") >= 3);
+        assert_eq!(opens(&ctl), 1);
+    });
+}
+
+#[test]
+fn removed_track_plays_out_then_its_successor() {
+    with_timeout(20, || {
+        let (p, _ctl) = new_player();
+        open_all(&p, &["x.flac", "a.flac", "b.flac"], true);
+        p.send(Command::Next);
+        playing(&p, "a.flac");
+        p.send(Command::Remove(vec![ids(&p)[1]]));
+        let s = wait_for(&p, "đã xoá", |s| s.queue.items.len() == 2);
+        assert_eq!((name_of(&s).as_str(), s.queue.current), ("a.flac", None));
+        p.send(Command::Seek(59.9));
+        playing(&p, "b.flac");
+    });
+}
+
+#[test]
+fn enqueue_does_not_interrupt_a_removed_but_audible_track() {
+    with_timeout(20, || {
+        for pause in [false, true] {
+            let (p, ctl) = new_player();
+            open(&p, "a.flac", true);
+            playing(&p, "a.flac");
+            p.send(Command::ClearQueue);
+            if pause {
+                p.send(Command::Pause);
+            }
+            p.send(Command::Enqueue {
+                paths: vec!["b.flac".into()],
+                autoplay: true,
+            });
+            let s = wait_for(&p, "đã thêm", |s| s.queue.items.len() == 1);
+            assert_eq!(name_of(&s), "a.flac");
+            thread::sleep(Duration::from_millis(40));
+            assert_eq!(name_of(&p.status()), "a.flac");
+            p.send(Command::Seek(59.9));
+            p.send(Command::Play);
+            playing(&p, "b.flac");
+            assert_eq!(opens(&ctl), 1);
+        }
+        // Không có bài nào đang phát: phát luôn.
+        let (p, _ctl) = new_player();
+        p.send(Command::Enqueue {
+            paths: vec!["a.flac".into(), "b.flac".into()],
+            autoplay: true,
+        });
+        playing(&p, "a.flac");
+        p.send(Command::Enqueue {
+            paths: vec!["c.flac".into()],
+            autoplay: true,
+        });
+        let s = wait_for(&p, "đã thêm", |s| s.queue.items.len() == 3);
+        assert_eq!(name_of(&s), "a.flac");
+    });
+}
+
+#[test]
+fn changing_track_never_autoplays_while_waiting_for_play() {
+    with_timeout(20, || {
+        let (p, ctl) = new_player();
+        open_all(&p, &["a.flac", "missing", "sacd.dsf"], true);
+        playing(&p, "a.flac");
+        p.send(set_dop(Some("dac"), Some(64)));
+        wait_for(&p, "chờ bấm Phát", |s| s.awaiting_play);
+        let opened = opens(&ctl);
+        let last = ids(&p)[2];
+        for cmd in [
+            Command::Next,
+            Command::Previous,
+            Command::Jump {
+                id: last,
+                autoplay: true,
+            },
+            Command::Enqueue {
+                paths: vec!["b.flac".into()],
+                autoplay: true,
+            },
+        ] {
+            p.send(cmd.clone());
+            thread::sleep(Duration::from_millis(50));
+            let s = p.status();
+            assert!(s.awaiting_play && s.state != PlayState::Playing, "{cmd:?}");
+            assert_eq!(opens(&ctl), opened, "{cmd:?}");
+        }
+        p.send(Command::Play);
+        assert_eq!(wire_of(&playing(&p, "sacd.dsf")), Some(EX_DOP));
+    });
+}
+
+#[test]
+fn dead_output_is_not_reused_for_next_track() {
+    with_timeout(30, || {
+        for cut in [
+            |c: &FakeCtl| &c.lose,
+            |c: &FakeCtl| &c.fail,
+            |c: &FakeCtl| &c.quit,
+        ] as [fn(&FakeCtl) -> &std::sync::atomic::AtomicBool; 3]
+        {
+            for _ in 0..20 {
+                let (p, ctl) = new_player();
+                open_all(&p, &["a.flac", "b.flac"], true);
+                playing(&p, "a.flac");
+                // Lệnh Kế và lúc output chết xảy ra gần như cùng lúc, thứ tự nào cũng phải đúng.
+                cut(&ctl).store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(1));
+                p.send(Command::Next);
+                let s = wait_for(&p, "tạm dừng", |s| {
+                    s.state == PlayState::Paused && name_of(s) == "b.flac"
+                });
+                assert!(
+                    s.error.as_ref().is_some_and(PlayerError::is_output),
+                    "{s:?}"
+                );
+                assert_eq!((opens(&ctl), s.position_frames), (1, 0));
+                p.send(Command::Play);
+                playing(&p, "b.flac");
+                assert_eq!(opens(&ctl), 2);
+            }
+        }
+    });
+}
+
+#[test]
+fn shuffle_open_starts_anywhere_but_jump_is_exact() {
+    with_timeout(20, || {
+        let (p, _ctl) = new_player();
+        p.send(Command::SetShuffle(true));
+        let names: Vec<String> = (0..10).map(|i| format!("{i}.flac")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut firsts = std::collections::HashSet::new();
+        for i in 0..30 {
+            // Độ dài khác nhau để biết chắc trạng thái đã là của lần mở này.
+            let n = 9 + i % 2;
+            open_all(&p, &names[..n], false);
+            let s = wait_for(&p, "mở", |s| {
+                s.queue.items.len() == n && s.queue.current.is_some()
+            });
+            firsts.insert(name_of(&s));
+        }
+        assert!(firsts.len() > 2, "{firsts:?}");
+        p.send(Command::Jump {
+            id: ids(&p)[7],
+            autoplay: true,
+        });
+        playing(&p, "7.flac");
+    });
+}
+
+#[test]
+fn status_shares_queue_until_it_changes() {
+    with_timeout(10, || {
+        let (p, _ctl) = new_player();
+        open_all(&p, &["a.flac", "b.flac"], true);
+        let a = playing(&p, "a.flac");
+        let b = playing_past(&p, a.position_frames + 1000);
+        assert!(Arc::ptr_eq(&a.queue, &b.queue));
+        p.send(Command::Next);
+        let c = playing(&p, "b.flac");
+        assert!(c.queue.version > a.queue.version);
+        assert!(Arc::ptr_eq(&a.queue.items, &c.queue.items));
+        p.send(Command::Stop);
+        stopped(&p);
     });
 }

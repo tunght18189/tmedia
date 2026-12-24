@@ -93,6 +93,8 @@ pub struct FakeCtl {
     pub gains: Mutex<Vec<(Option<String>, f32)>>,
     pub last_device: Mutex<Option<Option<String>>>,
     pub source_seeks: Arc<AtomicUsize>,
+    /// Mọi lần mở file, kể cả lần hỏng.
+    pub source_opens: Mutex<Vec<String>>,
 }
 
 struct FakeOutput {
@@ -217,6 +219,7 @@ fn open_fake_output(
 
 /// Tên file quyết định nguồn giả: "missing" lỗi mở, "dsd" là DSD, "short" dài 0,05 s,
 /// "sacd" là file DSD64 họ 48k (PCM ở [`RATE`], DoP ở 4 lần [`RATE`]),
+/// "r44" chạy ở 44 100 Hz, "dead" mở được nhưng hỏng ngay từ đầu, "zero" dài 0 mẫu,
 /// "fail" hỏng ở giây thứ 1, "noseek" không seek được, còn lại dài [`TOTAL`].
 fn open_fake_source(
     ctl: &Arc<FakeCtl>,
@@ -224,6 +227,9 @@ fn open_fake_source(
     dop: bool,
 ) -> Result<Box<dyn Source>, DecodeError> {
     let name = path.to_string_lossy();
+    if let Ok(mut o) = ctl.source_opens.lock() {
+        o.push(name.to_string());
+    }
     if name.contains("missing") {
         return Err(DecodeError::Io(io::Error::new(
             io::ErrorKind::NotFound,
@@ -232,6 +238,8 @@ fn open_fake_source(
     }
     let total = if name.contains("short") {
         u64::from(RATE) / 20
+    } else if name.contains("zero") {
+        0
     } else {
         TOTAL
     };
@@ -245,7 +253,11 @@ fn open_fake_source(
             } else {
                 StreamKind::Pcm
             },
-            sample_rate: RATE * scale,
+            sample_rate: if name.contains("r44") {
+                44_100
+            } else {
+                RATE * scale
+            },
             channels: CH,
             bits_per_sample: Some(24),
             total_frames: Some(total * u64::from(scale)),
@@ -253,7 +265,11 @@ fn open_fake_source(
             dsd_rate: name.contains("sacd").then_some(3_072_000),
         },
         pos: 0,
-        fail_at: name.contains("fail").then_some(u64::from(RATE)),
+        fail_at: if name.contains("dead") {
+            Some(0)
+        } else {
+            name.contains("fail").then_some(u64::from(RATE))
+        },
         no_seek: name.contains("noseek"),
         seeks: ctl.source_seeks.clone(),
     }))

@@ -265,6 +265,9 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         if let Some(e) = &s.error {
             ui.colored_label(warn, e.to_string());
         }
+        if let Some(n) = &s.notice {
+            ui.colored_label(warn, n);
+        }
         if let Some(t) = hold_notice(s) {
             ui.colored_label(warn, t);
         }

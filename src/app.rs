@@ -69,7 +69,7 @@ pub struct TMediaApp {
     /// Thiết bị đã lưu chưa kết nối: không tự phát, chờ người dùng chọn.
     device_missing: Option<String>,
     /// File chờ mở khi chưa có danh sách thiết bị lần đầu (vd. file từ dòng lệnh).
-    pending_open: Option<PathBuf>,
+    pending_open: Vec<PathBuf>,
     devices_ready: bool,
     dialog: Option<mpsc::Receiver<Option<PathBuf>>>,
     was_device_lost: bool,
@@ -82,7 +82,7 @@ pub struct TMediaApp {
 }
 
 impl TMediaApp {
-    fn new(settings: Settings, settings_path: PathBuf, initial_file: Option<PathBuf>) -> Self {
+    fn new(settings: Settings, settings_path: PathBuf, initial_files: Vec<PathBuf>) -> Self {
         let device_id = settings.output_device_id.clone();
         let config = device_id
             .as_deref()
@@ -104,7 +104,7 @@ impl TMediaApp {
             devices: Vec::new(),
             device_list_error: None,
             device_missing: None,
-            pending_open: initial_file,
+            pending_open: initial_files,
             devices_ready: false,
             dialog: None,
             was_device_lost: false,
@@ -201,14 +201,14 @@ impl TMediaApp {
         }
     }
 
-    fn open_file(&mut self, path: PathBuf) {
+    fn open_files(&mut self, paths: Vec<PathBuf>) {
         if self.devices_ready {
             self.player.send(Command::Open {
-                path,
+                paths,
                 autoplay: self.device_missing.is_none() && self.dop_test.is_none(),
             });
         } else {
-            self.pending_open = Some(path);
+            self.pending_open = paths;
         }
     }
 
@@ -253,9 +253,8 @@ impl TMediaApp {
         }
         if !self.devices_ready {
             self.devices_ready = true;
-            if let Some(p) = self.pending_open.take() {
-                self.open_file(p);
-            }
+            let paths = std::mem::take(&mut self.pending_open);
+            self.open_files(paths);
         }
     }
 
@@ -340,7 +339,7 @@ impl eframe::App for TMediaApp {
         if let Some(p) = dropped
             && self.dop_test.is_none()
         {
-            self.open_file(p);
+            self.open_files(vec![p]);
         }
 
         // Hộp thoại mở file (chạy ở luồng riêng).
@@ -349,7 +348,7 @@ impl eframe::App for TMediaApp {
                 Ok(picked) => {
                     self.dialog = None;
                     if let Some(p) = picked {
-                        self.open_file(p);
+                        self.open_files(vec![p]);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -394,7 +393,7 @@ impl eframe::App for TMediaApp {
             || self.loader.is_loading()
             || self.dialog.is_some()
             || self.dop_test.is_some()
-            || self.pending_open.is_some();
+            || !self.pending_open.is_empty();
         ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 250 }));
     }
 }
@@ -430,7 +429,7 @@ fn setup_fonts(ctx: &egui::Context) {
 pub fn run(
     settings: Settings,
     settings_path: PathBuf,
-    initial_file: Option<PathBuf>,
+    initial_files: Vec<PathBuf>,
 ) -> anyhow::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("TMedia")
@@ -453,7 +452,7 @@ pub fn run(
             Ok(Box::new(TMediaApp::new(
                 settings,
                 settings_path,
-                initial_file,
+                initial_files,
             )))
         }),
     )

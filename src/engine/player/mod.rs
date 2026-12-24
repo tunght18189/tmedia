@@ -15,9 +15,11 @@ use crate::engine::output::{
 
 mod core;
 pub mod position;
+mod queue;
 mod worker;
 
 pub use self::core::{Effect, Event, PlayState, PlayerCore, PlayerError};
+pub use self::queue::{ItemId, Queue, QueueItem, QueueSnapshot, Repeat};
 
 pub type OpenSourceFn = dyn Fn(&Path) -> Result<Box<dyn Source>, DecodeError> + Send;
 pub type OpenOutputFn = dyn Fn(
@@ -73,12 +75,41 @@ impl OutputConfig {
     }
 }
 
+/// "Bài trước" khi đã phát quá chừng này giây thì về đầu bài.
+pub const RESTART_SECS: f64 = 3.0;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    /// Thay hàng đợi rồi nạp bài đầu (shuffle: một bài ngẫu nhiên).
     Open {
-        path: PathBuf,
+        paths: Vec<PathBuf>,
         autoplay: bool,
     },
+    /// Nối vào cuối hàng đợi. Hàng đợi đang trống và không có bài nào đang phát hay tạm dừng
+    /// thì nạp luôn bài đầu, và phát nếu `autoplay`.
+    Enqueue {
+        paths: Vec<PathBuf>,
+        autoplay: bool,
+    },
+    /// Xoá khỏi hàng đợi. Bài đang phát bị xoá thì vẫn phát nốt.
+    Remove(Vec<ItemId>),
+    /// Chuyển các bài tới ngay trước `before`; `None` là cuối danh sách.
+    MoveBefore {
+        ids: Vec<ItemId>,
+        before: Option<ItemId>,
+    },
+    ClearQueue,
+    /// Chọn đích danh một bài.
+    Jump {
+        id: ItemId,
+        autoplay: bool,
+    },
+    /// Sang bài kế, giữ trạng thái phát/tạm dừng/dừng.
+    Next,
+    /// Về bài trước; đã phát quá [`RESTART_SECS`] giây thì về đầu bài.
+    Previous,
+    SetRepeat(Repeat),
+    SetShuffle(bool),
     Play,
     Pause,
     TogglePause,
@@ -97,17 +128,36 @@ pub enum Command {
     Shutdown,
 }
 
-/// Nhiều lệnh Seek dồn trong một lô: chỉ giữ lệnh cuối, ở đúng vị trí của nó.
+impl Command {
+    /// Lệnh có thể đổi sang bài khác: seek trước và sau nó không thuộc cùng một bài.
+    fn may_change_track(&self) -> bool {
+        matches!(
+            self,
+            Command::Open { .. }
+                | Command::Enqueue { .. }
+                | Command::Jump { .. }
+                | Command::Next
+                | Command::Previous
+        )
+    }
+}
+
+/// Nhiều lệnh Seek dồn trong một lô: với mỗi bài chỉ giữ lệnh cuối, ở đúng vị trí của nó.
 pub fn coalesce_seeks(batch: Vec<Command>) -> Vec<Command> {
-    let Some(last) = batch.iter().rposition(|c| matches!(c, Command::Seek(_))) else {
-        return batch;
-    };
-    batch
+    let mut later_seek = false;
+    let mut out: Vec<Command> = batch
         .into_iter()
-        .enumerate()
-        .filter(|(i, c)| !matches!(c, Command::Seek(_)) || *i == last)
-        .map(|(_, c)| c)
-        .collect()
+        .rev()
+        .filter(|c| {
+            if matches!(c, Command::Seek(_)) {
+                return !std::mem::replace(&mut later_seek, true);
+            }
+            later_seek &= !c.may_change_track();
+            true
+        })
+        .collect();
+    out.reverse();
+    out
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -124,6 +174,10 @@ pub struct PlayerStatus {
     /// Đang phát khác cấu hình người dùng chọn (Shared thay Exclusive, PCM thay DoP) và lý do.
     pub fallback: Option<String>,
     pub error: Option<PlayerError>,
+    /// Báo nhẹ về file lỗi đã bỏ qua.
+    pub notice: Option<String>,
+    /// Hàng đợi. Chỉ thay `Arc` khi có thay đổi, nên chép trạng thái mỗi khung hình là rẻ.
+    pub queue: Arc<QueueSnapshot>,
     /// Tổng underrun của bài hiện tại (cộng qua các lần mở lại output).
     pub underruns: u64,
     /// Tổng số lần luồng output Exclusive thức dậy trễ, cộng như `underruns`.
@@ -256,5 +310,17 @@ mod coalesce_tests {
             vec![Command::Play, Command::Stop]
         );
         assert!(coalesce_seeks(vec![]).is_empty());
+        // Seek của bài trước không bị gộp vào seek của bài sau.
+        let b = vec![
+            Command::Seek(1.0),
+            Command::Seek(9.0),
+            Command::Previous,
+            Command::Seek(2.0),
+            Command::Seek(3.0),
+        ];
+        assert_eq!(
+            coalesce_seeks(b),
+            vec![Command::Seek(9.0), Command::Previous, Command::Seek(3.0)]
+        );
     }
 }
