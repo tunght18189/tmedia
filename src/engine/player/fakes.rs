@@ -290,8 +290,8 @@ fn open_fake_source(
 pub fn backends(ctl: &Arc<FakeCtl>) -> Backends {
     let (c1, c2, c3) = (ctl.clone(), ctl.clone(), ctl.clone());
     Backends {
-        open_source: Box::new(move |p| open_fake_source(&c1, p, false)),
-        open_dop_source: Box::new(move |p| open_fake_source(&c3, p, true)),
+        open_source: Arc::new(move |p| open_fake_source(&c1, p, false)),
+        open_dop_source: Arc::new(move |p| open_fake_source(&c3, p, true)),
         open_output: Box::new(move |req, rx, sh| open_fake_output(&c2, req, rx, sh)),
     }
 }

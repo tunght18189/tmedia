@@ -56,6 +56,11 @@ pub(super) fn prime_done(
     eof || rx.slots() / channels >= need
 }
 
+/// Số frame tối đa được lấy khi có thể có vạch.
+pub(super) fn until(stop: Option<u64>) -> usize {
+    stop.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX))
+}
+
 /// Trạng thái riêng của luồng output giữa các lần lấp.
 #[derive(Debug)]
 pub struct FillState {
@@ -195,10 +200,12 @@ pub fn fill(
     let flushed = req != st.acked_epoch;
     let mut fade = 0;
     if flushed {
-        let ramp = st.ramp_down_frames();
+        // Ramp cũng không được vượt vạch: sau vạch là bài đã bị bỏ.
+        let ramp = st.ramp_down_frames().min(until(shared.frames_to_stop()));
         fade = st.take_ramped(rx, out, ramp, 0.0);
         discard_all(rx);
         shared.frames_played.store(0, Ordering::Release);
+        shared.clear_stop_at();
         st.gain = 0.0;
         st.tail.silence_after_real = 0;
         st.priming = true;
@@ -211,7 +218,9 @@ pub fn fill(
     // eof đọc TRƯỚC khi xem ring (cặp với Release của decode).
     let eof = shared.eof.load(Ordering::Acquire);
 
-    if st.priming && prime_done(rx, ch, st.prime_frames, eof) {
+    // Có vạch nghĩa là mọi frame trước vạch đã nằm trong ring: như eof, không cần chờ thêm.
+    let stop = shared.frames_to_stop();
+    if st.priming && prime_done(rx, ch, st.prime_frames, eof || stop.is_some()) {
         st.priming = false;
     }
 
@@ -219,6 +228,7 @@ pub fn fill(
     //    phần còn lại giữ trong ring.
     let rest = &mut out[fade * ch..];
     let mut max = if st.priming { 0 } else { wanted - fade };
+    max = max.min(until(stop));
     if paused {
         max = max.min(st.ramp_down_frames());
     }
@@ -226,13 +236,14 @@ pub fn fill(
     rest[take * ch..].fill(0.0);
     // Đang đóng mà ring đã rỗng (vd. hết bài tự nhiên): phần còn lại là im lặng, không còn gì
     // để ramp, nên về 0 ngay để close_done() không phải chờ hết thời gian chờ đóng.
-    if st.closing && rx.is_empty() {
+    let at_stop = take == until(stop);
+    if st.closing && (rx.is_empty() || at_stop) {
         st.gain = 0.0;
     }
     let missing = wanted - fade - take;
 
     // 3. Thống kê và drained.
-    let underrun = missing > 0 && !paused && !eof && !flushed && !st.priming;
+    let underrun = missing > 0 && !paused && !eof && !flushed && !st.priming && !at_stop;
     if underrun {
         shared.underruns.fetch_add(1, Ordering::Relaxed);
     }
@@ -615,6 +626,110 @@ mod tests {
         let silence = (1000 - r.frames_from_ring) as u32;
         fill(&mut st, &mut rx, &sh, &mut out[..10], silence);
         assert!(st.close_done());
+    }
+
+    #[test]
+    fn stops_exactly_at_mark_without_underrun_until_flush() {
+        let (mut st, mut tx, mut rx, sh) = setup(1, 8192);
+        push_frames(&mut tx, &ones(1000, 1), 1);
+        push_frames(&mut tx, &vec![-1.0; 1000], 1);
+        let mut out = vec![9.0; 700];
+        fill(&mut st, &mut rx, &sh, &mut out, 0);
+        sh.set_stop_at(1000);
+        let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert_eq!((r.frames_from_ring, r.underrun), (300, false));
+        assert!(out[..300].iter().all(|&s| s == 1.0));
+        assert!(
+            out[300..].iter().all(|&s| s == 0.0),
+            "không lọt bài sau vạch"
+        );
+        // Đứng ở vạch, kể cả khi pause rồi phát lại: không lấy gì, không tính underrun.
+        for paused in [false, true, false] {
+            sh.set_paused(paused);
+            let r = fill(&mut st, &mut rx, &sh, &mut out, 0);
+            assert_eq!((r.frames_from_ring, r.underrun), (0, false));
+            assert!(out.iter().all(|&s| s == 0.0));
+        }
+        assert_eq!((sh.frames_played(), sh.underruns()), (1000, 0));
+        // Flush: ramp không lấy mẫu sau vạch; vạch được gỡ trước khi ack.
+        let e = sh.request_flush();
+        fill(&mut st, &mut rx, &sh, &mut out, 0);
+        assert!(sh.flush_acked(e) && sh.frames_to_stop().is_none());
+        assert!(out.iter().all(|&s| s == 0.0));
+        push_frames(&mut tx, &ones(1500, 1), 1);
+        assert_eq!(
+            fill(&mut st, &mut rx, &sh, &mut out, 0).frames_from_ring,
+            700
+        );
+    }
+
+    #[test]
+    fn mark_ends_priming_and_limits_every_ramp() {
+        // Ít dữ liệu hơn ngưỡng chờ: có vạch thì vẫn phát, vì sẽ không có thêm mẫu nào.
+        let (mut st, mut tx, mut rx, sh) = setup_primed(1, 20_000);
+        push_frames(&mut tx, &ones(PRIME / 2, 1), 1);
+        sh.set_stop_at(100);
+        let mut out = vec![0.0; 480];
+        assert_eq!(
+            fill(&mut st, &mut rx, &sh, &mut out, 0).frames_from_ring,
+            100
+        );
+        // Pause, flush hoặc đóng khi còn ít frame hơn một lần ramp trước vạch.
+        for how in 0..3 {
+            let (mut st, mut tx, mut rx, sh) = setup(1, 8192);
+            push_frames(&mut tx, &ones(1000, 1), 1);
+            push_frames(&mut tx, &vec![-1.0; 1000], 1);
+            fill(&mut st, &mut rx, &sh, &mut [0.0; 990], 0);
+            sh.set_stop_at(1000);
+            match how {
+                0 => sh.set_paused(true),
+                1 => drop(sh.request_flush()),
+                _ => st.begin_close(),
+            }
+            let mut out = vec![9.0; 480];
+            fill(&mut st, &mut rx, &sh, &mut out, 0);
+            assert!(out.iter().all(|&s| s >= 0.0), "cách {how}");
+            if how == 2 {
+                fill(&mut st, &mut rx, &sh, &mut out, 0);
+                assert!(st.close_done(), "ring còn mẫu sau vạch vẫn đóng được");
+            }
+        }
+    }
+
+    /// Đặt vạch trong lúc luồng output đang lấp. Một lần lấp có thể đã đọc giá trị cũ, nhưng chỉ
+    /// một lần: sau đó output đứng yên, và decode thấy được là đã vượt hay chưa.
+    #[test]
+    fn mark_set_during_fill_overshoots_by_at_most_one_fill() {
+        const CHUNK: usize = 64;
+        for round in 0..200u64 {
+            let (mut st, mut tx, mut rx, sh) = setup(1, 200_000);
+            push_frames(&mut tx, &ones(200_000, 1), 1);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (sh2, stop2) = (sh.clone(), stop.clone());
+            let h = std::thread::spawn(move || {
+                let mut out = vec![0.0; CHUNK];
+                while !stop2.load(Ordering::Relaxed) {
+                    fill(&mut st, &mut rx, &sh2, &mut out, 0);
+                }
+                for _ in 0..3 {
+                    fill(&mut st, &mut rx, &sh2, &mut out, 0);
+                }
+            });
+            while sh.frames_played() < 500 {
+                std::hint::spin_loop();
+            }
+            let mark = sh.frames_played() + round % 150;
+            sh.set_stop_at(mark);
+            let seen = sh.frames_played();
+            stop.store(true, Ordering::Relaxed);
+            h.join().expect("luồng output");
+            let played = sh.frames_played();
+            assert!(
+                played <= mark.max(seen + CHUNK as u64),
+                "vạch {mark}, thấy {seen}, tới {played}"
+            );
+            assert_eq!(sh.underruns(), 0);
+        }
     }
 
     #[test]

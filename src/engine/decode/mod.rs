@@ -15,11 +15,13 @@ use super::dsd2pcm::Dsd2PcmSource;
 
 mod dff;
 mod dsd_io;
+pub(in crate::engine) mod dsd_join;
 mod dsf;
 mod symphonia_source;
 
 pub use self::dff::DffSource;
 pub use self::dsd_io::{DSD_SILENCE, dsd_multiple};
+pub use self::dsd_join::DsdTail;
 pub use self::dsf::DsfSource;
 pub use self::symphonia_source::SymphoniaSource;
 
@@ -164,6 +166,16 @@ pub trait Source: Send {
     /// Nhảy tới `frame` (kẹp trong độ dài bài), trả frame thực tế sẽ được đọc kế tiếp.
     /// DSD: làm tròn xuống bội số của 8 (một byte mỗi kênh).
     fn seek(&mut self, frame: u64) -> Result<u64, DecodeError>;
+
+    /// Sau [`ReadStatus::EndOfStream`]: phần lẻ cuối bài mà nguồn đã giữ lại thay vì tự đệm, để
+    /// nối sang bài kế. Không nối được thì người gọi tự phát [`DsdTail::padded`].
+    fn take_tail(&mut self) -> Option<DsdTail> {
+        None
+    }
+
+    /// Bắt đầu bài ngay sau phần lẻ của bài trước. Chỉ gọi khi chưa đọc gì. Seek thì bài trở về
+    /// lưới frame của riêng nó (lệch dưới một frame).
+    fn start_after(&mut self, _tail: DsdTail) {}
 }
 
 /// Mở file nhạc. DSD (.dsf, .dff) được đổi sang PCM; còn lại đi qua symphonia.

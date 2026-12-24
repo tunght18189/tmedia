@@ -84,7 +84,7 @@ impl Cursor {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Queue {
     items: Arc<Vec<QueueItem>>,
     /// Thứ tự phát của vòng hiện tại; không shuffle thì trùng thứ tự danh sách.
@@ -139,9 +139,7 @@ impl Queue {
     }
 
     pub fn current_path(&self) -> Option<Arc<Path>> {
-        let id = self.current()?;
-        let item = self.items.iter().find(|x| x.id == id)?;
-        Some(item.path.clone())
+        self.path_of(self.current()?)
     }
 
     pub fn snapshot(&self) -> QueueSnapshot {
@@ -342,6 +340,49 @@ impl Queue {
         true
     }
 
+    /// Bài sẽ tới sau `n` lần hết bài tự nhiên (`n` >= 1), không đổi con trỏ. Vòng shuffle kế
+    /// được trộn sẵn và giữ lại cho [`Self::advance`]. `None`: hết hàng đợi, hoặc xa hơn vòng kế.
+    pub fn peek(&mut self, n: usize) -> Option<ItemId> {
+        if self.repeat == Repeat::One {
+            let next = || self.order.get(self.cursor.next_index()).copied();
+            return self.current().or_else(next);
+        }
+        let i = self.cursor.next_index() + n.checked_sub(1)?;
+        if let Some(id) = self.order.get(i) {
+            return Some(*id);
+        }
+        let (k, len) = (i - self.order.len(), self.order.len());
+        if self.repeat != Repeat::All || len == 0 {
+            None
+        } else if !self.shuffle {
+            self.order.get(k % len).copied()
+        } else {
+            if self.next_order.is_none() {
+                self.next_order = Some(self.new_round());
+            }
+            self.next_order.as_ref()?.get(k).copied()
+        }
+    }
+
+    /// Bài `id` vừa thành bài đang nghe, sau `n` lần chuyển bài tự nhiên. Danh sách có thể vừa bị
+    /// sửa mà output không dừng kịp: khi đó đi theo bài đang nghe.
+    pub fn enter(&mut self, id: ItemId, n: usize) {
+        if self.peek(n) == Some(id) {
+            for _ in 0..n {
+                self.advance(true);
+            }
+        } else if !self.jump(id) {
+            // Bài đang nghe không còn trong danh sách: đứng ngay sau bài trước nó.
+            self.cursor = Cursor::Gap(self.cursor.next_index());
+            self.version += 1;
+        }
+    }
+
+    pub fn path_of(&self, id: ItemId) -> Option<Arc<Path>> {
+        let item = self.items.iter().find(|x| x.id == id)?;
+        Some(item.path.clone())
+    }
+
     /// Hoán vị mới, bài đầu khác bài cuối của vòng hiện tại.
     fn new_round(&mut self) -> Vec<ItemId> {
         let mut new = self.order.clone();
@@ -417,6 +458,59 @@ mod tests {
     fn sorted(mut v: Vec<ItemId>) -> Vec<ItemId> {
         v.sort();
         v
+    }
+
+    #[test]
+    fn peek_foretells_natural_advance() {
+        let mut rng = Rng::new(random_seed());
+        for _ in 0..500 {
+            let (mut q, ids) = queue(1 + rng.below(6));
+            q.set_shuffle(rng.below(2) == 0);
+            q.set_repeat([Repeat::Off, Repeat::One, Repeat::All][rng.below(3)]);
+            for _ in 0..rng.below(9) {
+                q.advance(false);
+            }
+            if rng.below(3) == 0 {
+                q.remove(&[ids[rng.below(ids.len())]]);
+            }
+            let before = (q.version(), q.current());
+            let seen: Vec<_> = (1..5).map(|n| q.peek(n)).collect();
+            assert_eq!((q.version(), q.current()), before);
+            let mut real = q.clone();
+            for (i, want) in seen.iter().enumerate() {
+                let ok = real.advance(true);
+                match want {
+                    Some(id) => {
+                        assert_eq!(real.current(), Some(*id), "{q:?}");
+                        let mut e = q.clone();
+                        e.enter(*id, i + 1);
+                        assert_eq!((e.current(), e.order), (Some(*id), real.order.clone()));
+                    }
+                    // Chỉ được "không biết" khi hết hàng đợi hoặc đã qua trọn vòng kế.
+                    None => {
+                        assert!(!ok || q.shuffle && i >= q.len());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entering_a_track_that_is_no_longer_next() {
+        let (mut q, ids) = queue(5);
+        q.advance(false);
+        // Bài 1 bị dời xuống cuối nhưng đã lỡ được nghe: đứng ở đó.
+        q.move_before(&ids[1..2], None);
+        q.enter(ids[1], 1);
+        assert_eq!((q.current(), q.peek(1)), (Some(ids[1]), None));
+        // Bị xoá hẳn: bài kế vẫn là bài sau bài trước nó.
+        let (mut q, ids) = queue(5);
+        q.advance(false);
+        q.remove(&ids[1..2]);
+        q.enter(ids[1], 1);
+        assert_eq!((q.current(), q.peek(1)), (None, Some(ids[2])));
+        assert!(q.back() && q.current() == Some(ids[0]));
     }
 
     #[test]

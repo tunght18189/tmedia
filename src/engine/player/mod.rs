@@ -15,13 +15,17 @@ use crate::engine::output::{
 
 mod core;
 pub mod position;
+#[expect(dead_code)]
+mod preload;
 mod queue;
+#[expect(dead_code)]
+mod timeline;
 mod worker;
 
 pub use self::core::{Effect, Event, PlayState, PlayerCore, PlayerError};
 pub use self::queue::{ItemId, Queue, QueueItem, QueueSnapshot, Repeat};
 
-pub type OpenSourceFn = dyn Fn(&Path) -> Result<Box<dyn Source>, DecodeError> + Send;
+pub type OpenSourceFn = dyn Fn(&Path) -> Result<Box<dyn Source>, DecodeError> + Send + Sync;
 pub type OpenOutputFn = dyn Fn(
         OutputRequest,
         rtrb::Consumer<f32>,
@@ -31,17 +35,18 @@ pub type OpenOutputFn = dyn Fn(
 
 /// Cách mở nguồn và output. Bản thật: [`Backends::real`].
 pub struct Backends {
-    pub open_source: Box<OpenSourceFn>,
+    /// Gọi được từ nhiều luồng: bài kế được mở sẵn ở luồng phụ.
+    pub open_source: Arc<OpenSourceFn>,
     /// Mở file DSD để phát qua DoP.
-    pub open_dop_source: Box<OpenSourceFn>,
+    pub open_dop_source: Arc<OpenSourceFn>,
     pub open_output: Box<OpenOutputFn>,
 }
 
 impl Backends {
     pub fn real() -> Self {
         Self {
-            open_source: Box::new(decode::open),
-            open_dop_source: Box::new(decode::open_dop),
+            open_source: Arc::new(decode::open),
+            open_dop_source: Arc::new(decode::open_dop),
             open_output: Box::new(output::open),
         }
     }

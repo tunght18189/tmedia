@@ -211,6 +211,9 @@ impl std::error::Error for OutputError {}
 /// - Khi open/seek: decode gọi `clear_stream_flags()` (xoá eof, drained) trước khi đẩy mẫu mới.
 /// - Flush: decode ngừng đẩy, `request_flush()`, chờ `flush_acked()`. Output bỏ hết mẫu trong ring,
 ///   đặt `frames_played = 0` rồi mới ack.
+/// - Vạch `stop_at`: decode đặt sau khi đã đẩy hết các frame trước vạch. Chỉ output gỡ vạch, lúc
+///   xử lý flush và trước khi ack; decode chỉ đặt vạch mới sau khi thấy ack. Một lần lấp đang chạy
+///   có thể đã đọc giá trị cũ, nên decode phải tự kiểm tra `frames_played` đã vượt vạch chưa.
 #[derive(Debug)]
 pub struct OutputShared {
     volume_bits: AtomicU32,
@@ -223,6 +226,8 @@ pub struct OutputShared {
     flush_req: AtomicU32,
     flush_ack: AtomicU32,
     frames_played: AtomicU64,
+    /// Không lấy quá frame này (theo `frames_played`); `u64::MAX`: không có vạch.
+    stop_at: AtomicU64,
     underruns: AtomicU64,
     late_wakes: AtomicU64,
 }
@@ -240,6 +245,7 @@ impl Default for OutputShared {
             flush_req: AtomicU32::new(0),
             flush_ack: AtomicU32::new(0),
             frames_played: AtomicU64::new(0),
+            stop_at: AtomicU64::new(u64::MAX),
             underruns: AtomicU64::new(0),
             late_wakes: AtomicU64::new(0),
         }
@@ -328,6 +334,21 @@ impl OutputShared {
     /// Số frame output đã lấy khỏi ring kể từ lần flush gần nhất.
     pub fn frames_played(&self) -> u64 {
         self.frames_played.load(Ordering::Acquire)
+    }
+    /// Output phát tới đúng frame này rồi chờ (im lặng, không tính underrun) cho tới lần flush.
+    pub fn set_stop_at(&self, frame: u64) {
+        self.stop_at.store(frame, Ordering::Release);
+    }
+    /// Chỉ luồng output gọi: số frame còn được lấy trước vạch, `None` nếu không có vạch.
+    fn frames_to_stop(&self) -> Option<u64> {
+        match self.stop_at.load(Ordering::Acquire) {
+            u64::MAX => None,
+            at => Some(at.saturating_sub(self.frames_played.load(Ordering::Relaxed))),
+        }
+    }
+    /// Chỉ luồng output gọi, khi xử lý flush và trước khi ack.
+    fn clear_stop_at(&self) {
+        self.stop_at.store(u64::MAX, Ordering::Release);
     }
     pub fn underruns(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)

@@ -6,7 +6,7 @@
 
 use std::sync::atomic::Ordering;
 
-use super::fill::{DeviceTail, discard_all, prime_done};
+use super::fill::{DeviceTail, discard_all, prime_done, until};
 use super::{FillReport, OutputShared, PRIME_MS};
 use crate::engine::dop::{MARKERS, SILENCE_WORD};
 
@@ -81,6 +81,7 @@ pub fn fill_dop(
     if flushed {
         discard_all(rx);
         shared.frames_played.store(0, Ordering::Release);
+        shared.clear_stop_at();
         st.priming = true;
         st.acked_epoch = req;
         shared.flush_ack.store(req, Ordering::Release);
@@ -89,7 +90,9 @@ pub fn fill_dop(
     let paused = shared.paused.load(Ordering::Acquire) || st.closing;
     // eof đọc TRƯỚC khi xem ring (cặp với Release của decode).
     let eof = shared.eof.load(Ordering::Acquire);
-    if st.priming && prime_done(rx, ch, st.prime_frames, eof) {
+    // Như ở `fill`: có vạch thì mọi frame trước vạch đã nằm trong ring.
+    let stop = shared.frames_to_stop();
+    if st.priming && prime_done(rx, ch, st.prime_frames, eof || stop.is_some()) {
         st.priming = false;
     }
 
@@ -101,7 +104,7 @@ pub fn fill_dop(
     } else {
         wanted - lead
     };
-    let mut take = (rx.slots() / ch).min(max);
+    let mut take = (rx.slots() / ch).min(max).min(until(stop));
     out.fill(u32::from(SILENCE_WORD));
     if take > 0 {
         match rx.read_chunk(take * ch) {
@@ -125,7 +128,7 @@ pub fn fill_dop(
     if st.closing {
         st.lead_out = st.lead_out.saturating_sub(wanted);
     }
-    let underrun = missing > 0 && !paused && !eof && !flushed && !st.priming;
+    let underrun = missing > 0 && !paused && !eof && !flushed && !st.priming && take != until(stop);
     if underrun {
         shared.underruns.fetch_add(1, Ordering::Relaxed);
     }
@@ -335,6 +338,33 @@ mod tests {
         assert!(!r.sh.drained(), "buffer cuối có nhạc còn đang phát");
         r.step();
         assert!(r.sh.drained());
+    }
+
+    #[test]
+    fn mark_holds_with_silence_and_steady_markers() {
+        let mut r = Rig::new();
+        r.push(2_000);
+        r.sh.set_stop_at(1_000);
+        r.skip_lead_in();
+        while r.sh.frames_played() < 1_000 {
+            r.step();
+        }
+        r.sh.set_paused(true);
+        r.step();
+        r.sh.set_paused(false);
+        let rep = r.step();
+        assert_eq!((rep.frames_from_ring, rep.underrun), (0, false));
+        assert!(silent(r.last()));
+        assert_eq!((r.sh.frames_played(), r.sh.underruns()), (1_000, 0));
+        // Từ đầu tiên sau vạch là 2000: không được ra thiết bị.
+        assert!(r.written.iter().all(|w| w & 0xFFFF != 2_000));
+        assert!(r.written.iter().any(|w| w & 0xFFFF == 1_999));
+        let e = r.sh.request_flush();
+        r.step();
+        assert!(r.sh.flush_acked(e) && r.sh.frames_to_stop().is_none());
+        r.push(30_000);
+        assert_eq!(r.step().frames_from_ring, B);
+        r.assert_markers();
     }
 
     /// Gỡ byte gửi thiết bị thành (marker, từ DSD).
