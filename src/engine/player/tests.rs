@@ -1198,7 +1198,7 @@ fn next_and_previous_keep_play_state() {
 #[test]
 fn bad_files_are_skipped_with_notice() {
     with_timeout(20, || {
-        let (p, _ctl) = new_player();
+        let (p, ctl) = new_player();
         open_all(
             &p,
             &[
@@ -1219,12 +1219,38 @@ fn bad_files_are_skipped_with_notice() {
         );
         let failed: Vec<bool> = s.queue.items.iter().map(|x| x.failed).collect();
         assert_eq!(failed, [true, false, true, true, true, false]);
-        // Lùi qua các bài lỗi, tới bài phát được.
+        // Lùi qua các bài lỗi, tới bài phát được. Output đứng yên để bài ngắn không phát xong trước
+        // khi test kịp nhìn; về đầu bài vì quá 3 giây thì Trước không lùi.
+        ctl.stall.store(true, Ordering::SeqCst);
+        p.send(Command::Seek(0.0));
         p.send(Command::Previous);
         let s = wait_for(&p, "lùi", |s| {
             s.queue.current == Some(s.queue.items[1].id) || name_of(s) == "zero.wav"
         });
         assert!(s.error.is_none());
+    });
+}
+
+/// Bài ngắn phát trọn giữa hai vòng lặp của worker vẫn là đã phát: chuỗi lỗi đếm lại từ đầu.
+#[test]
+fn track_played_between_two_worker_ticks_resets_the_failure_count() {
+    with_timeout(20, || {
+        let (p, ctl) = new_player();
+        ctl.stall.store(true, Ordering::SeqCst);
+        ctl.burst.store(true, Ordering::SeqCst);
+        open_all(&p, &["missing-1", "short.flac", "zero.wav", "b.flac"], true);
+        // Cả hai bài đã nằm trong ring thì output mới chạy. Máy quá tải thì player có thể thôi chờ
+        // nối và báo eof: khi đó cứ cho chạy, kết quả phải như nhau.
+        let t = Instant::now();
+        while ctl.received.load(Ordering::SeqCst) < RATE as usize
+            && t.elapsed() < Duration::from_secs(1)
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        ctl.stall.store(false, Ordering::SeqCst);
+        let s = playing(&p, "b.flac");
+        let notice = s.notice.unwrap_or_default();
+        assert!(notice.starts_with("Bài lỗi: zero.wav"), "{notice}");
     });
 }
 

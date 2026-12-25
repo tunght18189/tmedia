@@ -637,7 +637,15 @@ impl Worker {
         if let Some(cut) = crossed {
             self.timeline.restore(cut);
         }
-        while let Some(track) = self.timeline.settle(self.played) {
+        loop {
+            // Bài ngắn có thể phát trọn giữa hai vòng lặp: ghi nhận trước khi rời nó.
+            let heard = self.timeline.heard(self.played);
+            let Some(track) = self.timeline.settle(self.played) else {
+                break;
+            };
+            if heard {
+                self.failures = 0;
+            }
             self.enter(track);
         }
         if overrun {

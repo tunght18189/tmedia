@@ -102,6 +102,8 @@ pub struct FakeCtl {
     pub record: AtomicBool,
     /// Nghỉ thêm chừng này mili giây giữa hai lần lấp, cho nguồn giải mã chậm.
     pub extra_ms: AtomicUsize,
+    /// Lấp 20 lần liền mỗi nhịp (200 ms): như khi luồng decode bị hệ điều hành cho nghỉ lâu.
+    pub burst: AtomicBool,
     /// Lần đặt vạch kế tiếp tới muộn: output lấp bằng giá trị cũ cho tới khi vượt vạch.
     pub miss_stop: AtomicBool,
     pub pcm_out: Mutex<Vec<f32>>,
@@ -220,6 +222,11 @@ fn open_fake_output(
             if !c.stall.load(Ordering::SeqCst) {
                 match req.wire {
                     WireFormat::Pcm => {
+                        if c.burst.load(Ordering::SeqCst) {
+                            for _ in 1..20 {
+                                fill(&mut st, &mut rx, &shared, &mut buf, 0);
+                            }
+                        }
                         fill(&mut st, &mut rx, &shared, &mut buf, 0);
                         if c.record.load(Ordering::SeqCst)
                             && let Ok(mut o) = c.pcm_out.lock()

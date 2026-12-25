@@ -728,6 +728,9 @@ mod tests {
             }
             let mark = sh.frames_played() + round % 150;
             sh.set_stop_at(mark);
+            // Không có rào thì CPU được đọc `frames_played` trước khi luồng kia thấy vạch, và `seen`
+            // cũ hơn thật. Player không cần rào: nó chờ `held_at_stop()`.
+            std::sync::atomic::fence(Ordering::SeqCst);
             let seen = sh.frames_played();
             stop.store(true, Ordering::Relaxed);
             h.join().expect("luồng output");
