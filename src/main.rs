@@ -16,7 +16,7 @@ fn main() -> ExitCode {
     // Các đối số là file cần mở, phát ngay theo đúng thứ tự.
     let initial_files = std::env::args_os().skip(1).map(Into::into).collect();
 
-    match app::run(settings, settings_path, initial_files) {
+    match app::run(settings, settings_path, paths.library_file(), initial_files) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = crash::write_crash(

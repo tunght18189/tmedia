@@ -14,7 +14,8 @@ use crate::engine::dop_test::play_tone;
 use crate::engine::output::{self, DeviceInfo};
 use crate::engine::player::{Backends, Command, OutputConfig, PlayState, Player, PlayerError};
 use crate::library::scan::{AUDIO_EXTS, Found, Origin, Scan};
-use crate::settings::{DeviceProfile, Settings};
+use crate::library::worker::{Access, LibraryCmd, LibraryHandle, LibraryState};
+use crate::settings::{DeviceProfile, LibraryFolder, Settings};
 use crate::ui::about::{self, About};
 use crate::ui::devices::{DeviceLoader, DeviceSel, resolve};
 use crate::ui::dop_dialog::{self, DopDialogAction, DopTest};
@@ -58,9 +59,19 @@ impl Drop for ToneJob {
     }
 }
 
+/// Dùng những gì chọn được vào việc gì.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickFor {
+    /// Thay danh sách đang phát.
+    Open,
+    /// Thêm vào cuối danh sách đang phát.
+    Add,
+    Library,
+}
+
 /// Hộp thoại chọn file hoặc thư mục đang mở ở luồng riêng.
 struct Picker {
-    add: bool,
+    target: PickFor,
     rx: mpsc::Receiver<Option<Vec<PathBuf>>>,
 }
 
@@ -87,10 +98,18 @@ pub struct TMediaApp {
     /// Hộp "Giới thiệu" đang mở.
     about: Option<About>,
     tone: Option<ToneJob>,
+    library: LibraryHandle,
+    /// Phiên bản thư viện đã đối chiếu với cài đặt.
+    library_seen: u64,
 }
 
 impl TMediaApp {
-    fn new(settings: Settings, settings_path: PathBuf, initial_files: Vec<PathBuf>) -> Self {
+    fn new(
+        settings: Settings,
+        settings_path: PathBuf,
+        library_path: PathBuf,
+        initial_files: Vec<PathBuf>,
+    ) -> Self {
         let device_id = settings.output_device_id.clone();
         let config = device_id
             .as_deref()
@@ -103,7 +122,14 @@ impl TMediaApp {
         );
         let mut loader = DeviceLoader::default();
         loader.refresh();
+        let library = LibraryHandle::spawn(
+            library_path,
+            settings.library_folders.clone(),
+            Access::real(),
+        );
         let mut app = Self {
+            library,
+            library_seen: 0,
             ui: UiState::new(settings.volume),
             settings,
             settings_path,
@@ -254,7 +280,28 @@ impl TMediaApp {
         }
     }
 
-    fn pick(&mut self, folder: bool, add: bool) {
+    /// Giữ bản sao danh sách thư mục trong cài đặt, để dựng lại khi `library.db` hỏng.
+    fn sync_library_folders(&mut self, s: &LibraryState) {
+        if !s.ready || s.version == self.library_seen {
+            return;
+        }
+        self.library_seen = s.version;
+        let folders: Vec<LibraryFolder> = s
+            .library
+            .roots
+            .iter()
+            .map(|r| LibraryFolder {
+                path: r.path.clone(),
+                no_tags: r.no_tags,
+            })
+            .collect();
+        if folders != self.settings.library_folders {
+            self.settings.library_folders = folders;
+            self.save_settings();
+        }
+    }
+
+    fn pick(&mut self, folder: bool, target: PickFor) {
         if self.dialog.is_some() {
             return;
         }
@@ -262,11 +309,12 @@ impl TMediaApp {
         let spawned = thread::Builder::new()
             .name("tmedia-open-dialog".into())
             .spawn(move || {
-                let d = rfd::FileDialog::new().set_title(match (folder, add) {
-                    (false, false) => "Mở file nhạc",
-                    (false, true) => "Thêm file nhạc",
-                    (true, false) => "Mở thư mục nhạc",
-                    (true, true) => "Thêm thư mục nhạc",
+                let d = rfd::FileDialog::new().set_title(match (folder, target) {
+                    (_, PickFor::Library) => "Thêm thư mục vào thư viện",
+                    (false, PickFor::Open) => "Mở file nhạc",
+                    (false, PickFor::Add) => "Thêm file nhạc",
+                    (true, PickFor::Open) => "Mở thư mục nhạc",
+                    (true, PickFor::Add) => "Thêm thư mục nhạc",
                 });
                 let _ = tx.send(if folder {
                     d.pick_folders()
@@ -277,7 +325,7 @@ impl TMediaApp {
                 });
             });
         if spawned.is_ok() {
-            self.dialog = Some(Picker { add, rx });
+            self.dialog = Some(Picker { target, rx });
         }
     }
 
@@ -327,7 +375,12 @@ impl TMediaApp {
         match action {
             UiAction::About => self.about = Some(About::default()),
             UiAction::Player(cmd) => self.player.send(cmd),
-            UiAction::Pick { folder, add } => self.pick(folder, add),
+            UiAction::Pick { folder, add } => {
+                self.pick(folder, if add { PickFor::Add } else { PickFor::Open });
+            }
+            UiAction::PickLibraryFolder => self.pick(true, PickFor::Library),
+            UiAction::Library(cmd) => self.library.send(cmd),
+            UiAction::CancelLibrary => self.library.cancel(),
             UiAction::CancelScan => self.scans.clear(),
             UiAction::Jump(id) => self.player.send(Command::Jump {
                 id,
@@ -381,6 +434,7 @@ impl eframe::App for TMediaApp {
             && self.autoplay()
             && self.about.is_none()
             && !self.ui.queue.is_asking()
+            && !self.ui.library.is_asking()
         {
             self.player.send(Command::TogglePause);
         }
@@ -399,10 +453,15 @@ impl eframe::App for TMediaApp {
         if let Some(d) = &self.dialog {
             match d.rx.try_recv() {
                 Ok(picked) => {
-                    let add = d.add;
+                    let target = d.target;
                     self.dialog = None;
-                    if let Some(paths) = picked {
-                        self.scan(paths, add, Origin::Dialog);
+                    let paths = picked.unwrap_or_default();
+                    if target == PickFor::Library {
+                        for p in paths {
+                            self.library.send(LibraryCmd::AddRoot(p));
+                        }
+                    } else if !paths.is_empty() {
+                        self.scan(paths, target == PickFor::Add, Origin::Dialog);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -423,6 +482,8 @@ impl eframe::App for TMediaApp {
             self.on_devices(r);
         }
         self.poll_scans();
+        let library = self.library.state();
+        self.sync_library_folders(&library);
 
         let view = UiView {
             status: &status,
@@ -436,6 +497,7 @@ impl eframe::App for TMediaApp {
                 .then(|| self.scans.iter().map(|(_, s)| s.count()).sum()),
             scan_notice: self.scan_notice.as_deref(),
             dialog_open: self.dop_test.is_some() || self.about.is_some(),
+            library: &library,
         };
         let actions = crate::ui::draw_main(ui, &mut self.ui, &view);
         for a in actions {
@@ -452,7 +514,8 @@ impl eframe::App for TMediaApp {
             || self.loader.is_loading()
             || self.dialog.is_some()
             || self.dop_test.is_some()
-            || !self.scans.is_empty();
+            || !self.scans.is_empty()
+            || library.progress.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 250 }));
     }
 }
@@ -507,6 +570,7 @@ fn setup_fonts(ctx: &egui::Context) {
 pub fn run(
     settings: Settings,
     settings_path: PathBuf,
+    library_path: PathBuf,
     initial_files: Vec<PathBuf>,
 ) -> anyhow::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
@@ -534,6 +598,7 @@ pub fn run(
             Ok(Box::new(TMediaApp::new(
                 settings,
                 settings_path,
+                library_path,
                 initial_files,
             )))
         }),

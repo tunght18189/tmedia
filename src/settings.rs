@@ -85,6 +85,14 @@ impl DeviceProfile {
     }
 }
 
+/// Bản sao danh sách thư mục của thư viện, để dựng lại khi `library.db` hỏng hoặc mất.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LibraryFolder {
+    pub path: PathBuf,
+    pub no_tags: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -97,6 +105,7 @@ pub struct Settings {
     /// Tên thiết bị, để tìm lại khi ID đổi (vd. cắm sang cổng USB khác).
     pub output_device_name: Option<String>,
     pub device_profiles: Vec<DeviceProfile>,
+    pub library_folders: Vec<LibraryFolder>,
 }
 
 impl Default for Settings {
@@ -108,6 +117,7 @@ impl Default for Settings {
             output_device_id: None,
             output_device_name: None,
             device_profiles: Vec::new(),
+            library_folders: Vec::new(),
         }
     }
 }
@@ -368,6 +378,10 @@ mod tests {
                 dop: true,
                 dop_max: 128,
                 dop_confirmed: 128,
+            }],
+            library_folders: vec![LibraryFolder {
+                path: "D:/Nhạc".into(),
+                no_tags: true,
             }],
         };
         s.save(&p).expect("save");

@@ -1,3 +1,10 @@
-//! Thư viện nhạc: quét thư mục; SQLite và playlist ở giai đoạn 5 và 6.
+//! Thư viện nhạc: quét thư mục, thẻ nhạc, SQLite; playlist ở giai đoạn 6.
 
+pub mod db;
+pub mod drive;
+pub mod model;
+pub mod names;
 pub mod scan;
+pub mod tags;
+pub mod walk;
+pub mod worker;

@@ -1440,6 +1440,34 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Dùng bởi / Used by:
+  - libsqlite3-sys 0.41.0 - https://github.com/rusqlite/rusqlite
+  - rusqlite 0.44.0 - https://github.com/rusqlite/rusqlite
+--------------------------------------------------------------------------------
+Copyright (c) 2014 The rusqlite developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+Dùng bởi / Used by:
   - flate2 1.1.11 - https://github.com/rust-lang/flate2-rs
 --------------------------------------------------------------------------------
 Copyright (c) 2014-2026 Alex Crichton
@@ -1540,6 +1568,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Dùng bởi / Used by:
+  - unicode-normalization 0.1.26 - https://github.com/unicode-rs/unicode-normalization
   - unicode-properties 0.1.5 - https://github.com/unicode-rs/unicode-properties
   - unicode-segmentation 1.14.0 - https://github.com/unicode-rs/unicode-segmentation
   - unicode-width 0.2.3 - https://github.com/unicode-rs/unicode-width
@@ -1579,6 +1608,33 @@ Dùng bởi / Used by:
   - strength_reduce 0.2.4 - http://github.com/ejmahler/strength_reduce
 --------------------------------------------------------------------------------
 Copyright (c) 2015 The RustFFT Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+Dùng bởi / Used by:
+  - fallible-iterator 0.3.0 - https://github.com/sfackler/rust-fallible-iterator
+--------------------------------------------------------------------------------
+Copyright (c) 2015 The rust-openssl-verify Developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -1732,6 +1788,33 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+Dùng bởi / Used by:
+  - fallible-streaming-iterator 0.1.9 - https://github.com/sfackler/fallible-streaming-iterator
+--------------------------------------------------------------------------------
+Copyright (c) 2016 The fallible-streaming-iterator Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 
 ================================================================================
@@ -3147,6 +3230,9 @@ Dùng bởi / Used by:
   - emath 0.38.1 - https://github.com/emilk/egui/tree/main/crates/emath
   - epaint 0.38.1 - https://github.com/emilk/egui/tree/main/crates/epaint
   - libm 0.2.16 - https://github.com/rust-lang/compiler-builtins
+  - lofty 0.26.0 - https://github.com/Serial-ATA/lofty-rs
+  - lofty_attr 0.14.0 - https://github.com/Serial-ATA/lofty-rs
+  - ogg_pager 0.8.0 - https://github.com/Serial-ATA/lofty-rs
   - profiling 1.0.18 - https://github.com/aclysma/profiling
   - type-map 0.5.1 - https://github.com/kardeiz/type-map
   - windows-collections 0.3.2 - https://github.com/microsoft/windows-rs
@@ -3422,6 +3508,7 @@ Dùng bởi / Used by:
   - khronos-egl 6.0.0 - https://github.com/timothee-haudebourg/khronos-egl
   - lazy_static 1.5.1 - https://github.com/rust-lang-nursery/lazy-static.rs
   - once_cell 1.21.4 - https://github.com/matklad/once_cell
+  - paste 1.0.15 - https://github.com/dtolnay/paste
   - pin-project-lite 0.2.19 - https://github.com/taiki-e/pin-project-lite
   - proc-macro2 1.0.107 - https://github.com/dtolnay/proc-macro2
   - quote 1.0.47 - https://github.com/dtolnay/quote
@@ -3529,6 +3616,19 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Dùng bởi / Used by:
+  - tinyvec 1.13.3 - https://github.com/Lokathor/tinyvec
+--------------------------------------------------------------------------------
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+Dùng bởi / Used by:
   - tracing-core 0.1.37 - https://github.com/tokio-rs/tracing
 --------------------------------------------------------------------------------
 The MIT License (MIT)
@@ -3559,6 +3659,7 @@ MIT License (MIT)
 
 Dùng bởi / Used by:
   - byteorder-lite 0.1.0 - https://github.com/image-rs/byteorder-lite
+  - byteorder 1.5.1 - https://github.com/BurntSushi/byteorder
   - memchr 2.8.4 - https://github.com/BurntSushi/memchr
 --------------------------------------------------------------------------------
 The MIT License (MIT)
@@ -3582,6 +3683,36 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+Dùng bởi / Used by:
+  - data-encoding 2.11.1 - https://github.com/ia0/data-encoding
+--------------------------------------------------------------------------------
+The MIT License (MIT)
+
+Copyright (c) 2015-2020 Julien Cretin
+Copyright (c) 2017-2020 Google Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 
 ================================================================================
@@ -4278,6 +4409,7 @@ Unicode License v3 (Unicode-3.0)
 
 Dùng bởi / Used by:
   - unicode-ident 1.0.27 - https://github.com/dtolnay/unicode-ident
+  - unicode-normalization 0.1.26 - https://github.com/unicode-rs/unicode-normalization
 --------------------------------------------------------------------------------
 UNICODE LICENSE V3
 
