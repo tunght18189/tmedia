@@ -45,7 +45,7 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 4), chu
 - Thử trên máy khác: `cargo run --example library_ls -- --drive "H:\"` hoặc `-- "D:\Nhac"` (không mở file nào).
 
 ## Giai đoạn 5, yêu cầu còn lại
-Người dùng đã duyệt; đánh dấu [x] khi xong. Lát 1 và 2 đã thử tay đạt.
+Người dùng đã duyệt; đánh dấu [x] khi xong. Lát 1, 2 và 3 đã thử tay đạt.
 
 Lát 3, mỗi mục một commit:
 - [x] **A. Chủ album khi không bài nào có album artist:** nghệ sĩ ĐẦU TIÊN của mọi bài giống nhau thì dùng người đó ("Dan Nguyen", "Dan Nguyen & Cat Lynh", "Dan Nguyen feat. X" cùng nghệ sĩ đầu tiên). Chỉ để suy ra chủ album: không tách tên ca sĩ của từng bài, không ảnh hưởng tên có sẵn dấu & như "Simon & Garfunkel". Một bài khác nghệ sĩ đầu tiên thì vẫn "Nhiều nghệ sĩ".
@@ -59,8 +59,21 @@ Lát 3, mỗi mục một commit:
   - Nút "Gỡ các bài không truy cập được", hỏi lại và ghi rõ số bài.
 - [x] **D. Tự quét khi mở app,** sau khi cửa sổ đã hiện; không làm chậm việc mở app và phát nhạc.
 
-Lát 4:
-- [ ] Ảnh bìa: ảnh nhúng, không có thì `cover`/`folder` `.jpg`/`.png`; nguồn tối đa 20 MB và 8000 px mỗi cạnh; lưu JPEG 320 px trong `covers/`; ảnh hỏng coi như không có. Thư mục "Không đọc thẻ" và file chưa tải về: không mở file nào kể cả bìa. UI nạp bìa ở luồng riêng, giữ tối đa 128 texture. Lưới album.
+Sửa trước lát 4 (một commit, có test):
+- [ ] **1. Đổi chữ hoa/thường** của file hoặc thư mục là CÙNG một file (Windows không phân biệt): cập nhật đường dẫn, giữ thẻ đã đọc, không tạo bài thứ hai.
+- [ ] **2. Nhấp đúp bài bị đánh dấu do cả thư mục gốc không truy cập được:** báo "Đang kiểm tra lại ổ…" và tự quét lại đúng gốc đó một lần. Không tự phát khi ổ trở lại.
+
+Lát 4, ảnh bìa (giới hạn trong kế hoạch: nguồn tối đa 20 MB và 8000 px mỗi cạnh, lưu JPEG 320 px trong `covers/`, UI nạp ở luồng riêng, tối đa 128 texture):
+- [ ] **3.** File chưa tải về và thư mục "Không đọc thẻ": không mở file nào để lấy bìa, kể cả `cover.jpg`. Người dùng bấm "Đọc thẻ album này" thì được lấy bìa của album đó.
+- [ ] **4.** Thứ tự: ảnh nhúng, rồi `cover`, `folder`, `front` (`.jpg`/`.jpeg`/`.png`), không phân biệt hoa thường. Ảnh hỏng thì thử ảnh kế tiếp.
+- [ ] **5.** Tạo ảnh thu nhỏ ở luồng nền, huỷ được, không làm chậm việc hiện danh sách bài hay phát nhạc. Lưới dùng được ngay với ô trống có tên album.
+- [ ] **6.** Dọn ảnh trong `covers/` của album không còn. KHÔNG BAO GIỜ xoá gì ngoài `covers/`.
+- [ ] **7.** Giữ kiểu xem danh sách chữ, có nút đổi qua lại và nhớ lựa chọn.
+- [ ] **8.** Đo và báo: bộ nhớ khi cuộn hết 500 album, thời gian tạo bìa, kích thước exe trước và sau giai đoạn 5.
+- [ ] **9.** Rê chuột vào album hiện đường dẫn thư mục. Có album trùng tên và nghệ sĩ thì hiện mờ tên ổ và thư mục ngay trên dòng/ô đó. Album có mọi bài không truy cập được thì hiện mờ.
+- [ ] **10.** Thêm thư mục chứa các gốc đã có (đã có `Music\CD01`, `Music\CD02`, nay thêm `Music`): hỏi "Gộp vào thư mục này?" thay vì từ chối. Đồng ý thì chuyển bài cũ sang gốc mới, giữ thẻ, không tạo bài trùng. Một gốc cũ bật "Không đọc thẻ" thì gốc mới cũng bật.
+- [ ] **11.** Test: `CD01` và `CD02` cùng tên album trong một gốc, không có album artist, thành một album hai đĩa.
+- [ ] **12.** Cập nhật tài liệu và `THIRD-PARTY-LICENSES.txt`. Push `feat/thu-vien`, không push main, chưa merge.
 
 ## Ghi chú khác
 - Ring chở f32 (chính xác với nguồn <= 24 bit và DoP 24 bit); số underrun ở dòng định dạng là tạm thời.
