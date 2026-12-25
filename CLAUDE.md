@@ -3,14 +3,14 @@
 Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm hứng từ các tính năng của JRiver Media Center. Trọng tâm: DSD (.dsf, .dff) và PCM bit-perfect. Trả lời người dùng bằng tiếng Việt, ngắn gọn. Lộ trình: [docs/ROADMAP.md](docs/ROADMAP.md). Cách làm chi tiết: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Tech stack
-Đã có trong `Cargo.toml`: eframe 0.38, serde/serde_json, anyhow, symphonia 0.6.1, wasapi 0.28, rtrb 0.4, rfd 0.18, windows-sys, lofty, rusqlite, unicode-normalization (dev: tempfile). Các crate dưới đây thêm khi tới giai đoạn cần.
+Đã có trong `Cargo.toml`: eframe 0.38, serde/serde_json, anyhow, symphonia 0.6.1, wasapi 0.28, rtrb 0.4, rfd 0.18, windows-sys, lofty, rusqlite, unicode-normalization, image (dev: tempfile). Các crate dưới đây thêm khi tới giai đoạn cần.
 - Rust 2024, MSVC. Giao diện: eframe/egui 0.38 (cần Rust >= 1.95). `impl App` dùng `fn ui(&mut self, ui, frame)`, không còn `update`
 - Giải mã PCM: symphonia 0.6 (FLAC, MP3, AAC, ALAC, WAV, OGG; bật thêm id3v1/id3v2 để mở MP3 có thẻ). Symphonia KHÔNG đọc DSD.
 - DSD: bộ đọc DSF/DFF tự viết (không dùng dsd-reader: không seek được, header lỗi thì coi là DSD thô). Chưa hỗ trợ DST và .dsd thô
 - Đầu ra: wasapi 0.28 (Shared và Exclusive). ASIO để sau.
 - Resample: rubato 5. Hàng đợi luồng âm thanh: rtrb 0.4 (`push_partial_slice`/`pop_partial_slice`; luôn đẩy/lấy frame trọn vẹn)
 - windows-sys (chỉ `cfg(windows)`, feature Win32_System_Threading): MMCSS "Pro Audio" cho luồng output; gọi lỗi vẫn phát
-- Thẻ nhạc: lofty 0.26 (PCM, DSF, DFF; chỉ đọc). Thư viện: rusqlite 0.44 (bundled), unicode-normalization
+- Thẻ nhạc: lofty 0.26 (PCM, DSF, DFF; chỉ đọc). Thư viện: rusqlite 0.44 (bundled), unicode-normalization. Ảnh bìa: image 0.25 (chỉ jpeg, png, webp)
 
 ## Cấu trúc
 Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Đọc mục liên quan ở đó trước khi sửa engine, player hoặc hàng đợi; đổi cách làm thì cập nhật luôn file đó.
@@ -70,7 +70,7 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - DSD64 (gồm qua DoP) mới thử bằng file sin tự tạo (`examples/gapless_gen.rs`), CHƯA thử bằng file nhạc thật.
 - Chưa thử: DSD256 trở lên (cả file lẫn DoP), .dff, file nhiều kênh, DAC thứ hai (roadmap yêu cầu ít nhất 2 DAC).
 - Đã phát hành v0.1.0 ngày 2026-12-24 (tag `v0.1.0`, giấy phép MIT; đã cài và gỡ thử bộ cài đạt). Bản phát hành sau: nâng `version` rồi mới tạo ghi chú mới. Giai đoạn 4 chưa nằm trong bản phát hành nào; README vẫn mô tả v0.1.0, cập nhật khi phát hành.
-- Đang làm: giai đoạn 5 (thư viện), nhánh `feat/thu-vien`, 4 lát. Lát 1 (dữ liệu, quét, đọc thẻ, chặn tải file đám mây) đã thử tay đạt. Lát 2 (xem, tìm, phát, khôi phục danh sách trước) đã thử tay đạt. Lát 3 (chủ album, mở file ở luồng phụ, gỡ bài vắng mặt, tự quét khi mở app) viết xong, chờ thử tay. Còn: 4 ảnh bìa. Yêu cầu chi tiết: `docs/ARCHITECTURE.md`, mục "Giai đoạn 5, yêu cầu còn lại".
-- Quét thư viện không được làm tải file đám mây: file chưa tải về và thư mục "Không đọc thẻ" thì không mở file nào.
+- Đang làm: giai đoạn 5 (thư viện), nhánh `feat/thu-vien`, 4 lát. Lát 1 (dữ liệu, quét, đọc thẻ, chặn tải file đám mây) đã thử tay đạt. Lát 2 (xem, tìm, phát, khôi phục danh sách trước) đã thử tay đạt. Lát 3 (chủ album, mở file ở luồng phụ, gỡ bài vắng mặt, tự quét khi mở app) đã thử tay đạt. Lát 4 (ảnh bìa, lưới album, gộp thư mục cha) viết xong, chờ thử tay, chưa merge. Yêu cầu chi tiết: `docs/ARCHITECTURE.md`, mục "Giai đoạn 5, yêu cầu còn lại".
+- Quét thư viện không được làm tải file đám mây: file chưa tải về và thư mục "Không đọc thẻ" thì không mở file nào, kể cả ảnh bìa. Không xoá gì ngoài `covers/`.
 - Chỗ nối còn hở theo thiết kế: hai bài khác định dạng; sửa danh sách làm đổi bài kế đã nạp (khoảng 0,1 s).
 - Lỗi tồn đọng và hướng đã thử: chưa có.

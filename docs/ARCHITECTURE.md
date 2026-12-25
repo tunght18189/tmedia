@@ -10,8 +10,8 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 4), chu
 - `src/engine/dsd_tone.rs` (sin DSD nhỏ), `src/engine/dop_test.rs` (`play_tone`: phát sin qua DoP, dùng cho dop_check và nút "Thử DoP")
 - `src/engine/output/`: trait `Output` (dùng qua `Box<dyn Output>`), `OutputShared` (chỉ atomic), `fill.rs` (lấp buffer thuần: volume/ramp, pause, chờ dữ liệu 100 ms, underrun, eof/drained, flush/ack), `fill_dop.rs` (như fill nhưng cho DoP: marker liên tục, im lặng 0x69, 200 ms im lặng trước nhạc, 100 ms trước khi dừng), `encode.rs` (mẫu sang byte, thuần), `wasapi_out.rs` (Shared, Exclusive, DoP; sau này ASIO)
 - `src/engine/player/`: `core.rs` (máy trạng thái thuần), `queue.rs` (hàng đợi thuần: repeat, shuffle, bài kế/trước; UI trỏ bài bằng `ItemId`, không bằng chỉ số), `worker.rs` (luồng decode, chuyển bài), `position.rs` (tính vị trí/seek), `mod.rs` (`Player`, `Command`, `PlayerStatus`, `Backends` để test bằng bản giả), `timeline.rs` (thuần: bài đang nghe, các bài đã nằm trong ring, mốc theo `frames_played`), `preload.rs` (mở file ở luồng phụ: bài kế và bài vừa chọn); test nối bài ở `gapless_tests.rs`, test ổ chậm ở `opening_tests.rs`
-- `src/library/`: `scan.rs` (đổi file/thư mục thành danh sách file nhạc ở luồng nền cho HÀNG ĐỢI: lọc theo đuôi, sắp tự nhiên, không đi vào symlink/junction, huỷ được; mọi đường mở file để phát đều qua `TMediaApp::scan`). Phần thư viện: `worker.rs` (luồng `tmedia-library`), `db.rs` (SQLite), `walk.rs` (duyệt thư mục gốc, không mở file), `tags.rs` (đọc thẻ bằng lofty), `names.rs` (đoán từ tên file, thuần), `model.rs` (bản chụp cho UI, gom album, danh sách để phát; thuần), `fold.rs` (bỏ dấu, tìm; thuần), `drive.rs` (nhận ổ thật/mạng/ảo). Xem mục Thư viện
-- `src/ui/`: giao diện egui, không chứa logic âm thanh; `draw_main` trả `UiAction`, app gửi lệnh sau khi vẽ. `about.rs`: hộp "Giới thiệu", nhúng LICENSE và THIRD-PARTY-LICENSES.txt bằng `include_str!`. `queue_view.rs`: danh sách đang phát, là MỘT widget duy nhất (dòng tính từ toạ độ chuột, chỉ vẽ dòng đang thấy), chọn theo `ItemId`; phím chỉ nhận khi danh sách có focus và không có hộp thoại. `library_view.rs`: thẻ Thư viện. `devices.rs`: liệt kê thiết bị ở luồng nền, đối chiếu ID rồi tên
+- `src/library/`: `scan.rs` (đổi file/thư mục thành danh sách file nhạc ở luồng nền cho HÀNG ĐỢI: lọc theo đuôi, sắp tự nhiên, không đi vào symlink/junction, huỷ được; mọi đường mở file để phát đều qua `TMediaApp::scan`). Phần thư viện: `worker.rs` (luồng `tmedia-library`), `db.rs` (SQLite), `walk.rs` (duyệt thư mục gốc, không mở file), `tags.rs` (đọc thẻ bằng lofty), `names.rs` (đoán từ tên file, thuần), `model.rs` (bản chụp cho UI, gom album, danh sách để phát; thuần), `fold.rs` (bỏ dấu, tìm; thuần), `drive.rs` (nhận ổ thật/mạng/ảo), `covers.rs` (chọn nguồn ảnh bìa, tạo ảnh thu nhỏ, dọn `covers/`). Xem mục Thư viện
+- `src/ui/`: giao diện egui, không chứa logic âm thanh; `draw_main` trả `UiAction`, app gửi lệnh sau khi vẽ. `about.rs`: hộp "Giới thiệu", nhúng LICENSE và THIRD-PARTY-LICENSES.txt bằng `include_str!`. `queue_view.rs`: danh sách đang phát, là MỘT widget duy nhất (dòng tính từ toạ độ chuột, chỉ vẽ dòng đang thấy), chọn theo `ItemId`; phím chỉ nhận khi danh sách có focus và không có hộp thoại. `library_view.rs`: thẻ Thư viện. `covers.rs`: luồng `tmedia-covers` nạp ảnh bìa đang thấy, giữ tối đa 128 texture. `devices.rs`: liệt kê thiết bị ở luồng nền, đối chiếu ID rồi tên
 - `examples/decode_check.rs` (giải mã thử file), `examples/output_check.rs` (liệt kê thiết bị, phát sin thử kênh/pause/flush/drained, thêm `exclusive`), `examples/device_probe.rs` (hỏi định dạng Exclusive, không phát tiếng), `examples/dop_check.rs` (nghe thử DoP: sin nhỏ, chờ gõ xác nhận, rồi file thật)
 - `src/engine/gapless_files.rs` và `examples/gapless_gen.rs`: tạo cặp file sin -30 dBFS cắt đôi (WAV, DSF lẻ bit) để thử nối bài; không phát tiếng, không ghi đè. `examples/gapless_check.rs`: phát các cặp đó (Shared, hoặc thêm `dop`), có hỏi xác nhận trước khi phát
 - `build.rs` + winresource (chỉ build-dependency): nhúng `assets/tmedia.ico` và thông tin file vào exe. `assets/tmedia-256.png`: icon cửa sổ
@@ -44,10 +44,16 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 4), chu
 - Đọc thẻ: panic của lofty được bắt và không ghi `crash.log` (`crash::quietly`, chỉ luồng đó). Mỗi khung thẻ tối đa `MAX_TAG_BYTES`, nên thẻ khai kích thước khổng lồ không chiếm bộ nhớ.
 - Gom album (`group_albums`): gốc + thư mục album (đã bỏ CD1/Đĩa 1) + tên album + album artist, so không kể hoa thường nhưng CÓ kể dấu. Thiếu album artist mà cả album chỉ có một thì theo đó; không ai có thì suy từ nghệ sĩ từng bài, chỉ khi MỌI bài đều có (thẻ hoặc tên file): giống nhau thì lấy; khác nhau thì lấy phần đầu chung dài nhất khi cắt ở "&", "feat."… (`shared_lead`), không có là "Nhiều nghệ sĩ"; còn bài chưa rõ thì "Không rõ nghệ sĩ". Bài không có thẻ album theo album duy nhất trong thư mục. Mục Nghệ sĩ xếp theo album artist.
 - Phát từ thư viện: `Library::playable` bỏ bài không truy cập được TRƯỚC rồi mới tính `start`; nhấp đúp luôn phát cả album, kể cả ở kết quả tìm. Cú nhấp đầu phải trúng đúng bài đó: nhấp đúp để mở album không được phát bài hay bấm nút vừa hiện ra dưới con trỏ (`pressed`). App khoá nút khi chưa có danh sách thiết bị hoặc đang thử DoP; "thêm" đi qua `TMediaApp::scan` để giữ thứ tự.
+- Ảnh bìa (`library/covers.rs`): sau mỗi lần quét, `plan` lập danh sách nguồn từ các bài và các file ảnh thấy khi duyệt thư mục (không mở file). Luồng thư viện chỉ làm một bìa khi không có lệnh nào chờ, ở mức nền; `LibraryState::covers` tách khỏi `progress` nên các nút khác không bị khoá. Bảng `covers` nhớ `sig` (đường dẫn, kích thước, ngày sửa của mọi nguồn): không đổi thì không mở gì. Lỗi đọc đĩa không được ghi là "không có bìa".
+- Bìa và file đám mây: gốc "Không đọc thẻ" không có kế hoạch nào khi quét, bật ô đó thì bỏ các bìa đang chờ. Có nguồn chưa tải về (`Plan.partial`) thì giữ bìa đang có. Chỉ `ReadAlbum` mới được tải file (`recall`).
+- `Album::key` theo đường dẫn, không theo ID gốc, nên bìa sống qua gộp gốc. Tên file bìa đổi theo nội dung nguồn, giao diện không bao giờ hiện nhầm ảnh cũ.
+- Dọn `covers/` (`tidy`): chỉ xoá file thường nằm ngay trong đó và tên đúng 32 chữ số hex `.jpg`/`.tmp`. `covers` là symlink hay junction thì không ghi, không xoá gì.
+- Lưới (`tiles`): ô to dần theo cửa sổ để số ô nhìn thấy không quá 110, luôn ít hơn số texture được giữ. Ảnh cần nạp được thay mới mỗi khung hình nên cuộn nhanh không dồn việc.
+- Đo ngày 2026-12-26, bản release, 500 album giả (5.000 bài, ảnh nguồn 1400 px, ổ trong máy): tạo bìa 13,8 giây (khoảng 28 ms mỗi ảnh), `covers/` 21 MB; bộ nhớ riêng đỉnh 347 MB khi cuộn hết, so với 317 MB khi thư viện trống; khung hình dài nhất khi cuộn 22 ms, bằng lúc đứng yên. Exe: 18.189.312 byte trước giai đoạn 5, 23.028.224 byte sau.
 - Thử trên máy khác: `cargo run --example library_ls -- --drive "H:\"` hoặc `-- "D:\Nhac"` (không mở file nào).
 
 ## Giai đoạn 5, yêu cầu còn lại
-Người dùng đã duyệt; đánh dấu [x] khi xong. Lát 1, 2 và 3 đã thử tay đạt.
+Người dùng đã duyệt; đánh dấu [x] khi xong. Lát 1, 2 và 3 đã thử tay đạt; lát 4 chờ thử tay.
 
 Lát 3, mỗi mục một commit:
 - [x] **A. Chủ album khi không bài nào có album artist:** nghệ sĩ ĐẦU TIÊN của mọi bài giống nhau thì dùng người đó ("Dan Nguyen", "Dan Nguyen & Cat Lynh", "Dan Nguyen feat. X" cùng nghệ sĩ đầu tiên). Chỉ để suy ra chủ album: không tách tên ca sĩ của từng bài, không ảnh hưởng tên có sẵn dấu & như "Simon & Garfunkel". Một bài khác nghệ sĩ đầu tiên thì vẫn "Nhiều nghệ sĩ".
@@ -66,16 +72,16 @@ Sửa trước lát 4 (một commit, có test):
 - [x] **2. Nhấp đúp bài bị đánh dấu do cả thư mục gốc không truy cập được:** báo "Đang kiểm tra lại ổ…" và tự quét lại đúng gốc đó một lần. Không tự phát khi ổ trở lại.
 
 Lát 4, ảnh bìa (giới hạn trong kế hoạch: nguồn tối đa 20 MB và 8000 px mỗi cạnh, lưu JPEG 320 px trong `covers/`, UI nạp ở luồng riêng, tối đa 128 texture):
-- [ ] **3.** File chưa tải về và thư mục "Không đọc thẻ": không mở file nào để lấy bìa, kể cả `cover.jpg`. Người dùng bấm "Đọc thẻ album này" thì được lấy bìa của album đó.
-- [ ] **4.** Thứ tự: ảnh nhúng, rồi `cover`, `folder`, `front` (`.jpg`/`.jpeg`/`.png`), không phân biệt hoa thường. Ảnh hỏng thì thử ảnh kế tiếp.
-- [ ] **5.** Tạo ảnh thu nhỏ ở luồng nền, huỷ được, không làm chậm việc hiện danh sách bài hay phát nhạc. Lưới dùng được ngay với ô trống có tên album.
-- [ ] **6.** Dọn ảnh trong `covers/` của album không còn. KHÔNG BAO GIỜ xoá gì ngoài `covers/`.
-- [ ] **7.** Giữ kiểu xem danh sách chữ, có nút đổi qua lại và nhớ lựa chọn.
-- [ ] **8.** Đo và báo: bộ nhớ khi cuộn hết 500 album, thời gian tạo bìa, kích thước exe trước và sau giai đoạn 5.
-- [ ] **9.** Rê chuột vào album hiện đường dẫn thư mục. Có album trùng tên và nghệ sĩ thì hiện mờ tên ổ và thư mục ngay trên dòng/ô đó. Album có mọi bài không truy cập được thì hiện mờ.
+- [x] **3.** File chưa tải về và thư mục "Không đọc thẻ": không mở file nào để lấy bìa, kể cả `cover.jpg`. Người dùng bấm "Đọc thẻ album này" thì được lấy bìa của album đó.
+- [x] **4.** Thứ tự: ảnh nhúng, rồi `cover`, `folder`, `front` (`.jpg`/`.jpeg`/`.png`), không phân biệt hoa thường. Ảnh hỏng thì thử ảnh kế tiếp.
+- [x] **5.** Tạo ảnh thu nhỏ ở luồng nền, huỷ được, không làm chậm việc hiện danh sách bài hay phát nhạc. Lưới dùng được ngay với ô trống có tên album.
+- [x] **6.** Dọn ảnh trong `covers/` của album không còn. KHÔNG BAO GIỜ xoá gì ngoài `covers/`.
+- [x] **7.** Giữ kiểu xem danh sách chữ, có nút đổi qua lại và nhớ lựa chọn.
+- [x] **8.** Đo và báo: bộ nhớ khi cuộn hết 500 album, thời gian tạo bìa, kích thước exe trước và sau giai đoạn 5.
+- [x] **9.** Rê chuột vào album hiện đường dẫn thư mục. Có album trùng tên và nghệ sĩ thì hiện mờ tên ổ và thư mục ngay trên dòng/ô đó. Album có mọi bài không truy cập được thì hiện mờ.
 - [x] **10.** Thêm thư mục chứa các gốc đã có (đã có `Music\CD01`, `Music\CD02`, nay thêm `Music`): hỏi "Gộp vào thư mục này?" thay vì từ chối. Đồng ý thì chuyển bài cũ sang gốc mới, giữ thẻ, không tạo bài trùng. Một gốc cũ bật "Không đọc thẻ" thì gốc mới cũng bật.
 - [x] **11.** Test: `CD01` và `CD02` cùng tên album trong một gốc, không có album artist, thành một album hai đĩa.
-- [ ] **12.** Cập nhật tài liệu và `THIRD-PARTY-LICENSES.txt`. Push `feat/thu-vien`, không push main, chưa merge.
+- [x] **12.** Cập nhật tài liệu và `THIRD-PARTY-LICENSES.txt`. Push `feat/thu-vien`, không push main, chưa merge.
 
 ## Ghi chú khác
 - Ring chở f32 (chính xác với nguồn <= 24 bit và DoP 24 bit); số underrun ở dòng định dạng là tạm thời.
