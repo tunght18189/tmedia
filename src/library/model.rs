@@ -300,6 +300,50 @@ fn distinct<'a>(values: impl Iterator<Item = &'a String>) -> Vec<String> {
     new.cloned().collect()
 }
 
+/// Chỗ ngăn giữa nghệ sĩ chính và người hát cùng.
+const JOINERS: [&str; 11] = [
+    " & ",
+    ", ",
+    " / ",
+    " feat. ",
+    " feat ",
+    " ft. ",
+    " ft ",
+    " featuring ",
+    " (feat. ",
+    " (feat ",
+    " (ft. ",
+];
+
+/// Tên đầy đủ, rồi các phần đầu ngắn dần khi cắt ở từng chỗ ngăn: "A & B feat. C" cho ra
+/// "A & B feat. C", "A & B", "A".
+fn leads(name: &str) -> Vec<&str> {
+    let cut = |i: &usize| {
+        JOINERS.iter().any(|j| {
+            let part = name.get(*i..*i + j.len());
+            part.is_some_and(|p| p.eq_ignore_ascii_case(j))
+        })
+    };
+    let ends = name.char_indices().map(|(i, _)| i).filter(cut);
+    let mut all: Vec<&str> = ends.map(|i| name[..i].trim()).collect();
+    all.push(name.trim());
+    all.retain(|s| !s.is_empty());
+    all.reverse();
+    all
+}
+
+/// Nghệ sĩ đầu tiên chung của mọi bài. Lấy phần chung DÀI nhất, nên "Simon & Garfunkel" đi với
+/// "Simon & Garfunkel feat. X" vẫn là "Simon & Garfunkel".
+fn shared_lead<'a>(tracks: impl Iterator<Item = &'a Track>) -> Option<String> {
+    let mut names = tracks.map(|t| t.tags.artists.first().unwrap_or(&t.artist));
+    let mut common = leads(names.next()?);
+    for name in names {
+        let other: HashSet<String> = leads(name).into_iter().map(same).collect();
+        common.retain(|c| other.contains(&same(c)));
+    }
+    common.first().map(|s| s.to_string())
+}
+
 fn make_album(tracks: &[Track], members: Vec<usize>) -> Album {
     let all = || members.iter().map(|&i| &tracks[i]);
     let mut artists = distinct(all().flat_map(|t| &t.tags.album_artists));
@@ -313,7 +357,7 @@ fn make_album(tracks: &[Track], members: Vec<usize>) -> Album {
                 distinct(all().flat_map(|t| &t.tags.artists))
             }
             1 => singers,
-            _ => vec![VARIOUS.into()],
+            _ => vec![shared_lead(all()).unwrap_or_else(|| VARIOUS.into())],
         };
     }
     let formats: Vec<String> = all().map(Track::format).collect();
@@ -584,6 +628,48 @@ mod tests {
             ("a\\3.mp3", "A", "", ""),
         ]);
         assert_eq!(albums(&lib), [album("A", UNKNOWN_ARTIST, 3)]);
+    }
+
+    #[test]
+    fn album_belongs_to_the_shared_first_artist() {
+        for (singers, want) in [
+            (
+                &["Dan Nguyen", "Dan Nguyen & Cat Lynh", "Dan Nguyen feat. X"][..],
+                "Dan Nguyen",
+            ),
+            (&["Dan Nguyen & A", "dan nguyen Ft. B"], "Dan Nguyen"),
+            (
+                &["Dan Nguyen;Cat Lynh", "Dan Nguyen, X (feat. Y)"],
+                "Dan Nguyen",
+            ),
+            (
+                &["Simon & Garfunkel", "Simon & Garfunkel"],
+                "Simon & Garfunkel",
+            ),
+            (
+                &["Simon & Garfunkel feat. X", "Simon & Garfunkel"],
+                "Simon & Garfunkel",
+            ),
+            (&["Dan Nguyen", "Dan Nguyen & X", "Cat Lynh"], VARIOUS),
+            (&["Dan Nguyen & X", "Cat Lynh & X"], VARIOUS),
+            (&["Dan", "Dan Nguyen"], VARIOUS),
+            (&["Dan Nguyen", "Dan Nguyen & X", ""], UNKNOWN_ARTIST),
+        ] {
+            let paths: Vec<String> = (0..singers.len()).map(|i| format!("a\\{i}.mp3")).collect();
+            let row = |(p, s): (&'static str, &&'static str)| (p, "A", "", *s);
+            let paths = paths.into_iter().map(|p| &*p.leak());
+            let rows: Vec<_> = paths.zip(singers).map(row).collect();
+            let lib = tagged(&rows);
+            assert_eq!(
+                albums(&lib),
+                [album("A", want, singers.len())],
+                "{singers:?}"
+            );
+            // Tên ca sĩ của từng bài còn nguyên.
+            for (t, s) in lib.tracks.iter().zip(singers) {
+                assert_eq!(t.artist, s.replace(';', ", "));
+            }
+        }
     }
 
     #[test]
