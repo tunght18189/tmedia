@@ -707,9 +707,11 @@ mod tests {
     #[test]
     fn mark_set_during_fill_overshoots_by_at_most_one_fill() {
         const CHUNK: usize = 64;
+        const TOTAL: usize = 200_000;
+        let mut starved = 0;
         for round in 0..200u64 {
-            let (mut st, mut tx, mut rx, sh) = setup(1, 200_000);
-            push_frames(&mut tx, &ones(200_000, 1), 1);
+            let (mut st, mut tx, mut rx, sh) = setup(1, TOTAL);
+            push_frames(&mut tx, &ones(TOTAL, 1), 1);
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (sh2, stop2) = (sh.clone(), stop.clone());
             let h = std::thread::spawn(move || {
@@ -730,12 +732,19 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
             h.join().expect("luồng output");
             let played = sh.frames_played();
+            if played == TOTAL as u64 {
+                // Luồng này bị hệ điều hành cho nghỉ, output lấy cạn ring trước khi có vạch: lần
+                // này không kiểm được gì.
+                starved += 1;
+                continue;
+            }
             assert!(
                 played <= mark.max(seen + CHUNK as u64),
                 "vạch {mark}, thấy {seen}, tới {played}"
             );
             assert_eq!(sh.underruns(), 0);
         }
+        assert!(starved < 100, "{starved} lần cạn ring");
     }
 
     #[test]
