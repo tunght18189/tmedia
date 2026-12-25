@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use lofty::config::{GlobalOptions, ParseOptions, apply_global_options};
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
+use lofty::picture::PictureType;
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag, TagType};
 use unicode_normalization::UnicodeNormalization;
@@ -88,7 +89,7 @@ impl Seek for Watch<'_> {
 }
 
 /// Mở chỉ để đọc. `recall`: cho phép Windows tải file đám mây về.
-fn open(path: &Path, recall: bool) -> io::Result<File> {
+pub(super) fn open(path: &Path, recall: bool) -> io::Result<File> {
     let mut o = File::options();
     o.read(true);
     #[cfg(windows)]
@@ -201,6 +202,46 @@ pub fn read(path: &Path, recall: bool) -> io::Result<ReadTags> {
     match error {
         Some(e) if out.problem.is_some() && e.kind() != io::ErrorKind::UnexpectedEof => Err(e),
         _ => Ok(out),
+    }
+}
+
+/// Ảnh nhúng trong file nhạc, bìa trước đứng đầu. Không có hoặc thẻ hỏng thì trống; `Err` chỉ khi
+/// không đọc được đĩa hoặc mạng.
+pub fn pictures(path: &Path, recall: bool) -> io::Result<Vec<Vec<u8>>> {
+    apply_global_options(GlobalOptions::new().allocation_limit(MAX_TAG_BYTES));
+    let mut file = open(path, recall)?;
+    let mut magic = [0u8; 4];
+    let n = file.read(&mut magic)?;
+    file.seek(SeekFrom::Start(0))?;
+    let error = Arc::new(Mutex::new(None));
+    let reader = BufReader::new(Watch {
+        file: &file,
+        error: error.clone(),
+    });
+    let options = ParseOptions::new().read_properties(false);
+    let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
+    let found = quietly(|| {
+        let probe = match &magic[..n] {
+            b"DSD " => Probe::with_file_type(reader, FileType::Dsf),
+            b"FRM8" => Probe::with_file_type(reader, FileType::Dff),
+            _ => {
+                let p = Probe::new(reader).guess_file_type().ok()?;
+                match p.file_type() {
+                    Some(_) => p,
+                    None => p.set_file_type(FileType::from_ext(&ext)?),
+                }
+            }
+        };
+        let file = probe.options(options).read().ok()?;
+        let mut all: Vec<_> = file.tags().iter().flat_map(|t| t.pictures()).collect();
+        all.sort_by_key(|p| p.pic_type() != PictureType::CoverFront);
+        Some(all.into_iter().map(|p| p.data().to_vec()).collect())
+    });
+    let found: Vec<Vec<u8>> = found.ok().flatten().unwrap_or_default();
+    let error = error.lock().unwrap_or_else(PoisonError::into_inner).take();
+    match error {
+        Some(e) if found.is_empty() && e.kind() != io::ErrorKind::UnexpectedEof => Err(e),
+        _ => Ok(found),
     }
 }
 
@@ -427,7 +468,7 @@ pub(crate) mod testutil {
 
 /// Đếm bộ nhớ từng luồng xin, để test giới hạn thật thay vì tin vào tuỳ chọn.
 #[cfg(test)]
-mod memory {
+pub(super) mod memory {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 

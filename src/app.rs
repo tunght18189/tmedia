@@ -13,12 +13,14 @@ use eframe::egui;
 use crate::engine::dop_test::play_tone;
 use crate::engine::output::{self, DeviceInfo};
 use crate::engine::player::{Backends, Command, OutputConfig, PlayState, Player, PlayerError};
+use crate::library::covers;
 use crate::library::scan::{AUDIO_EXTS, Found, Origin, Scan};
 use crate::library::worker::{Access, LibraryCmd, LibraryHandle, LibraryState};
 use crate::settings::{DeviceProfile, LibraryFolder, Settings};
 use crate::ui::about::{self, About};
 use crate::ui::devices::{DeviceLoader, DeviceSel, resolve};
 use crate::ui::dop_dialog::{self, DopDialogAction, DopTest};
+use crate::ui::library_view::LibraryView;
 use crate::ui::{UiAction, UiState, UiView, slider_to_gain};
 
 /// Icon cửa sổ và thanh tác vụ (icon của file exe do `build.rs` nhúng).
@@ -146,16 +148,19 @@ impl TMediaApp {
         );
         let mut loader = DeviceLoader::default();
         loader.refresh();
+        let covers_dir = covers::dir_beside(&library_path);
         let library = LibraryHandle::spawn(
             library_path,
             settings.library_folders.clone(),
             Access::real(),
         );
+        let mut ui = UiState::new(settings.volume);
+        ui.library = LibraryView::new(covers_dir, settings.library_as_list);
         let mut app = Self {
             library,
             library_seen: 0,
             startup_scan: StartupScan::default(),
-            ui: UiState::new(settings.volume),
+            ui,
             settings,
             settings_path,
             player,
@@ -433,6 +438,10 @@ impl TMediaApp {
                     self.scan(paths, true, Origin::CommandLine);
                 }
             }
+            UiAction::LibraryAsList(on) => {
+                self.settings.library_as_list = on;
+                self.save_settings();
+            }
             UiAction::CancelLibrary => self.library.cancel(),
             UiAction::CancelScan => self.scans.clear(),
             UiAction::Jump(id) => self.player.send(Command::Jump {
@@ -575,7 +584,8 @@ impl eframe::App for TMediaApp {
             || self.dialog.is_some()
             || self.dop_test.is_some()
             || !self.scans.is_empty()
-            || library.progress.is_some();
+            || library.progress.is_some()
+            || library.covers.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 250 }));
     }
 }

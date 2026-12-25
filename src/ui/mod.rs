@@ -13,6 +13,7 @@ use crate::engine::player::{Command, ItemId, PlayState, PlayerStatus, Repeat};
 use crate::settings::{DOP_LEVELS, DeviceProfile};
 
 pub mod about;
+pub mod covers;
 pub mod devices;
 pub mod dop_dialog;
 pub mod library_view;
@@ -52,7 +53,9 @@ pub enum UiAction {
         start: Option<usize>,
     },
     AddFromLibrary(Vec<PathBuf>),
-    /// Huỷ lần quét thư viện đang chạy.
+    /// Đổi giữa danh sách chữ và lưới bìa.
+    LibraryAsList(bool),
+    /// Huỷ lần quét thư viện hoặc tạo ảnh bìa đang chạy.
     CancelLibrary,
     /// Mở hộp chọn thư mục để thêm vào thư viện.
     PickLibraryFolder,

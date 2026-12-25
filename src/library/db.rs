@@ -1,6 +1,7 @@
 //! `library.db`: chỉ lưu dữ kiện đọc từ file. Album, tên suy từ tên file... tính ở `model.rs`.
 //! Chỉ luồng thư viện dùng module này.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -84,6 +85,14 @@ pub struct TrackRow {
     pub error: Option<String>,
     pub reader_version: i64,
     pub tags: Tags,
+}
+
+/// Bìa của một album.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CoverRow {
+    pub sig: String,
+    /// Tên trong `covers/`; `None`: album không có bìa.
+    pub file: Option<String>,
 }
 
 #[derive(Debug)]
@@ -391,6 +400,36 @@ impl Db {
                         .execute(params![id, error])?;
                 }
             }
+        }
+        tx.commit()
+    }
+
+    pub fn covers(&self) -> rusqlite::Result<HashMap<String, CoverRow>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT album_key, source_sig, file FROM covers")?;
+        st.query_map([], |r| {
+            let row = CoverRow {
+                sig: r.get(1)?,
+                file: r.get(2)?,
+            };
+            Ok((r.get(0)?, row))
+        })?
+        .collect()
+    }
+
+    pub fn set_cover(&self, key: &str, row: &CoverRow) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO covers(album_key, source_sig, file) VALUES(?1, ?2, ?3)",
+            params![key, row.sig, row.file],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_covers(&mut self, keys: &[&String]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        for key in keys {
+            tx.execute("DELETE FROM covers WHERE album_key = ?1", [key])?;
         }
         tx.commit()
     }

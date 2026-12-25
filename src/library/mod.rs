@@ -1,5 +1,6 @@
 //! Thư viện nhạc: quét thư mục, thẻ nhạc, SQLite; playlist ở giai đoạn 6.
 
+pub mod covers;
 pub mod db;
 pub mod drive;
 pub mod fold;

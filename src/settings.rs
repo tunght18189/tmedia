@@ -106,6 +106,8 @@ pub struct Settings {
     pub output_device_name: Option<String>,
     pub device_profiles: Vec<DeviceProfile>,
     pub library_folders: Vec<LibraryFolder>,
+    /// Xem album dạng danh sách chữ thay vì lưới bìa.
+    pub library_as_list: bool,
 }
 
 impl Default for Settings {
@@ -118,6 +120,7 @@ impl Default for Settings {
             output_device_name: None,
             device_profiles: Vec::new(),
             library_folders: Vec::new(),
+            library_as_list: false,
         }
     }
 }
@@ -383,6 +386,7 @@ mod tests {
                 path: "D:/Nhạc".into(),
                 no_tags: true,
             }],
+            library_as_list: true,
         };
         s.save(&p).expect("save");
         s.save(&p).expect("save đè file cũ");

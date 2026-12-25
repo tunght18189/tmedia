@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 eframe = "0.38"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 lofty = "0.26.0"
 rfd = "0.18.0"
 rtrb = "0.4.1"

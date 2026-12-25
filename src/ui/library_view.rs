@@ -1,17 +1,19 @@
 //! Thẻ "Thư viện": xem theo album, nghệ sĩ, thể loại, bài; tìm; thư mục gốc và tiến độ quét.
 //! Chỉ vẽ và trả lệnh, không chạm đĩa.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use eframe::egui;
 use egui::{Color32, Rect, Sense, TextWrapMode, pos2, vec2};
 
+use super::covers::Covers;
 use super::{UiAction, WARN};
 use crate::engine::player::position::format_time;
 use crate::library::db::{RootRow, TagState};
 use crate::library::drive::DriveKind;
 use crate::library::fold::Query;
-use crate::library::model::{Library, Track, Unread};
+use crate::library::model::{Album, Cover, Library, Track, Unread};
 use crate::library::worker::{LibraryCmd, LibraryState};
 
 const VIRTUAL_WHY: &str = "Đây là ổ ảo (đám mây) hoặc TMedia không chắc là ổ thật. Đọc thẻ ở đây \
@@ -62,9 +64,18 @@ enum Line {
 const TWO_COLUMNS: f32 = 720.0;
 const GROUP_WIDTH: f32 = 230.0;
 
+/// Cạnh nhỏ nhất của bìa trong lưới, và khoảng cách giữa các ô.
+const TILE: f32 = 150.0;
+const GAP: f32 = 12.0;
+/// Ít hơn số ảnh giữ trong bộ nhớ, để không phải nạp lại mỗi khung hình.
+const MAX_TILES: usize = 110;
+/// Cạnh bìa ở trang album.
+const PAGE_COVER: f32 = 96.0;
+
 const NO_TAGS_KEPT: &str = "Một thư mục cũ đang đặt \"Không đọc thẻ\", nên thư mục này cũng sẽ \
      không đọc thẻ.";
 const GONE: &str = "Không truy cập được file. Kiểm tra ổ đĩa rồi quét lại.";
+const GET_COVER: &str = "Lấy ảnh bìa album này";
 const CHECKING: &str = "Đang kiểm tra lại ổ… Khi bài hết mờ thì nhấp đúp lại để phát.";
 const WAIT: &str = "Chưa phát được lúc này: đang tìm thiết bị hoặc đang thử DoP.";
 
@@ -89,6 +100,9 @@ pub struct LibraryView {
     merging: bool,
     /// Đã nhờ kiểm tra lại một thư mục gốc: `LibraryState::rechecks` lúc đó.
     rechecking: Option<u64>,
+    /// Album dạng danh sách chữ thay vì lưới bìa.
+    as_list: bool,
+    covers: Covers,
 }
 
 /// "1,2 GB", "35 MB".
@@ -145,10 +159,22 @@ fn pressed(resp: &egui::Response) -> bool {
 fn read_album_button(ui: &mut egui::Ui, cx: &Cx, t: &Track, actions: &mut Vec<UiAction>) {
     let same = |o: &Track| o.root == t.root && o.folder == t.folder;
     let unread = cx.lib.unread(same);
-    if unread.count == 0 {
-        return;
-    }
-    let button = egui::Button::new(read_album_label(unread));
+    let label = if unread.count > 0 {
+        read_album_label(unread)
+    } else {
+        // Đọc thẻ trước khi có tính năng bìa, hoặc lần trước bị huỷ giữa chừng.
+        let quiet = cx.lib.roots.iter().any(|r| r.id == t.root && r.no_tags);
+        let mut albums = cx.lib.albums.iter();
+        let bare = |a: &Album| {
+            let first = a.tracks.first().map(|&i| &cx.lib.tracks[i]);
+            a.cover == Cover::Unknown && !a.gone && first.is_some_and(same)
+        };
+        if !quiet || !albums.any(bare) {
+            return;
+        }
+        GET_COVER.to_string()
+    };
+    let button = egui::Button::new(label);
     let resp = ui
         .add_enabled(cx.state.progress.is_none(), button)
         .on_disabled_hover_text("Đang quét: chờ xong hoặc bấm Huỷ trước");
@@ -184,7 +210,66 @@ fn rows(
     });
 }
 
+/// Lưới album: số cột, cạnh ô bìa, chiều cao cả ô.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Tiles {
+    columns: usize,
+    side: f32,
+    height: f32,
+}
+
+/// Bìa rộng ít nhất [`TILE`]; cửa sổ lớn thì to dần để số ô nhìn thấy không quá [`MAX_TILES`].
+fn tiles(area: egui::Vec2, text: f32) -> Tiles {
+    let mut want = TILE;
+    loop {
+        let columns = (((area.x + GAP) / (want + GAP)) as usize).max(1);
+        let side = ((area.x + GAP) / columns as f32 - GAP).max(1.0);
+        let height = side + text + GAP;
+        // Một dòng ô có thể hiện dở ở cả hai đầu.
+        let rows = (area.y / height).ceil() as usize + 1;
+        if columns * rows <= MAX_TILES || columns == 1 {
+            return Tiles {
+                columns,
+                side,
+                height,
+            };
+        }
+        want += 10.0;
+    }
+}
+
+/// Vẽ bìa trong ô vuông, giữ tỉ lệ. `false`: chưa có ảnh.
+fn paint_cover(ui: &egui::Ui, covers: &mut Covers, a: &Album, square: Rect) -> bool {
+    let Cover::File(name) = &a.cover else {
+        return false;
+    };
+    let Some(texture) = covers.get(name) else {
+        return false;
+    };
+    let size = texture.resolution_vec2();
+    let rect = Rect::from_center_size(
+        square.center(),
+        size * (square.width() / size.max_elem().max(1.0)),
+    );
+    let tint = if a.gone {
+        Color32::from_white_alpha(90)
+    } else {
+        Color32::WHITE
+    };
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    ui.painter().image(texture.id(), rect, uv, tint);
+    true
+}
+
 impl LibraryView {
+    pub fn new(covers_dir: PathBuf, as_list: bool) -> Self {
+        Self {
+            as_list,
+            covers: Covers::new(covers_dir),
+            ..Default::default()
+        }
+    }
+
     /// Đang mở hộp thoại: phím tắt của cửa sổ phải nghỉ.
     pub fn is_asking(&self) -> bool {
         self.folders_open || self.confirm.is_some() || self.merging
@@ -249,9 +334,12 @@ impl LibraryView {
                     Some(n) => format!("Đang đọc thẻ: {}/{n}", p.done),
                     None => format!("Đang duyệt thư mục: {} file", p.done),
                 });
-                if ui.button("Huỷ").clicked() {
-                    actions.push(UiAction::CancelLibrary);
-                }
+            }
+            if let Some((done, total)) = s.covers {
+                ui.weak(format!("Đang tạo ảnh bìa: {done}/{total}"));
+            }
+            if (s.progress.is_some() || s.covers.is_some()) && ui.button("Huỷ").clicked() {
+                actions.push(UiAction::CancelLibrary);
             }
         });
         if let Some(p) = &s.progress {
@@ -263,7 +351,7 @@ impl LibraryView {
         }
 
         self.removals(ui, s, actions);
-        self.search_bar(ui);
+        self.search_bar(ui, actions);
         ui.separator();
         let cx = Cx {
             state: s,
@@ -271,7 +359,9 @@ impl LibraryView {
             can_play,
         };
         self.details(ui, &cx, actions);
+        self.covers.begin(ui.ctx());
         self.content(ui, &cx, actions);
+        self.covers.end(ui.ctx());
         self.folders(ui.ctx(), s, actions);
         self.confirmation(ui.ctx(), lib, actions);
         self.merge_question(ui.ctx(), s, actions);
@@ -345,7 +435,7 @@ impl LibraryView {
         }
     }
 
-    fn search_bar(&mut self, ui: &mut egui::Ui) {
+    fn search_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Tìm");
             let edit = egui::TextEdit::singleline(&mut self.search)
@@ -368,6 +458,16 @@ impl LibraryView {
                     self.mode = mode;
                     self.group = None;
                     changed = true;
+                }
+            }
+            if self.mode != Mode::Tracks {
+                ui.separator();
+                for (as_list, label) in [(false, "Lưới"), (true, "Danh sách")] {
+                    let on = self.as_list == as_list;
+                    if ui.selectable_label(on, label).clicked() && !on {
+                        self.as_list = as_list;
+                        actions.push(UiAction::LibraryAsList(as_list));
+                    }
                 }
             }
             if changed {
@@ -440,7 +540,7 @@ impl LibraryView {
             }
             Mode::Albums => {
                 let all: Vec<usize> = (0..lib.albums.len()).collect();
-                return self.album_list(ui, lib, &shown(&all));
+                return self.albums(ui, lib, &shown(&all));
             }
             Mode::Artists => &lib.artists,
             Mode::Genres => &lib.genres,
@@ -458,7 +558,7 @@ impl LibraryView {
                 .exact_size(GROUP_WIDTH)
                 .show(ui, |ui| self.group_list(ui, &groups));
             match chosen {
-                Some((_, albums)) => self.album_list(ui, lib, albums),
+                Some((_, albums)) => self.albums(ui, lib, albums),
                 None => {
                     ui.weak("Chọn một mục bên trái để xem album.");
                 }
@@ -470,7 +570,7 @@ impl LibraryView {
                 }
                 ui.add(egui::Label::new(egui::RichText::new(*name).strong()).truncate());
             });
-            self.album_list(ui, lib, albums);
+            self.albums(ui, lib, albums);
         } else {
             self.group_list(ui, &groups);
         }
@@ -498,15 +598,114 @@ impl LibraryView {
         );
     }
 
+    fn albums(&mut self, ui: &mut egui::Ui, lib: &Library, albums: &[usize]) {
+        if self.as_list {
+            self.album_list(ui, lib, albums);
+        } else {
+            self.album_grid(ui, lib, albums);
+        }
+    }
+
+    fn open_album(&mut self, lib: &Library, a: &Album) {
+        self.open = a.tracks.first().map(|&t| lib.tracks[t].id);
+        self.selected = None;
+        self.notice = None;
+    }
+
+    /// Lưới bìa, chỉ vẽ các ô đang thấy.
+    fn album_grid(&mut self, ui: &mut egui::Ui, lib: &Library, albums: &[usize]) {
+        let salt = ("luoi", self.mode, self.group.clone());
+        ui.scope(|ui| {
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let line = ui.text_style_height(&egui::TextStyle::Body) + 2.0;
+            let mut area = ui.available_size();
+            area.x -= ui.spacing().scroll.allocated_width();
+            let t = tiles(area, line * 3.0 + 4.0);
+            let rows = albums.len().div_ceil(t.columns);
+            egui::ScrollArea::vertical()
+                .id_salt(salt)
+                .auto_shrink(false)
+                .show_rows(ui, t.height, rows, |ui, range| {
+                    for row in range {
+                        ui.horizontal(|ui| {
+                            let from = row * t.columns;
+                            let to = albums.len().min(from + t.columns);
+                            for &i in &albums[from..to] {
+                                self.tile(ui, lib, &lib.albums[i], t, line);
+                                ui.add_space(GAP);
+                            }
+                        });
+                    }
+                });
+        });
+    }
+
+    fn tile(&mut self, ui: &mut egui::Ui, lib: &Library, a: &Album, t: Tiles, line: f32) {
+        let (rect, resp) = ui.allocate_exact_size(vec2(t.side, t.height), Sense::click());
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &a.title)
+        });
+        if resp.clicked() {
+            self.open_album(lib, a);
+        }
+        let v = ui.visuals();
+        let (mut main, mut weak) = (v.text_color(), v.weak_text_color());
+        if a.gone {
+            (main, weak) = (weak.gamma_multiply(0.7), weak.gamma_multiply(0.7));
+        }
+        let (blank, hovered) = (v.faint_bg_color, v.widgets.hovered.weak_bg_fill);
+        let border = v.widgets.noninteractive.bg_stroke;
+        if resp.hovered() {
+            ui.painter().rect_filled(rect.expand(3.0), 4.0, hovered);
+        }
+        let square = Rect::from_min_size(rect.min, vec2(t.side, t.side));
+        if !paint_cover(ui, &mut self.covers, a, square) {
+            // Chưa có hoặc không có bìa: ô trống mang tên album.
+            ui.painter()
+                .rect(square, 2.0, blank, border, egui::StrokeKind::Inside);
+            let inner = square.shrink(10.0);
+            let mut job = egui::text::LayoutJob::simple(
+                a.title.clone(),
+                egui::TextStyle::Body.resolve(ui.style()),
+                main,
+                inner.width(),
+            );
+            job.halign = egui::Align::Center;
+            job.wrap.max_rows = (inner.height() / line) as usize;
+            let galley = ui.painter().layout_job(job);
+            let top = inner.center().y - galley.size().y / 2.0;
+            ui.painter()
+                .galley(pos2(inner.center().x, top), galley, main);
+        }
+        // Dòng cuối: chỗ để file nếu trùng tên, không thì năm và định dạng.
+        let about = a.place.clone().unwrap_or_else(|| {
+            let year = a.year.map(|y| y.to_string());
+            let parts: Vec<String> = year.into_iter().chain(a.formats.iter().cloned()).collect();
+            parts.join(" · ")
+        });
+        let mut y = square.bottom() + 4.0;
+        for (text, color) in [(a.title.clone(), main), (a.artist(), weak), (about, weak)] {
+            let galley = egui::WidgetText::from(text).into_galley(
+                ui,
+                Some(TextWrapMode::Truncate),
+                t.side,
+                egui::TextStyle::Body,
+            );
+            ui.painter()
+                .galley_with_override_text_color(pos2(rect.left(), y), galley, color);
+            y += line;
+        }
+        resp.on_hover_text(a.folder.display().to_string());
+    }
+
     fn album_list(&mut self, ui: &mut egui::Ui, lib: &Library, albums: &[usize]) {
         // Mỗi nghệ sĩ hay thể loại nhớ chỗ cuộn riêng.
         let salt = ("album", self.mode, self.group.clone());
         rows(ui, salt, albums.len(), |ui, i, rect, resp| {
             let a = &lib.albums[albums[i]];
             if resp.clicked() {
-                self.open = a.tracks.first().map(|&t| lib.tracks[t].id);
-                self.selected = None;
-                self.notice = None;
+                self.open_album(lib, a);
             }
             if resp.hovered() {
                 let fill = ui.visuals().widgets.hovered.weak_bg_fill;
@@ -566,15 +765,25 @@ impl LibraryView {
                 read_album_button(ui, cx, &lib.tracks[t], actions);
             }
         });
-        let title = egui::RichText::new(&a.title).strong().size(17.0);
-        ui.add(egui::Label::new(title).truncate());
         let mut about = vec![a.artist()];
         about.extend(a.year.map(|y| y.to_string()));
         about.extend(a.genres.iter().cloned());
         about.push(a.formats.join(", "));
         about.push(format!("{} bài", a.tracks.len()));
-        let about = egui::RichText::new(about.join(" · ")).weak();
-        ui.add(egui::Label::new(about).truncate());
+        ui.horizontal(|ui| {
+            // Giữ chỗ từ lúc ảnh chưa nạp xong, để danh sách bài không nhảy.
+            if matches!(a.cover, Cover::File(_)) {
+                let size = vec2(PAGE_COVER, PAGE_COVER);
+                let (square, _) = ui.allocate_exact_size(size, Sense::hover());
+                paint_cover(ui, &mut self.covers, a, square);
+            }
+            ui.vertical(|ui| {
+                let title = egui::RichText::new(&a.title).strong().size(17.0);
+                ui.add(egui::Label::new(title).truncate());
+                let about = egui::RichText::new(about.join(" · ")).weak();
+                ui.add(egui::Label::new(about).truncate());
+            });
+        });
 
         let mut lines = Vec::with_capacity(a.tracks.len());
         let mut disc = None;
@@ -1014,7 +1223,10 @@ mod tests {
             width: 900.0,
             can_play: true,
             time: 0.0,
-            view: LibraryView::default(),
+            view: LibraryView {
+                as_list: true,
+                ..Default::default()
+            },
             state,
         }
     }
@@ -1223,6 +1435,100 @@ mod tests {
         state.library = Arc::new(lib);
         let mut s = screen(state);
         assert!(s.has("D:\\…\\DSD"));
+    }
+
+    fn grid(state: LibraryState) -> Screen {
+        let mut s = screen(state);
+        s.view.as_list = false;
+        s
+    }
+
+    #[test]
+    fn grid_and_list_can_be_switched() {
+        let mut s = screen(tagged());
+        assert_eq!(s.click_exact("Lưới"), [UiAction::LibraryAsList(false)]);
+        // Đang chọn sẵn thì không báo lại.
+        assert_eq!(s.click_exact("Lưới"), []);
+        assert_eq!(s.click_exact("Danh sách"), [UiAction::LibraryAsList(true)]);
+        s.view.mode = Mode::Tracks;
+        assert!(!s.has("Lưới"));
+    }
+
+    #[test]
+    fn grid_works_before_any_cover_exists() {
+        let mut state = tagged();
+        let mut lib = Library::clone(&state.library);
+        lib.albums[0].place = Some("D:\\…\\DSD".into());
+        lib.albums[0].gone = true;
+        state.library = Arc::new(lib);
+        let mut s = grid(state);
+        s.frame(vec![]);
+        let texts = s.frame(vec![]).1;
+        // Tên trong ô trống và tên bên dưới.
+        let named = texts.iter().filter(|(t, _)| t == "Ca khúc").count();
+        assert_eq!(named, 2);
+        assert!(s.has("D:\\…\\DSD") && s.has("Khánh Ly"));
+        // Nhấp đúp vào ô chỉ mở album, không phát.
+        assert_eq!(s.double("Kind of Blue"), []);
+        assert!(s.has("So What") && !s.has("Khánh Ly"));
+    }
+
+    #[test]
+    fn grid_never_shows_more_tiles_than_covers_kept() {
+        const { assert!(MAX_TILES < super::super::covers::MAX_TEXTURES) };
+        for (w, h) in [
+            (300.0, 200.0),
+            (880.0, 500.0),
+            (2540.0, 1300.0),
+            (7680.0, 4200.0),
+        ] {
+            let t = tiles(vec2(w, h), 60.0);
+            assert!(t.side >= TILE.min(w), "{t:?}");
+            let rows = (h / t.height).ceil() as usize + 1;
+            assert!(t.columns * rows <= MAX_TILES, "{w}x{h}: {t:?}");
+            let used = t.columns as f32 * (t.side + GAP) - GAP;
+            assert!((used - w).abs() < 1.0, "{w}: {used}");
+        }
+        // 3000 album: chỉ vẽ các ô đang thấy.
+        let mut state = state(3000);
+        let mut lib = Library::clone(&state.library);
+        let one = lib.albums[0].clone();
+        lib.albums = vec![one; 3000];
+        state.library = Arc::new(lib);
+        let mut s = grid(state);
+        s.frame(vec![]);
+        let texts = s.frame(vec![]).1.len();
+        assert!(texts < MAX_TILES * 4 + 40, "{texts}");
+    }
+
+    #[test]
+    fn covers_show_progress_and_can_be_fetched_later() {
+        let mut state = tagged();
+        state.covers = Some((3, 40));
+        let mut s = screen(state);
+        assert!(s.has("Đang tạo ảnh bìa: 3/40"));
+        assert_eq!(s.click_exact("Huỷ"), [UiAction::CancelLibrary]);
+        // Đang tạo bìa thì vẫn quét lại được.
+        assert_eq!(
+            s.click_exact("Quét lại"),
+            [UiAction::Library(LibraryCmd::Scan)]
+        );
+        // Album đã đọc thẻ nhưng chưa từng tìm bìa: chỉ hỏi ở thư mục "Không đọc thẻ".
+        s.click_exact("Kind of Blue");
+        assert!(!s.has(GET_COVER));
+        let mut lib = Library::clone(&s.state.library);
+        lib.roots[0].no_tags = true;
+        s.state.library = Arc::new(lib.clone());
+        let want = LibraryCmd::ReadAlbum {
+            root: 1,
+            folder: "Live".into(),
+        };
+        assert_eq!(s.click_exact(GET_COVER), [UiAction::Library(want)]);
+        for a in &mut lib.albums {
+            a.cover = Cover::None;
+        }
+        s.state.library = Arc::new(lib);
+        assert!(!s.has(GET_COVER));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use super::db::{RootRow, TagState, TrackRow};
+use super::db::{CoverRow, RootRow, TagState, TrackRow};
 use super::fold::{Query, fold};
 use super::names::{album_folder, guess_folder, split_rel};
 use super::scan::natural_cmp;
@@ -24,6 +24,7 @@ pub struct Track {
     pub track_no: Option<u32>,
     pub disc_no: Option<u32>,
     pub size: u64,
+    pub mtime: i64,
     pub state: TagState,
     pub cloud: bool,
     pub missing: bool,
@@ -57,11 +58,30 @@ pub struct Album {
     pub place: Option<String>,
     /// Mọi bài đều không truy cập được.
     pub gone: bool,
+    pub cover: Cover,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Cover {
+    /// Chưa tìm.
+    #[default]
+    Unknown,
+    /// Đã tìm, không có ảnh nào dùng được.
+    None,
+    /// Tên file trong `covers/`.
+    File(String),
 }
 
 impl Album {
     pub fn artist(&self) -> String {
         self.artists.join(", ")
+    }
+
+    /// Nhận ra album qua các lần dựng lại thư viện. Theo đường dẫn chứ không theo ID thư mục gốc,
+    /// nên không đổi khi gộp gốc.
+    pub fn key(&self) -> String {
+        let folder = self.folder.to_string_lossy();
+        same(&format!("{folder}\n{}\n{}", self.title, self.artist()))
     }
 }
 
@@ -147,6 +167,7 @@ impl Library {
                     track_no: t.tags.track_no.or(guess.track_no),
                     disc_no: t.tags.disc_no.or(disc),
                     size: t.size,
+                    mtime: t.mtime,
                     state: t.state,
                     cloud: t.cloud,
                     missing: t.missing,
@@ -192,6 +213,16 @@ impl Library {
             album_of,
             artists,
             genres,
+        }
+    }
+
+    /// `covers`: file ảnh theo [`Album::key`].
+    pub fn set_covers(&mut self, covers: &HashMap<String, CoverRow>) {
+        for a in &mut self.albums {
+            a.cover = match covers.get(&a.key()) {
+                Some(c) => c.file.clone().map_or(Cover::None, Cover::File),
+                None => Cover::Unknown,
+            };
         }
     }
 

@@ -10,12 +10,13 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::db::{Change, Db, RootRow, TagState, TrackRow, is_corrupt};
+use super::covers::{self, Plan, Source};
+use super::db::{Change, CoverRow, Db, RootRow, TagState, TrackRow, is_corrupt};
 use super::drive::{self, BackgroundMode, DriveInfo, DriveKind, is_cloud_only};
 use super::model::Library;
 use super::names::{album_folder, split_rel};
 use super::tags::{self, READER_VERSION, ReadTags};
-use super::walk::{FileMeta, Walked, walk};
+use super::walk::{FileMeta, Walked, pictures_in, walk};
 use crate::settings::LibraryFolder;
 
 /// Số thay đổi ghi trong một transaction.
@@ -93,6 +94,8 @@ pub struct LibraryState {
     /// Tăng mỗi khi `library` đổi.
     pub version: u64,
     pub progress: Option<Progress>,
+    /// Đang tạo ảnh bìa: (đã xong, tổng số). Lệnh khác vẫn chen vào được.
+    pub covers: Option<(usize, usize)>,
     pub notices: Arc<Vec<String>>,
     pub removals: Arc<Vec<Removal>>,
     pub merges: Arc<Vec<Merge>>,
@@ -103,12 +106,15 @@ pub struct LibraryState {
 }
 
 type ReadFn = dyn Fn(&Path, bool) -> io::Result<ReadTags> + Send;
+type CoverFn = dyn Fn(&Source, bool) -> io::Result<Vec<Vec<u8>>> + Send;
 type ProbeFn = dyn Fn(&Path) -> DriveInfo + Send;
 
 /// Cách đọc thẻ và hỏi loại ổ; test thay bằng bản giả.
 pub struct Access {
     pub read: Box<ReadFn>,
     pub probe: Box<ProbeFn>,
+    /// Đọc ảnh từ một nguồn bìa.
+    pub cover: Box<CoverFn>,
 }
 
 impl Access {
@@ -116,6 +122,7 @@ impl Access {
         Self {
             read: Box::new(tags::read),
             probe: Box::new(drive::probe),
+            cover: Box::new(covers::load),
         }
     }
 }
@@ -225,6 +232,14 @@ fn under_any(rel: &str, dirs: &HashSet<&str>) -> bool {
     dirs.contains("") || ends.into_iter().any(|i| dirs.contains(&rel[..i]))
 }
 
+/// Lên danh sách bìa cho một thư mục gốc, hoặc một thư mục album trong đó.
+struct CoverRequest {
+    root: i64,
+    pictures: Vec<FileMeta>,
+    folder: Option<String>,
+    recall: bool,
+}
+
 struct Worker {
     path: PathBuf,
     db: Db,
@@ -235,6 +250,13 @@ struct Worker {
     todo: VecDeque<LibraryCmd>,
     /// Số câu hỏi đã đặt cho người dùng.
     asked: u64,
+    /// `covers/`, cạnh file dữ liệu.
+    covers_dir: PathBuf,
+    /// Các thư mục vừa quét xong, chờ lên danh sách bìa.
+    cover_requests: Vec<CoverRequest>,
+    /// Bìa chờ tạo: làm khi không có lệnh nào.
+    plans: VecDeque<Plan>,
+    covers_done: usize,
     /// Đã quét mọi thư mục từ lúc mở app.
     scanned: bool,
 }
@@ -254,6 +276,7 @@ impl Worker {
                 return;
             }
         };
+        let covers_dir = covers::dir_beside(&path);
         let mut w = Self {
             path,
             db: opened.db,
@@ -263,6 +286,10 @@ impl Worker {
             todo: VecDeque::new(),
             asked: 0,
             scanned: false,
+            covers_dir,
+            cover_requests: Vec::new(),
+            plans: VecDeque::new(),
+            covers_done: 0,
         };
         if let Some(kept) = &opened.kept {
             w.notice_recovered(kept);
@@ -277,7 +304,23 @@ impl Worker {
             let cmd = match w.todo.pop_front() {
                 Some(cmd) => cmd,
                 None => {
-                    let Ok(cmd) = rx.recv() else { return };
+                    let next = if w.plans.is_empty() {
+                        rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
+                    } else {
+                        rx.try_recv()
+                    };
+                    let cmd = match next {
+                        Ok(cmd) => cmd,
+                        Err(mpsc::TryRecvError::Disconnected) => return,
+                        Err(mpsc::TryRecvError::Empty) => {
+                            if let Err(e) = w.next_cover()
+                                && !w.recover(&e)
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    };
                     // Báo của việc tự làm (dựng lại dữ liệu) thì giữ tới khi người dùng ra lệnh.
                     if cmd != LibraryCmd::StartupScan {
                         w.shared.lock().notices = Arc::default();
@@ -298,6 +341,13 @@ impl Worker {
                 return;
             }
             w.publish();
+            // Huỷ thì thôi luôn phần bìa: danh sách có thể mới đọc dở.
+            let cancelled = w.shared.cancel.swap(false, Ordering::Relaxed);
+            if let Err(e) = w.plan_covers(cancelled)
+                && !w.recover(&e)
+            {
+                return;
+            }
             let mut s = w.shared.lock();
             s.finished += 1;
             s.rechecks += u64::from(recheck);
@@ -308,10 +358,13 @@ impl Worker {
 
     fn publish(&mut self) {
         self.published = Instant::now();
-        let data = self.db.roots().and_then(|r| Ok((r, self.db.tracks(None)?)));
+        let read = || Ok((self.db.roots()?, self.db.tracks(None)?, self.db.covers()?));
+        let data: rusqlite::Result<_> = read();
         match data {
-            Ok((roots, tracks)) => {
-                let new = Arc::new(Library::build(roots, tracks));
+            Ok((roots, tracks, covers)) => {
+                let mut new = Library::build(roots, tracks);
+                new.set_covers(&covers);
+                let new = Arc::new(new);
                 let mut s = self.shared.lock();
                 let old = std::mem::replace(&mut s.library, new);
                 s.version += 1;
@@ -446,7 +499,15 @@ impl Worker {
                         && !t.missing
                         && album_folder(split_rel(&t.rel).0).0 == folder
                 });
-                self.read_tags(&root, tracks, true)
+                self.read_tags(&root, tracks, true)?;
+                // Người dùng vừa đồng ý mở file của album này: lấy cả bìa.
+                self.cover_requests.push(CoverRequest {
+                    root: root.id,
+                    pictures: self.album_pictures(&root, &folder)?,
+                    folder: Some(folder),
+                    recall: true,
+                });
+                Ok(())
             }
         }
     }
@@ -595,8 +656,160 @@ impl Worker {
         }
         if !self.shared.stopping() && self.db.root(root.id)?.is_some_and(|r| r.online) {
             self.db.root_scanned(root.id, now_secs() as i64)?;
+            // "Không đọc thẻ" thì cũng không mở file nào để lấy bìa.
+            if !root.no_tags {
+                self.cover_requests.push(CoverRequest {
+                    root: root.id,
+                    pictures: found.pictures,
+                    folder: None,
+                    recall: false,
+                });
+            }
         }
         Ok(())
+    }
+
+    // ---------- ảnh bìa ----------
+
+    /// Ảnh bìa nằm cạnh các bài của một album.
+    fn album_pictures(&self, root: &RootRow, folder: &str) -> rusqlite::Result<Vec<FileMeta>> {
+        let mut dirs = HashSet::from([folder.to_string()]);
+        for t in self.db.tracks(Some(root.id))? {
+            let dir = split_rel(&t.rel).0;
+            if album_folder(dir).0 == folder {
+                dirs.insert(dir.to_string());
+            }
+        }
+        Ok(dirs
+            .iter()
+            .flat_map(|d| pictures_in(&root.path, d))
+            .collect())
+    }
+
+    /// Sau mỗi lệnh: lên danh sách bìa cần tạo và dọn bìa của album không còn.
+    fn plan_covers(&mut self, cancelled: bool) -> rusqlite::Result<()> {
+        let requests = std::mem::take(&mut self.cover_requests);
+        let lib = self.shared.lock().library.clone();
+        // Gốc vừa bị gỡ hoặc vừa bật "Không đọc thẻ" thì không mở file ở đó nữa.
+        let allowed = |p: &Plan| {
+            let root = lib.roots.iter().find(|r| r.id == p.root);
+            root.is_some_and(|r| p.recall || !r.no_tags)
+        };
+        self.plans.retain(|p| !cancelled && allowed(p));
+        if !cancelled {
+            let mut rows = self.db.covers()?;
+            let alive: HashSet<String> = lib.albums.iter().map(|a| a.key()).collect();
+            let dead: Vec<&String> = rows.keys().filter(|k| !alive.contains(*k)).collect();
+            self.db.remove_covers(&dead)?;
+            rows.retain(|k, _| alive.contains(k));
+            let keep = rows.values().filter_map(|r| r.file.clone()).collect();
+            covers::tidy(&self.covers_dir, &keep);
+            let stored = covers::list(&self.covers_dir);
+            for r in requests {
+                let Some(root) = lib.roots.iter().find(|x| x.id == r.root) else {
+                    continue;
+                };
+                let folder = r.folder.as_deref();
+                let new = covers::plan(&lib, root, &r.pictures, folder, r.recall);
+                let keys: HashSet<&str> = new.iter().map(|p| p.key.as_str()).collect();
+                self.plans.retain(|p| {
+                    !keys.contains(p.key.as_str()) && (folder.is_some() || p.root != root.id)
+                });
+                let fresh = |p: &Plan| {
+                    rows.get(&p.key).is_some_and(|c| {
+                        let kept = c.file.as_ref().is_some_and(|f| stored.contains(f));
+                        // Có nguồn chưa tải về: đừng thay bìa đang có bằng nguồn kém hơn.
+                        (kept && (c.sig == p.sig || p.partial))
+                            || (c.file.is_none() && c.sig == p.sig)
+                    })
+                };
+                self.plans.extend(new.into_iter().filter(|p| !fresh(p)));
+            }
+        }
+        self.covers_done = 0;
+        self.show_covers();
+        Ok(())
+    }
+
+    fn show_covers(&self) {
+        let left = self.plans.len();
+        let total = self.covers_done + left;
+        self.shared.lock().covers = (left > 0).then_some((self.covers_done, total));
+    }
+
+    /// Tạo một bìa. Gọi khi không có lệnh nào đang chờ.
+    fn next_cover(&mut self) -> rusqlite::Result<()> {
+        if self.shared.cancel.swap(false, Ordering::Relaxed) {
+            self.plans.clear();
+        }
+        if self.shared.closed.load(Ordering::Relaxed) {
+            self.plans.clear();
+        }
+        let Some(plan) = self.plans.pop_front() else {
+            self.publish();
+            self.show_covers();
+            return Ok(());
+        };
+        let _background = BackgroundMode::enter();
+        match self.make_cover(&plan) {
+            Ok(jpeg) => {
+                let file = jpeg
+                    .as_ref()
+                    .map(|_| covers::file_name(&plan.key, &plan.sig));
+                let stored = match (&file, &jpeg) {
+                    (Some(name), Some(jpeg)) => covers::store(&self.covers_dir, name, jpeg),
+                    _ => Ok(()),
+                };
+                match stored {
+                    Ok(()) => self.db.set_cover(
+                        &plan.key,
+                        &CoverRow {
+                            sig: plan.sig,
+                            file,
+                        },
+                    )?,
+                    Err(e) => {
+                        // Hết đĩa hoặc bị cấm ghi: các bìa sau cũng vậy.
+                        self.notice(format!("Không lưu được ảnh bìa: {e}"));
+                        self.plans.clear();
+                    }
+                }
+            }
+            // Đĩa hoặc mạng lỗi: chưa kết luận gì, lần quét sau thử lại. Mất cả ổ thì thôi luôn.
+            Err(_) => {
+                let lib = self.shared.lock().library.clone();
+                let root = lib.roots.iter().find(|r| r.id == plan.root);
+                if root.is_none_or(|r| std::fs::read_dir(&r.path).is_err()) {
+                    self.plans.retain(|p| p.root != plan.root);
+                }
+            }
+        }
+        self.covers_done += 1;
+        // Gửi thư viện trước khi báo xong.
+        if self.plans.is_empty() || self.published.elapsed() >= PUBLISH_EVERY {
+            self.publish();
+        }
+        self.show_covers();
+        Ok(())
+    }
+
+    /// Thử lần lượt các nguồn. `Ok(None)`: không nguồn nào có ảnh dùng được.
+    fn make_cover(&self, plan: &Plan) -> io::Result<Option<Vec<u8>>> {
+        let mut failed = None;
+        for source in &plan.sources {
+            if !plan.recall && cloud_now(source.path()) {
+                continue;
+            }
+            match (self.access.cover)(source, plan.recall) {
+                Ok(all) => {
+                    if let Some(jpeg) = all.iter().find_map(|b| covers::thumbnail(b)) {
+                        return Ok(Some(jpeg));
+                    }
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+        failed.map_or(Ok(None), Err)
     }
 
     /// Tên chỉ đổi chữ hoa/thường là cùng một file: đổi đường dẫn đã lưu, giữ thẻ. Hai dòng đã lỡ
@@ -949,7 +1162,8 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::super::model::Track;
+    use super::super::covers::testutil::picture;
+    use super::super::model::{Cover, Track};
     use super::super::tags::testutil::{dsf, id3, mp3, wav};
     use super::*;
     use std::fs;
@@ -959,6 +1173,8 @@ mod tests {
     struct Rig {
         tmp: tempfile::TempDir,
         opened: Arc<AtomicUsize>,
+        /// Số lần mở file để lấy bìa.
+        cover_reads: Arc<AtomicUsize>,
         kind: Arc<Mutex<(DriveKind, bool)>>,
         serial: Arc<AtomicUsize>,
         /// Mỗi lần đọc chờ chừng này ms.
@@ -971,6 +1187,7 @@ mod tests {
             let mut rig = Self {
                 tmp: tempfile::tempdir().expect("tempdir"),
                 opened: Arc::default(),
+                cover_reads: Arc::default(),
                 kind: Arc::new(Mutex::new((kind, false))),
                 serial: Arc::new(AtomicUsize::new(1)),
                 slow: Arc::default(),
@@ -989,11 +1206,17 @@ mod tests {
         fn start(&mut self, folders: Vec<LibraryFolder>) {
             let (n, kind, slow) = (self.opened.clone(), self.kind.clone(), self.slow.clone());
             let serial = self.serial.clone();
+            let (reads, wait) = (self.cover_reads.clone(), self.slow.clone());
             let access = Access {
                 read: Box::new(move |p, recall| {
                     n.fetch_add(1, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(slow.load(Ordering::SeqCst) as u64));
                     tags::read(p, recall)
+                }),
+                cover: Box::new(move |s, recall| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(wait.load(Ordering::SeqCst) as u64));
+                    covers::load(s, recall)
                 }),
                 probe: Box::new(move |_| {
                     let (kind, uncertain) = *kind.lock().expect("khoá");
@@ -1036,6 +1259,20 @@ mod tests {
         }
         fn add(&self) -> LibraryState {
             self.run(LibraryCmd::AddRoot(self.music()))
+        }
+        /// Gửi lệnh rồi chờ cả phần ảnh bìa.
+        fn run_covers(&self, cmd: LibraryCmd) -> LibraryState {
+            self.run(cmd);
+            self.covers()
+        }
+        fn covers(&self) -> LibraryState {
+            self.wait(|s| s.covers.is_none())
+        }
+        fn cover_reads(&self) -> usize {
+            self.cover_reads.swap(0, Ordering::SeqCst)
+        }
+        fn stored(&self) -> HashSet<String> {
+            covers::list(&self.tmp.path().join("covers"))
         }
         fn set_drive(&self, kind: DriveKind, uncertain: bool) {
             *self.kind.lock().expect("khoá") = (kind, uncertain);
@@ -1619,6 +1856,230 @@ mod tests {
             // Quét lại không sinh bài trùng.
             assert_eq!(rig.run(LibraryCmd::Scan).library.tracks.len(), 3);
         }
+    }
+
+    /// Màu của bìa album ở thư mục này: 'đ'ỏ, 'l'ục, 'x'anh; '-' là không có, '?' là chưa tìm.
+    fn cover_color(rig: &Rig, s: &LibraryState, folder: &str) -> char {
+        let want = rig.music().join(folder);
+        let a = s.library.albums.iter().find(|a| a.folder == want);
+        match &a.expect("có album").cover {
+            Cover::Unknown => '?',
+            Cover::None => '-',
+            Cover::File(name) => {
+                let bytes = fs::read(rig.tmp.path().join("covers").join(name)).expect("bìa");
+                let img = image::load_from_memory(&bytes).expect("jpeg").to_rgb8();
+                let p = img.get_pixel(5, 5).0;
+                let max = p.iter().max().expect("3 màu");
+                ['đ', 'l', 'x'][p.iter().position(|v| v == max).expect("có")]
+            }
+        }
+    }
+    const RED: [u8; 3] = [220, 10, 10];
+    const GREEN: [u8; 3] = [10, 220, 10];
+    const BLUE: [u8; 3] = [10, 10, 220];
+    fn png(color: [u8; 3]) -> Vec<u8> {
+        picture(image::ImageFormat::Png, 400, 400, color)
+    }
+    /// Thẻ ID3v2.3 có tên bài và các ảnh (loại ảnh, dữ liệu).
+    fn with_art(title: &str, art: &[(u8, Vec<u8>)]) -> Vec<u8> {
+        let mut frames = Vec::new();
+        let mut frame = |id: &[u8], body: Vec<u8>| {
+            frames.extend(id);
+            frames.extend((body.len() as u32).to_be_bytes());
+            frames.extend([0, 0]);
+            frames.extend(body);
+        };
+        frame(b"TIT2", [b"\x00", title.as_bytes()].concat());
+        for (kind, data) in art {
+            frame(
+                b"APIC",
+                [&b"\x00image/png\x00"[..], &[*kind, 0], data].concat(),
+            );
+        }
+        let n = frames.len() as u32;
+        let size = [21, 14, 7, 0].map(|s| (n >> s & 0x7F) as u8);
+        mp3(&[&b"ID3\x03\x00\x00"[..], &size, &frames].concat(), 20)
+    }
+
+    #[test]
+    fn covers_follow_the_order_and_skip_broken_pictures() {
+        let rig = Rig::new(DriveKind::Local);
+        let plain = tagged("x");
+        // Bìa trước của ảnh nhúng thắng mọi file, kể cả khi đứng sau ảnh khác.
+        rig.put(
+            "nhung/1.mp3",
+            &with_art("x", &[(4, png(BLUE)), (3, png(RED))]),
+        );
+        rig.put("nhung/cover.jpg", &png(GREEN));
+        // Ảnh nhúng hỏng: tới cover (hỏng nốt), rồi folder.
+        rig.put("hong/1.mp3", &with_art("x", &[(3, b"rac".to_vec())]));
+        rig.put("hong/Cover.JPG", b"rac");
+        rig.put("hong/FOLDER.png", &png(GREEN));
+        rig.put("hong/front.png", &png(RED));
+        rig.put("front/1.mp3", &plain);
+        rig.put("front/Front.jpeg", &png(BLUE));
+        // Ảnh nằm ở thư mục đĩa.
+        rig.put("bo/CD1/1.mp3", &plain);
+        rig.put("bo/CD2/1.mp3", &plain);
+        rig.put("bo/CD2/folder.jpg", &png(RED));
+        rig.put("khong/1.mp3", &plain);
+        rig.put("khong/back.jpg", &png(RED));
+        rig.add();
+        let s = rig.covers();
+        let got = |s: &LibraryState| -> String {
+            let dirs = ["nhung", "hong", "front", "bo", "khong"];
+            dirs.map(|d| cover_color(&rig, s, d)).iter().collect()
+        };
+        assert_eq!(got(&s), "đlxđ-");
+        assert!(s.notices.is_empty());
+        rig.cover_reads();
+
+        // Quét lại: không mở gì. Đổi file bìa hoặc xoá ảnh đã lưu: chỉ làm lại album đó.
+        rig.run_covers(LibraryCmd::Scan);
+        assert_eq!(rig.cover_reads(), 0);
+        let before = rig.stored();
+        rig.put(
+            "front/Front.jpeg",
+            &picture(image::ImageFormat::Png, 500, 500, GREEN),
+        );
+        let s = rig.run_covers(LibraryCmd::Scan);
+        assert_eq!((got(&s).as_str(), rig.cover_reads()), ("đllđ-", 2));
+        assert_ne!(rig.stored(), before, "tên mới, để không hiện nhầm ảnh cũ");
+    }
+
+    #[test]
+    fn covers_never_open_cloud_or_no_tag_folders_until_asked() {
+        let rig = Rig::new(DriveKind::Virtual);
+        rig.put("A/1.mp3", &with_art("x", &[(3, png(RED))]));
+        rig.put("B/1.mp3", &tagged("x"));
+        rig.put("B/cover.jpg", &png(GREEN));
+        let s = rig.add();
+        rig.run_covers(LibraryCmd::Scan);
+        assert_eq!((rig.cover_reads(), rig.opens()), (0, 0));
+        let read = |f: &str| LibraryCmd::ReadAlbum {
+            root: s.library.roots[0].id,
+            folder: f.into(),
+        };
+        let s = rig.run_covers(read("B"));
+        assert_eq!(cover_color(&rig, &s, "B"), 'l');
+        assert_eq!(cover_color(&rig, &s, "A"), '?');
+        // Quét lại vẫn giữ bìa đã lấy và không mở thêm gì.
+        rig.cover_reads();
+        let s = rig.run_covers(LibraryCmd::Scan);
+        assert_eq!((cover_color(&rig, &s, "B"), rig.cover_reads()), ('l', 0));
+        let s = rig.run_covers(read("A"));
+        assert_eq!(cover_color(&rig, &s, "A"), 'đ');
+    }
+
+    #[test]
+    fn covers_yield_to_commands_and_can_be_cancelled() {
+        let rig = Rig::new(DriveKind::Local);
+        for i in 0..30 {
+            rig.put(&format!("{i:02}/1.mp3"), &tagged("x"));
+            rig.put(&format!("{i:02}/cover.png"), &png(RED));
+        }
+        rig.slow.store(15, Ordering::SeqCst);
+        rig.add();
+        // Danh sách đã đủ bài trước khi có bìa.
+        let s = rig.wait(|s| s.covers.is_some_and(|(done, _)| done >= 2));
+        assert_eq!((s.library.albums.len(), s.progress.is_none()), (30, true));
+        // Lệnh khác chen vào ngay, rồi phần bìa làm tiếp.
+        let id = s.library.roots[0].id;
+        rig.run(LibraryCmd::Recheck(id));
+        let s = rig.wait(|s| s.covers.is_some());
+        assert!(s.covers.is_some_and(|(_, total)| total < 30));
+        rig.handle().cancel();
+        rig.covers();
+        let made = rig.stored().len();
+        assert!(made < 30, "{made}");
+        // Lần quét sau làm nốt phần còn lại.
+        rig.slow.store(0, Ordering::SeqCst);
+        rig.cover_reads();
+        rig.run_covers(LibraryCmd::Scan);
+        assert_eq!(rig.stored().len(), 30);
+        assert!(rig.cover_reads() <= 2 * (30 - made));
+    }
+
+    /// Đánh dấu file như chưa tải về (Windows cho đặt thuộc tính OFFLINE trên file thường).
+    #[cfg(windows)]
+    fn set_cloud(rig: &Rig, rel: &str, on: bool) {
+        let done = std::process::Command::new("attrib")
+            .arg(if on { "+O" } else { "-O" })
+            .arg(rig.music().join(rel))
+            .status()
+            .expect("chạy attrib");
+        assert!(done.success());
+        assert_eq!(cloud_now(&rig.music().join(rel)), on);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cloud_pictures_are_not_opened_and_do_not_lose_the_cover() {
+        let rig = Rig::new(DriveKind::Local);
+        // Nhạc đã tải, chỉ ảnh bìa chưa tải.
+        rig.put("A/1.mp3", &tagged("x"));
+        rig.put("A/cover.png", &png(RED));
+        rig.put("A/folder.png", &png(GREEN));
+        set_cloud(&rig, "A/cover.png", true);
+        rig.add();
+        let s = rig.covers();
+        // File nhạc và folder.png được mở, cover.png thì không.
+        assert_eq!((cover_color(&rig, &s, "A"), rig.cover_reads()), ('l', 2));
+        // Tải về rồi thì dùng ảnh ưu tiên hơn.
+        set_cloud(&rig, "A/cover.png", false);
+        let s = rig.run_covers(LibraryCmd::Scan);
+        assert_eq!(cover_color(&rig, &s, "A"), 'đ');
+        // Windows giải phóng chỗ: không mở lại, vẫn giữ bìa đã có.
+        set_cloud(&rig, "A/cover.png", true);
+        set_cloud(&rig, "A/1.mp3", true);
+        rig.cover_reads();
+        let s = rig.run_covers(LibraryCmd::Scan);
+        assert_eq!((cover_color(&rig, &s, "A"), rig.cover_reads()), ('đ', 0));
+    }
+
+    #[test]
+    fn turning_tag_reading_off_drops_waiting_covers() {
+        let rig = Rig::new(DriveKind::Local);
+        for i in 0..20 {
+            rig.put(&format!("{i:02}/1.mp3"), &tagged("x"));
+            rig.put(&format!("{i:02}/cover.png"), &png(RED));
+        }
+        rig.slow.store(15, Ordering::SeqCst);
+        rig.add();
+        let s = rig.wait(|s| s.covers.is_some_and(|(done, _)| done >= 1));
+        rig.run(LibraryCmd::SetNoTags(s.library.roots[0].id, true));
+        rig.covers();
+        rig.cover_reads();
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(rig.cover_reads(), 0);
+        assert!(rig.stored().len() < 20);
+    }
+
+    #[test]
+    fn covers_of_removed_albums_are_cleaned_up() {
+        let rig = Rig::new(DriveKind::Local);
+        for d in ["A", "B", "C"] {
+            rig.put(&format!("{d}/1.mp3"), &tagged("x"));
+            rig.put(&format!("{d}/cover.png"), &png(RED));
+        }
+        let id = rig.add().library.roots[0].id;
+        rig.covers();
+        assert_eq!(rig.stored().len(), 3);
+        fs::remove_dir_all(rig.music().join("A")).expect("xoá");
+        rig.run_covers(LibraryCmd::Scan);
+        assert_eq!(rig.stored().len(), 2);
+        // Ổ rút: album chỉ mờ đi, bìa còn nguyên.
+        let away = rig.tmp.path().join("cất");
+        fs::rename(rig.music(), &away).expect("đổi tên");
+        let s = rig.run_covers(LibraryCmd::Scan);
+        assert!(s.library.albums.iter().all(|a| a.gone));
+        assert_eq!(rig.stored().len(), 2);
+        rig.run_covers(LibraryCmd::RemoveRoot(id));
+        assert_eq!(rig.stored().len(), 0);
+        assert!(
+            away.join("B/cover.png").is_file(),
+            "ảnh của người dùng còn nguyên"
+        );
     }
 
     #[test]

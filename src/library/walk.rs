@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::Path;
 
+use super::covers::picture_rank;
 use super::drive::is_cloud_only;
 use super::scan::is_audio;
 
@@ -26,6 +27,8 @@ impl FileMeta {
 #[derive(Debug, Default)]
 pub struct Walked {
     pub files: Vec<FileMeta>,
+    /// Ảnh bìa cạnh nhạc (`cover.jpg`...).
+    pub pictures: Vec<FileMeta>,
     /// Thư mục con không đọc được (đường dẫn tính từ gốc).
     pub unreadable: Vec<String>,
     /// Chính thư mục gốc không đọc được.
@@ -83,8 +86,10 @@ pub fn walk(root: &Path, progress: &dyn Fn(usize) -> bool) -> Option<Walked> {
                 continue;
             };
             let name = entry.file_name();
+            let picture =
+                kind.is_file() && name.to_str().is_some_and(|n| picture_rank(n).is_some());
             let wanted = kind.is_dir() || (kind.is_file() && is_audio(Path::new(&name)));
-            if !wanted {
+            if !wanted && !picture {
                 continue;
             }
             let Some(name) = name.to_str() else {
@@ -101,7 +106,12 @@ pub fn walk(root: &Path, progress: &dyn Fn(usize) -> bool) -> Option<Walked> {
                 continue;
             }
             let (mtime, attributes) = times_and_attributes(&meta);
-            out.files.push(FileMeta {
+            let list = if picture {
+                &mut out.pictures
+            } else {
+                &mut out.files
+            };
+            list.push(FileMeta {
                 rel,
                 size: meta.len(),
                 mtime,
@@ -113,6 +123,28 @@ pub fn walk(root: &Path, progress: &dyn Fn(usize) -> bool) -> Option<Walked> {
         }
     }
     Some(out)
+}
+
+/// Ảnh bìa nằm ngay trong `dir` (tính từ `root`). Không mở file nào.
+pub fn pictures_in(root: &Path, dir: &str) -> Vec<FileMeta> {
+    let entries = fs::read_dir(root.join(dir)).into_iter().flatten().flatten();
+    let meta = |e: fs::DirEntry| {
+        let name = e.file_name().into_string().ok()?;
+        picture_rank(&name)?;
+        let meta = e.metadata().ok().filter(fs::Metadata::is_file)?;
+        let (mtime, attributes) = times_and_attributes(&meta);
+        let rel = match dir {
+            "" => name,
+            _ => format!("{dir}{}{name}", std::path::MAIN_SEPARATOR),
+        };
+        Some(FileMeta {
+            rel,
+            size: meta.len(),
+            mtime,
+            attributes,
+        })
+    };
+    entries.filter_map(meta).collect()
 }
 
 #[cfg(test)]
