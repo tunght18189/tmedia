@@ -23,6 +23,7 @@ enum Confirm {
     RemoveRoot(i64),
     ReadTags(i64),
     RereadAll,
+    RemoveMissing,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -79,6 +80,8 @@ pub struct LibraryView {
     notice: Option<&'static str>,
     folders_open: bool,
     confirm: Option<Confirm>,
+    /// Câu hỏi gỡ bài mà người dùng đã trả lời "Giữ lại".
+    kept: Vec<u64>,
 }
 
 /// "1,2 GB", "35 MB".
@@ -218,6 +221,16 @@ impl LibraryView {
             {
                 self.confirm = Some(Confirm::RereadAll);
             }
+            let gone = lib.missing().len();
+            if gone > 0 {
+                let label = format!("Gỡ các bài không truy cập được ({gone})…");
+                let resp = ui
+                    .add_enabled(s.progress.is_none(), egui::Button::new(label))
+                    .on_disabled_hover_text("Đang quét: chờ xong hoặc bấm Huỷ trước");
+                if resp.clicked() {
+                    self.confirm = Some(Confirm::RemoveMissing);
+                }
+            }
             ui.weak(format!("{} bài", lib.tracks.len()));
             if let Some(p) = &s.progress {
                 ui.spinner();
@@ -238,6 +251,7 @@ impl LibraryView {
             ui.colored_label(WARN, n);
         }
 
+        self.removals(ui, s, actions);
         self.search_bar(ui);
         ui.separator();
         let cx = Cx {
@@ -249,6 +263,33 @@ impl LibraryView {
         self.content(ui, &cx, actions);
         self.folders(ui.ctx(), s, actions);
         self.confirmation(ui.ctx(), lib, actions);
+    }
+
+    /// Lần quét thấy quá nhiều bài biến mất: hỏi trước khi gỡ.
+    fn removals(&mut self, ui: &mut egui::Ui, s: &LibraryState, actions: &mut Vec<UiAction>) {
+        for r in s.removals.iter() {
+            if self.kept.contains(&r.number) {
+                continue;
+            }
+            ui.horizontal_wrapped(|ui| {
+                let n = r.ids.len();
+                let text = format!(
+                    "{}: {n}/{} bài không còn trên đĩa. Gỡ khỏi thư viện?",
+                    r.path.display(),
+                    r.total
+                );
+                ui.colored_label(WARN, text);
+                let idle = s.progress.is_none();
+                let remove = egui::Button::new(format!("Gỡ {n} bài"));
+                if ui.add_enabled(idle, remove).clicked() {
+                    let cmd = LibraryCmd::RemoveMissing(r.ids.clone());
+                    actions.push(UiAction::Library(cmd));
+                }
+                if ui.button("Giữ lại").clicked() {
+                    self.kept.push(r.number);
+                }
+            });
+        }
     }
 
     fn search_bar(&mut self, ui: &mut egui::Ui) {
@@ -639,7 +680,7 @@ impl LibraryView {
         let Some(confirm) = self.confirm else { return };
         let id = match confirm {
             Confirm::RemoveRoot(id) | Confirm::ReadTags(id) => Some(id),
-            Confirm::RereadAll => None,
+            Confirm::RereadAll | Confirm::RemoveMissing => None,
         };
         let root = lib.roots.iter().find(|r| Some(r.id) == id);
         if id.is_some() && root.is_none() {
@@ -647,6 +688,33 @@ impl LibraryView {
             return;
         }
         let (title, text, button, cmd) = match confirm {
+            Confirm::RemoveMissing => {
+                let ids = lib.missing();
+                let mut text = format!(
+                    "Gỡ {} bài khỏi thư viện. File nhạc không bị xoá, nhưng muốn có lại các bài này \
+                     thì phải quét lại.",
+                    ids.len()
+                );
+                for r in &lib.roots {
+                    let gone = lib.tracks.iter().filter(|t| t.missing && t.root == r.id);
+                    let n = gone.count();
+                    if n > 0 {
+                        text.push_str(&format!("\n\n{}: {n} bài", r.path.display()));
+                        if !r.online {
+                            text.push_str(
+                                ". Cả thư mục đang không truy cập được: nếu chỉ là ổ chưa cắm thì \
+                                 cắm lại rồi quét, không cần gỡ.",
+                            );
+                        }
+                    }
+                }
+                (
+                    "Gỡ các bài không truy cập được?",
+                    text,
+                    "Gỡ",
+                    LibraryCmd::RemoveMissing(ids),
+                )
+            }
             Confirm::RereadAll => {
                 let quiet = |id| lib.roots.iter().any(|r| r.id == id && r.no_tags);
                 let ready = |t: &&Track| !t.missing && !t.cloud && !quiet(t.root);
@@ -774,7 +842,7 @@ fn draw_columns(ui: &egui::Ui, rect: Rect, selected: bool, columns: &[(String, f
 mod tests {
     use super::*;
     use crate::library::db::TrackRow;
-    use crate::library::worker::Progress;
+    use crate::library::worker::{Progress, Removal};
     use std::sync::Arc;
 
     fn state(n: usize) -> LibraryState {
@@ -1113,6 +1181,49 @@ mod tests {
         let want = UiAction::Library(LibraryCmd::RereadTags);
         // Nút trong hộp có đúng chữ này; nút trên thanh dài hơn.
         assert_eq!(s.click_exact("Đọc lại"), [want]);
+    }
+
+    #[test]
+    fn removing_missing_asks_with_the_exact_count() {
+        let mut state = tagged();
+        assert!(!screen(state.clone()).has("Gỡ các bài không truy cập được (2)…"));
+        let mut lib = Library::clone(&state.library);
+        lib.tracks[0].missing = true;
+        lib.tracks[2].missing = true;
+        lib.roots[0].online = false;
+        let ids = vec![lib.tracks[0].id, lib.tracks[2].id];
+        state.library = Arc::new(lib);
+        let mut s = screen(state);
+        assert_eq!(s.click("Gỡ các bài không truy cập được (2)…"), []);
+        let texts = s.frame(vec![]).1;
+        let said = |w: &str| texts.iter().any(|(t, _)| t.contains(w));
+        assert!(said("Gỡ 2 bài khỏi thư viện") && said("ổ chưa cắm"));
+        assert_eq!(s.click_exact("Huỷ"), []);
+        s.click("Gỡ các bài không truy cập được (2)…");
+        let want = UiAction::Library(LibraryCmd::RemoveMissing(ids));
+        assert_eq!(s.click_exact("Gỡ"), [want]);
+    }
+
+    #[test]
+    fn large_removal_can_be_accepted_or_put_off() {
+        let ask = |number| Removal {
+            number,
+            root: 1,
+            path: "D:\\Nhạc".into(),
+            ids: vec![1, 2, 3],
+            total: 4,
+        };
+        let mut state = tagged();
+        state.removals = Arc::new(vec![ask(1)]);
+        let mut s = screen(state);
+        assert!(s.has("D:\\Nhạc: 3/4 bài không còn trên đĩa. Gỡ khỏi thư viện?"));
+        let want = UiAction::Library(LibraryCmd::RemoveMissing(vec![1, 2, 3]));
+        assert_eq!(s.click_exact("Gỡ 3 bài"), [want]);
+        assert_eq!(s.click_exact("Giữ lại"), []);
+        assert!(!s.has("Gỡ 3 bài"));
+        // Lần quét sau vẫn thấy vậy thì hỏi lại.
+        s.state.removals = Arc::new(vec![ask(2)]);
+        assert!(s.has("Gỡ 3 bài"));
     }
 
     #[test]

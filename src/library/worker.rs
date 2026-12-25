@@ -22,6 +22,8 @@ use crate::settings::LibraryFolder;
 const BATCH: usize = 200;
 /// Đang quét thì cập nhật giao diện thưa nhất chừng này.
 const PUBLISH_EVERY: Duration = Duration::from_secs(2);
+/// Một lần quét sẽ gỡ quá chừng này bài VÀ quá nửa thư mục gốc thì phải hỏi.
+const ASK_ABOVE: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LibraryCmd {
@@ -33,6 +35,8 @@ pub enum LibraryCmd {
     Scan,
     /// Quét rồi đọc lại thẻ của mọi bài, trừ thư mục "Không đọc thẻ" và file chưa tải về.
     RereadTags,
+    /// Gỡ đích danh các bài người dùng đã đồng ý gỡ. Bài nào nay lại có file thì giữ.
+    RemoveMissing(Vec<i64>),
     /// Đọc thẻ mọi bài chưa đọc của một thư mục album, do người dùng bấm. Có thể tải file về.
     ReadAlbum {
         root: i64,
@@ -49,6 +53,18 @@ pub struct Progress {
     pub current: String,
 }
 
+/// Lần quét thấy quá nhiều bài biến mất: chờ người dùng quyết.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Removal {
+    /// Mỗi lần hỏi một số khác nhau.
+    pub number: u64,
+    pub root: i64,
+    pub path: PathBuf,
+    pub ids: Vec<i64>,
+    /// Tổng số bài của thư mục gốc trước lần quét.
+    pub total: usize,
+}
+
 /// Những gì giao diện cần; chép rẻ vì phần lớn nằm sau `Arc`.
 #[derive(Clone, Debug, Default)]
 pub struct LibraryState {
@@ -61,6 +77,7 @@ pub struct LibraryState {
     pub version: u64,
     pub progress: Option<Progress>,
     pub notices: Arc<Vec<String>>,
+    pub removals: Arc<Vec<Removal>>,
     /// Số lệnh đã làm xong (kể cả bị huỷ).
     pub finished: u64,
 }
@@ -165,6 +182,23 @@ fn cloud_now(_: &Path) -> bool {
     is_cloud_only(0)
 }
 
+/// Xử lý một bài không thấy khi duyệt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// File vẫn mở được bằng đường dẫn cũ.
+    Present,
+    /// Chưa chắc: chỉ đánh dấu không truy cập được.
+    Mark,
+    /// Chắc chắn không còn.
+    Remove,
+}
+
+/// `rel` nằm dưới một trong các thư mục `dirs` (`""` là chính thư mục gốc).
+fn under_any(rel: &str, dirs: &HashSet<&str>) -> bool {
+    let ends = rel.match_indices(std::path::MAIN_SEPARATOR).map(|(i, _)| i);
+    dirs.contains("") || ends.into_iter().any(|i| dirs.contains(&rel[..i]))
+}
+
 struct Worker {
     path: PathBuf,
     db: Db,
@@ -173,6 +207,8 @@ struct Worker {
     published: Instant,
     /// Việc tự thêm, làm trước lệnh mới.
     todo: VecDeque<LibraryCmd>,
+    /// Số lần đã hỏi gỡ bài.
+    asked: u64,
 }
 
 impl Worker {
@@ -197,6 +233,7 @@ impl Worker {
             shared,
             published: Instant::now(),
             todo: VecDeque::new(),
+            asked: 0,
         };
         if let Some(kept) = &opened.kept {
             w.notice_recovered(kept);
@@ -341,7 +378,11 @@ impl Worker {
     fn execute(&mut self, cmd: LibraryCmd) -> rusqlite::Result<()> {
         match cmd {
             LibraryCmd::AddRoot(path) => self.add_root(path),
-            LibraryCmd::RemoveRoot(id) => self.db.remove_root(id),
+            LibraryCmd::RemoveRoot(id) => {
+                self.forget_removal(id);
+                self.db.remove_root(id)
+            }
+            LibraryCmd::RemoveMissing(ids) => self.remove_missing(&ids),
             LibraryCmd::SetNoTags(id, on) => {
                 self.db.set_no_tags(id, on)?;
                 self.publish();
@@ -427,6 +468,7 @@ impl Worker {
 
         // Gốc không còn, hoặc còn mà trống trơn: có thể ổ chưa cắm hay chưa đăng nhập. Giữ mọi bài.
         if found.root_error.is_some() || (found.files.is_empty() && !known.is_empty()) {
+            self.forget_removal(root.id);
             self.db.root_offline(root.id)?;
             let why = match &found.root_error {
                 Some(e) => format!("không đọc được ({e})"),
@@ -452,9 +494,15 @@ impl Worker {
             ));
         }
 
-        self.check_drive(&mut root)?;
-
-        self.record_listing(&root, &found, &known)?;
+        let seen: HashSet<&str> = found.files.iter().map(|f| f.rel.as_str()).collect();
+        let gone: Vec<&TrackRow> = known
+            .iter()
+            .filter(|t| !seen.contains(t.rel.as_str()))
+            .collect();
+        let serial = root.serial;
+        self.check_drive(&mut root, gone.is_empty())?;
+        let gone = self.judge_missing(&root, serial, &found, gone, known.len());
+        self.record_listing(&root, &found, &known, gone)?;
         self.publish();
         if !root.no_tags {
             let mut tracks = self.db.tracks(Some(root.id))?;
@@ -471,7 +519,11 @@ impl Worker {
     }
 
     /// Hỏi lại loại ổ: cùng đường dẫn nhưng ổ có thể đã khác. Sửa `root` theo kết quả.
-    fn check_drive(&mut self, root: &mut RootRow) -> rusqlite::Result<()> {
+    ///
+    /// Số sê-ri đã biết không bao giờ bị thay: ổ khác cắm vào cùng ký tự ổ thì các bài của ổ cũ
+    /// chỉ được đánh dấu. Chưa biết số nào thì chỉ nhận khi `all_seen` (mọi bài đang có đều nằm
+    /// trên ổ này), để bài từng thuộc ổ khác (vd. ổ ảo) không bị coi là mất trên ổ này.
+    fn check_drive(&mut self, root: &mut RootRow, all_seen: bool) -> rusqlite::Result<()> {
         let now = (self.access.probe)(&root.path);
         let serial = now.trusted_serial();
         match (now.kind, root.kind) {
@@ -492,24 +544,153 @@ impl Worker {
                 self.db.set_virtual(root.id)?;
                 (root.kind, root.no_tags) = (DriveKind::Virtual, true);
             }
-            // Cùng loại mà khác số sê-ri có thể là một ổ khác: giữ số cũ để còn nhận ra.
-            (new, old) if new != old || (root.serial.is_none() && serial.is_some()) => {
-                self.db.set_drive(root.id, new, serial)?;
-                (root.kind, root.serial) = (new, serial);
+            (kind, _) => {
+                let serial = root.serial.or(serial.filter(|_| all_seen));
+                if (kind, serial) != (root.kind, root.serial) {
+                    self.db.set_drive(root.id, kind, serial)?;
+                    (root.kind, root.serial) = (kind, serial);
+                }
             }
-            _ => {}
         }
         Ok(())
     }
 
-    /// Ghi kết quả duyệt thư mục. Bài không thấy chỉ bị đánh dấu, không bị gỡ.
+    /// Quyết định từng bài không thấy trong lần duyệt này. Chỉ gỡ khi mọi thứ đều chắc chắn;
+    /// còn nghi ngờ gì thì đánh dấu.
+    fn judge_missing(
+        &mut self,
+        root: &RootRow,
+        serial: Option<u32>,
+        found: &Walked,
+        gone: Vec<&TrackRow>,
+        total: usize,
+    ) -> Vec<(i64, Verdict)> {
+        self.forget_removal(root.id);
+        if gone.is_empty() {
+            return Vec::new();
+        }
+        let blocked: HashSet<&str> = found.unreadable.iter().map(String::as_str).collect();
+        let mut out: Vec<(i64, Verdict)> = Vec::with_capacity(gone.len());
+        for t in gone {
+            // Đang huỷ hoặc đóng app: không hỏi đĩa thêm nữa.
+            let verdict = if self.shared.stopping() || under_any(&t.rel, &blocked) {
+                Verdict::Mark
+            } else {
+                match std::fs::symlink_metadata(root.path.join(&t.rel)) {
+                    // Có mà lần duyệt không thấy: thư mục cha nay là junction, hoặc file vừa về.
+                    Ok(_) => Verdict::Present,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Verdict::Remove,
+                    Err(_) => Verdict::Mark,
+                }
+            };
+            out.push((t.id, verdict));
+        }
+        let ids = |v: &[(i64, Verdict)]| -> Vec<i64> {
+            let gone = v.iter().filter(|x| x.1 == Verdict::Remove);
+            gone.map(|x| x.0).collect()
+        };
+        let sure = ids(&out);
+        if sure.is_empty() {
+            return out;
+        }
+        // Hỏi ổ SAU khi đã hỏi từng file: ổ mạng rớt giữa chừng cũng trả "không tìm thấy".
+        let shown = root.path.display();
+        let same_drive = self.is_same_drive(root, serial);
+        let ask = sure.len() > ASK_ABOVE && sure.len() * 2 > total;
+        if same_drive && !ask {
+            self.notice(format!(
+                "{shown}: đã gỡ {} bài không còn trên đĩa khỏi thư viện.",
+                sure.len()
+            ));
+            return out;
+        }
+        for x in &mut out {
+            if x.1 == Verdict::Remove {
+                x.1 = Verdict::Mark;
+            }
+        }
+        if same_drive {
+            self.asked += 1;
+            let removal = Removal {
+                number: self.asked,
+                root: root.id,
+                path: root.path.clone(),
+                ids: sure,
+                total,
+            };
+            Arc::make_mut(&mut self.shared.lock().removals).push(removal);
+        } else if root.kind != DriveKind::Virtual && serial.is_some() {
+            self.notice(format!(
+                "{shown}: không chắc đây vẫn là ổ lúc thêm thư mục, nên {} bài không thấy chỉ được \
+                 đánh dấu, không gỡ.",
+                sure.len()
+            ));
+        }
+        out
+    }
+
+    /// Chắc chắn vẫn là ổ đã ghi nhận, và đang đọc được. Ổ ảo thì không bao giờ chắc.
+    fn is_same_drive(&self, root: &RootRow, serial: Option<u32>) -> bool {
+        if root.kind == DriveKind::Virtual || serial.is_none() || self.shared.stopping() {
+            return false;
+        }
+        let now = (self.access.probe)(&root.path);
+        let sure = now.kind != DriveKind::Virtual && !now.uncertain;
+        sure && now.trusted_serial() == serial && std::fs::read_dir(&root.path).is_ok()
+    }
+
+    fn forget_removal(&self, root: i64) {
+        let mut s = self.shared.lock();
+        if s.removals.iter().any(|r| r.root == root) {
+            Arc::make_mut(&mut s.removals).retain(|r| r.root != root);
+        }
+    }
+
+    /// Người dùng đã đồng ý gỡ `ids`. Chỉ gỡ bài vẫn đang bị đánh dấu và vẫn không có file.
+    fn remove_missing(&mut self, ids: &[i64]) -> rusqlite::Result<()> {
+        let ids: HashSet<i64> = ids.iter().copied().collect();
+        for root in self.db.roots()? {
+            let mut tracks = self.db.tracks(Some(root.id))?;
+            tracks.retain(|t| t.missing && ids.contains(&t.id));
+            if tracks.is_empty() {
+                continue;
+            }
+            self.forget_removal(root.id);
+            // Gốc không tới được thì khỏi hỏi từng file: ổ mạng treo sẽ mất rất lâu.
+            let online = std::fs::read_dir(&root.path).is_ok();
+            let mut changes = Vec::with_capacity(tracks.len());
+            for t in tracks {
+                if self.shared.stopping() {
+                    break;
+                }
+                let back = online && std::fs::symlink_metadata(root.path.join(&t.rel)).is_ok();
+                changes.push(if back {
+                    Change::Flags {
+                        id: t.id,
+                        cloud: t.cloud,
+                        missing: false,
+                    }
+                } else {
+                    Change::Remove(t.id)
+                });
+            }
+            for batch in changes.chunks(BATCH) {
+                self.db.apply(batch, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ghi kết quả duyệt thư mục.
     fn record_listing(
         &mut self,
         root: &RootRow,
         found: &Walked,
         known: &[TrackRow],
+        gone: Vec<(i64, Verdict)>,
     ) -> rusqlite::Result<()> {
         let old: HashMap<&str, &TrackRow> = known.iter().map(|t| (t.rel.as_str(), t)).collect();
+        let by_id: HashMap<i64, &TrackRow> = known.iter().map(|t| (t.id, t)).collect();
         let mut changes = Vec::new();
         for f in &found.files {
             let cloud = f.cloud_only();
@@ -530,15 +711,20 @@ impl Worker {
                 }),
             }
         }
-        let seen: HashSet<&str> = found.files.iter().map(|f| f.rel.as_str()).collect();
-        let gone = known
-            .iter()
-            .filter(|t| !t.missing && !seen.contains(t.rel.as_str()));
-        changes.extend(gone.map(|t| Change::Flags {
-            id: t.id,
-            cloud: t.cloud,
-            missing: true,
-        }));
+        for (id, verdict) in gone {
+            let missing = verdict != Verdict::Present;
+            if verdict == Verdict::Remove {
+                changes.push(Change::Remove(id));
+            } else if let Some(t) = by_id.get(&id)
+                && t.missing != missing
+            {
+                changes.push(Change::Flags {
+                    id,
+                    cloud: t.cloud,
+                    missing,
+                });
+            }
+        }
         let now = now_secs() as i64;
         for batch in changes.chunks(BATCH) {
             self.db.apply(batch, now)?;
@@ -907,34 +1093,188 @@ mod tests {
         assert_eq!((rig.opens(), titles(&s)[1]), (0, "Bài 1"));
     }
 
-    #[test]
-    fn missing_files_are_marked_never_removed() {
-        let rig = Rig::new(DriveKind::Local);
-        let a = rig.put("A/1.mp3", &tagged("Một"));
-        rig.put("B/2.mp3", &tagged("Hai"));
-        rig.add();
-        rig.opens();
-        fs::remove_file(&a).expect("xoá");
-        let s = rig.run(LibraryCmd::Scan);
-        assert!(track(&s, "1.mp3").missing && !track(&s, "2.mp3").missing);
+    fn names(s: &LibraryState) -> Vec<(String, bool)> {
+        let name = |t: &Track| {
+            let n = t.path.file_stem().expect("tên");
+            (n.to_string_lossy().into_owned(), t.missing)
+        };
+        s.library.tracks.iter().map(name).collect()
+    }
+    fn marked(all: &[(&str, bool)]) -> Vec<(String, bool)> {
+        all.iter().map(|(n, m)| (n.to_string(), *m)).collect()
+    }
 
-        // Gốc trống trơn, rồi gốc biến mất.
-        fs::remove_file(rig.music().join("B/2.mp3")).expect("xoá");
+    #[test]
+    fn deleted_and_renamed_files_leave_when_certain() {
+        for kind in [DriveKind::Local, DriveKind::Network] {
+            let rig = Rig::new(kind);
+            let a = rig.put("A/1.mp3", &tagged("Một"));
+            rig.put("A/2.mp3", &tagged("Hai"));
+            rig.put("B/3.mp3", &tagged("Ba"));
+            rig.put("C/4.mp3", &tagged("Bốn"));
+            rig.add();
+            fs::remove_file(&a).expect("xoá");
+            // Cả thư mục album biến mất, và một album đổi tên.
+            fs::remove_dir_all(rig.music().join("B")).expect("xoá");
+            fs::rename(rig.music().join("C"), rig.music().join("D")).expect("đổi tên");
+            let s = rig.run(LibraryCmd::Scan);
+            assert_eq!(names(&s), marked(&[("2", false), ("4", false)]));
+            assert!(s.notices[0].contains("đã gỡ 3 bài"), "{:?}", s.notices);
+            assert!(rig.music().join("A/2.mp3").is_file());
+        }
+    }
+
+    #[test]
+    fn missing_or_empty_root_removes_nothing_even_with_one_track() {
+        let rig = Rig::new(DriveKind::Local);
+        let only = rig.put("A/1.mp3", &tagged("Một"));
+        rig.add();
+        fs::remove_file(&only).expect("xoá");
         let empty = rig.run(LibraryCmd::Scan);
         fs::remove_dir_all(rig.music()).expect("xoá");
         let gone = rig.run(LibraryCmd::Scan);
         for s in [&empty, &gone] {
-            assert_eq!(s.library.tracks.len(), 2);
-            assert!(s.library.tracks.iter().all(|t| t.missing));
+            assert_eq!(names(s), marked(&[("1", true)]));
             assert!(!s.library.roots[0].online);
-            assert!(s.notices[0].contains("Giữ nguyên 2 bài"), "{:?}", s.notices);
+            assert!(s.notices[0].contains("Giữ nguyên 1 bài"), "{:?}", s.notices);
+            assert!(s.notices[0].contains("Nhạc"), "kèm đường dẫn");
         }
-
         // Trở lại: hết dấu và thẻ còn nguyên.
-        rig.put("B/2.mp3", &tagged("Hai"));
+        rig.put("A/1.mp3", &tagged("Một"));
         let s = rig.run(LibraryCmd::Scan);
         assert!(s.library.roots[0].online && s.notices.is_empty());
-        assert!(!track(&s, "2.mp3").missing);
+        assert_eq!(names(&s), marked(&[("1", false)]));
+    }
+
+    #[test]
+    fn unknown_or_different_drive_only_marks() {
+        // (loại ổ lúc thêm, loại ổ và "không chắc" lúc quét, số sê-ri lúc quét)
+        for (then, now, uncertain, serial) in [
+            (DriveKind::Virtual, DriveKind::Virtual, false, 1),
+            (DriveKind::Virtual, DriveKind::Local, false, 1),
+            (DriveKind::Local, DriveKind::Virtual, false, 1),
+            (DriveKind::Network, DriveKind::Virtual, true, 1),
+            (DriveKind::Local, DriveKind::Local, false, 2),
+            (DriveKind::Local, DriveKind::Network, false, 2),
+        ] {
+            let rig = Rig::new(then);
+            let a = rig.put("1.mp3", &tagged("Một"));
+            rig.put("2.mp3", &tagged("Hai"));
+            rig.add();
+            fs::remove_file(&a).expect("xoá");
+            rig.set_drive(now, uncertain);
+            rig.serial.store(serial, Ordering::SeqCst);
+            // Quét nhiều lần: lần đầu không được "học" ổ mới rồi gỡ ở lần sau.
+            for i in 0..3 {
+                let s = rig.run(LibraryCmd::Scan);
+                assert_eq!(
+                    names(&s),
+                    marked(&[("1", true), ("2", false)]),
+                    "{then:?} -> {now:?} {serial}, lần {i}"
+                );
+                assert!(s.removals.is_empty());
+            }
+            // Người dùng tự gỡ thì được, kể cả ở ổ ảo.
+            let s = rig.handle().state();
+            let gone = s.library.missing();
+            let s = rig.run(LibraryCmd::RemoveMissing(gone));
+            assert_eq!(names(&s), marked(&[("2", false)]));
+        }
+    }
+
+    #[test]
+    fn unreadable_folder_protects_only_its_own_tracks() {
+        let dirs = HashSet::from(["A", "X\\Y"]);
+        for (rel, want) in [
+            ("A\\1.mp3", true),
+            ("A\\CD1\\1.mp3", true),
+            ("X\\Y\\1.mp3", true),
+            ("X\\1.mp3", false),
+            ("AB\\1.mp3", false),
+            ("1.mp3", false),
+        ] {
+            assert_eq!(under_any(rel, &dirs), want, "{rel}");
+        }
+        assert!(under_any("1.mp3", &HashSet::from([""])));
+    }
+
+    #[test]
+    fn large_removal_asks_first() {
+        let rig = Rig::new(DriveKind::Local);
+        for i in 0..40 {
+            rig.put(&format!("{i:02}.mp3"), &tagged("x"));
+        }
+        rig.add();
+        let delete = |r: std::ops::Range<usize>| {
+            for i in r {
+                fs::remove_file(rig.music().join(format!("{i:02}.mp3"))).expect("xoá");
+            }
+        };
+        // 20 bài: đúng mức, chưa cần hỏi. (Nửa thư mục cũng vậy.)
+        delete(0..20);
+        let s = rig.run(LibraryCmd::Scan);
+        assert_eq!((s.library.tracks.len(), s.removals.len()), (20, 0));
+
+        for i in 40..60 {
+            rig.put(&format!("{i:02}.mp3"), &tagged("x"));
+        }
+        assert_eq!(rig.run(LibraryCmd::Scan).library.tracks.len(), 40);
+        delete(20..41);
+        let s = rig.run(LibraryCmd::Scan);
+        assert_eq!((s.library.tracks.len(), s.removals.len()), (40, 1));
+        let ask = s.removals[0].clone();
+        assert_eq!((ask.ids.len(), ask.total), (21, 40));
+        assert_eq!(s.library.missing().len(), 21);
+
+        // Quét lại thì hỏi lại, không cộng dồn câu hỏi và không tự gỡ.
+        let s = rig.run(LibraryCmd::Scan);
+        assert_eq!((s.library.tracks.len(), s.removals.len()), (40, 1));
+        assert_ne!(s.removals[0].number, ask.number);
+
+        // Đồng ý: file vừa trở lại thì giữ.
+        rig.put("20.mp3", &tagged("x"));
+        let s = rig.run(LibraryCmd::RemoveMissing(ask.ids));
+        assert_eq!((s.library.tracks.len(), s.removals.len()), (20, 0));
+        assert!(s.library.missing().is_empty());
+    }
+
+    #[test]
+    fn many_tracks_but_under_half_of_the_folder_need_no_question() {
+        let rig = Rig::new(DriveKind::Local);
+        for i in 0..60 {
+            rig.put(&format!("{i:02}.mp3"), &tagged("x"));
+        }
+        rig.add();
+        for i in 0..30 {
+            fs::remove_file(rig.music().join(format!("{i:02}.mp3"))).expect("xoá");
+        }
+        let s = rig.run(LibraryCmd::Scan);
+        assert_eq!((s.library.tracks.len(), s.removals.len()), (30, 0));
+    }
+
+    #[test]
+    fn removing_missing_takes_only_the_given_marked_tracks() {
+        let rig = Rig::new(DriveKind::Virtual);
+        for i in 1..=4 {
+            rig.put(&format!("{i}.mp3"), &tagged("x"));
+        }
+        rig.add();
+        for i in [1, 2] {
+            fs::remove_file(rig.music().join(format!("{i}.mp3"))).expect("xoá");
+        }
+        let s = rig.run(LibraryCmd::Scan);
+        let id = |n: &str| track(&s, n).id;
+        // Bài 3 vẫn còn: có gửi nhầm cũng không bị gỡ. Bài 2 không được chọn thì để yên.
+        let s = rig.run(LibraryCmd::RemoveMissing(vec![id("1.mp3"), id("3.mp3")]));
+        assert_eq!(
+            names(&s),
+            marked(&[("2", true), ("3", false), ("4", false)])
+        );
+        // Gốc không tới được: gỡ được mọi bài đang bị đánh dấu.
+        fs::remove_dir_all(rig.music()).expect("xoá");
+        let s = rig.run(LibraryCmd::Scan);
+        let s = rig.run(LibraryCmd::RemoveMissing(s.library.missing()));
+        assert!(s.library.tracks.is_empty() && s.library.roots.len() == 1);
     }
 
     #[test]

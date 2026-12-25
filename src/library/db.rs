@@ -344,6 +344,10 @@ impl Db {
                     tx.prepare("UPDATE tracks SET cloud = ?2, missing = ?3 WHERE id = ?1")?
                         .execute(params![id, cloud, missing])?;
                 }
+                Change::Remove(id) => {
+                    tx.prepare("DELETE FROM tracks WHERE id = ?1")?
+                        .execute([id])?;
+                }
                 Change::Tags { id, read } => write_tags(&tx, *id, read)?,
                 Change::ReadFailed { id, error } => {
                     tx.prepare("UPDATE tracks SET error = ?2 WHERE id = ?1")?
@@ -375,6 +379,8 @@ pub enum Change {
         file: FileMeta,
         keep: bool,
     },
+    /// Gỡ bài khỏi thư viện. Không đụng tới file nhạc.
+    Remove(i64),
     Flags {
         id: i64,
         cloud: bool,

@@ -178,6 +178,12 @@ impl Library {
         }
     }
 
+    /// ID các bài đang bị đánh dấu không truy cập được.
+    pub fn missing(&self) -> Vec<i64> {
+        let gone = self.tracks.iter().filter(|t| t.missing);
+        gone.map(|t| t.id).collect()
+    }
+
     /// Các bài khớp `query`, theo thứ tự `tracks`.
     pub fn find(&self, query: &Query) -> Vec<usize> {
         let all = self.tracks.iter().enumerate();
