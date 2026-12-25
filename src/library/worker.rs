@@ -15,7 +15,7 @@ use super::drive::{self, BackgroundMode, DriveInfo, DriveKind, is_cloud_only};
 use super::model::Library;
 use super::names::{album_folder, split_rel};
 use super::tags::{self, READER_VERSION, ReadTags};
-use super::walk::{Walked, walk};
+use super::walk::{FileMeta, Walked, walk};
 use crate::settings::LibraryFolder;
 
 /// Số thay đổi ghi trong một transaction.
@@ -33,6 +33,8 @@ pub enum LibraryCmd {
     /// Tắt (false) thì quét lại ngay và đọc thẻ: có thể tải nhiều file về.
     SetNoTags(i64, bool),
     Scan,
+    /// Quét lại một thư mục gốc đang không truy cập được. Nay đã truy cập được thì thôi.
+    Recheck(i64),
     /// App tự quét sau khi mở. Bỏ qua nếu đã quét rồi, và không xoá các báo đang hiện.
     StartupScan,
     /// Quét rồi đọc lại thẻ của mọi bài, trừ thư mục "Không đọc thẻ" và file chưa tải về.
@@ -82,6 +84,8 @@ pub struct LibraryState {
     pub removals: Arc<Vec<Removal>>,
     /// Số lệnh đã làm xong (kể cả bị huỷ).
     pub finished: u64,
+    /// Số lần [`LibraryCmd::Recheck`] đã làm xong.
+    pub rechecks: u64,
 }
 
 type ReadFn = dyn Fn(&Path, bool) -> io::Result<ReadTags> + Send;
@@ -265,6 +269,7 @@ impl Worker {
                 return;
             }
             w.shared.cancel.store(false, Ordering::Relaxed);
+            let recheck = matches!(cmd, LibraryCmd::Recheck(_));
             let result = w.execute(cmd);
             w.shared.lock().progress = None;
             if let Err(e) = result
@@ -273,7 +278,9 @@ impl Worker {
                 return;
             }
             w.publish();
-            w.shared.lock().finished += 1;
+            let mut s = w.shared.lock();
+            s.finished += 1;
+            s.rechecks += u64::from(recheck);
         }
     }
 
@@ -398,6 +405,10 @@ impl Worker {
                     _ => Ok(()),
                 }
             }
+            LibraryCmd::Recheck(id) => {
+                let root = self.db.root(id)?.filter(|r| !r.online);
+                self.scan(root.into_iter().collect(), false)
+            }
             LibraryCmd::StartupScan if self.scanned => Ok(()),
             LibraryCmd::Scan | LibraryCmd::StartupScan | LibraryCmd::RereadTags => {
                 self.scanned = true;
@@ -473,7 +484,7 @@ impl Worker {
         });
         // Huỷ khi chưa duyệt xong: chưa biết gì chắc chắn nên không đổi gì.
         let Some(found) = found else { return Ok(()) };
-        let known = self.db.tracks(Some(root.id))?;
+        let mut known = self.db.tracks(Some(root.id))?;
 
         // Gốc không còn, hoặc còn mà trống trơn: có thể ổ chưa cắm hay chưa đăng nhập. Giữ mọi bài.
         if found.root_error.is_some() || (found.files.is_empty() && !known.is_empty()) {
@@ -503,6 +514,7 @@ impl Worker {
             ));
         }
 
+        self.match_case(&found, &mut known)?;
         let seen: HashSet<&str> = found.files.iter().map(|f| f.rel.as_str()).collect();
         let gone: Vec<&TrackRow> = known
             .iter()
@@ -523,6 +535,74 @@ impl Worker {
         }
         if !self.shared.stopping() && self.db.root(root.id)?.is_some_and(|r| r.online) {
             self.db.root_scanned(root.id, now_secs() as i64)?;
+        }
+        Ok(())
+    }
+
+    /// Tên chỉ đổi chữ hoa/thường là cùng một file: đổi đường dẫn đã lưu, giữ thẻ. Hai dòng đã lỡ
+    /// trỏ vào một file thì gộp lại.
+    fn match_case(&mut self, found: &Walked, known: &mut Vec<TrackRow>) -> rusqlite::Result<()> {
+        let exact: HashMap<&str, usize> = known
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.rel.as_str(), i))
+            .collect();
+        let seen: HashSet<&str> = found.files.iter().map(|f| f.rel.as_str()).collect();
+        let key = |rel: &str| rel.to_lowercase();
+        // `None`: ổ có phân biệt hoa thường và có hai file như vậy, không đoán.
+        let mut by_key: HashMap<String, Option<&FileMeta>> = HashMap::new();
+        for f in &found.files {
+            by_key
+                .entry(key(&f.rel))
+                .and_modify(|v| *v = None)
+                .or_insert(Some(f));
+        }
+        let mut taken: HashSet<&str> = HashSet::new();
+        let (mut remove, mut rename) = (HashSet::new(), HashMap::new());
+        for t in known.iter() {
+            if seen.contains(t.rel.as_str()) {
+                continue;
+            }
+            let Some(Some(f)) = by_key.get(&key(&t.rel)) else {
+                continue;
+            };
+            let Some(&twin) = exact.get(f.rel.as_str()) else {
+                // Hai dòng cũ cùng chỉ một file mới: dòng đầu nhận tên, dòng sau thừa.
+                if taken.insert(&f.rel) {
+                    rename.insert(t.id, f.rel.clone());
+                } else {
+                    remove.insert(t.id);
+                }
+                continue;
+            };
+            // Đã có dòng đúng tên. Giữ dòng nào còn thẻ của đúng nội dung này.
+            let twin = &known[twin];
+            let better = twin.state == TagState::Pending
+                && t.state != TagState::Pending
+                && (t.size, t.mtime) == (f.size, f.mtime);
+            if better && taken.insert(&f.rel) {
+                remove.insert(twin.id);
+                rename.insert(t.id, f.rel.clone());
+            } else {
+                remove.insert(t.id);
+            }
+        }
+        if remove.is_empty() && rename.is_empty() {
+            return Ok(());
+        }
+        let mut changes: Vec<Change> = remove.iter().map(|id| Change::Remove(*id)).collect();
+        let renames = rename.iter().map(|(id, rel)| Change::Rename {
+            id: *id,
+            rel: rel.clone(),
+        });
+        changes.extend(renames);
+        // Một transaction: dừng giữa chừng không được mất dòng nào.
+        self.db.apply(&changes, 0)?;
+        known.retain(|t| !remove.contains(&t.id));
+        for t in known {
+            if let Some(rel) = rename.remove(&t.id) {
+                t.rel = rel;
+            }
         }
         Ok(())
     }
@@ -1131,6 +1211,115 @@ mod tests {
             assert!(s.notices[0].contains("đã gỡ 3 bài"), "{:?}", s.notices);
             assert!(rig.music().join("A/2.mp3").is_file());
         }
+    }
+
+    #[test]
+    fn changing_letter_case_keeps_one_track_and_its_tags() {
+        // Ổ ảo cũng vậy: đây không phải là gỡ bài.
+        for kind in [DriveKind::Local, DriveKind::Virtual] {
+            let rig = Rig::new(kind);
+            rig.put("Ca Khuc/01 a.mp3", &tagged("Một"));
+            rig.put("Ca Khuc/02 b.mp3", &tagged("Hai"));
+            let root = rig.add().library.roots[0].id;
+            rig.run(LibraryCmd::SetNoTags(root, false));
+            let ids: Vec<i64> = rig
+                .handle()
+                .state()
+                .library
+                .tracks
+                .iter()
+                .map(|t| t.id)
+                .collect();
+            rig.opens();
+            let m = rig.music();
+            fs::rename(m.join("Ca Khuc"), m.join("CA KHUC")).expect("đổi tên");
+            fs::rename(m.join("CA KHUC/01 a.mp3"), m.join("CA KHUC/01 A.mp3")).expect("đổi tên");
+            let s = rig.run(LibraryCmd::Scan);
+            assert_eq!((titles(&s), rig.opens()), (vec!["Một", "Hai"], 0));
+            let now: Vec<i64> = s.library.tracks.iter().map(|t| t.id).collect();
+            assert_eq!(now, ids);
+            let paths: Vec<_> = s.library.tracks.iter().map(|t| t.path.clone()).collect();
+            assert_eq!(
+                paths,
+                [m.join("CA KHUC\\01 A.mp3"), m.join("CA KHUC\\02 b.mp3")]
+            );
+            assert!(s.notices.is_empty() && s.library.missing().is_empty());
+
+            // Đổi tên kèm sửa nội dung: vẫn một bài, đọc lại thẻ.
+            fs::rename(m.join("CA KHUC/02 b.mp3"), m.join("CA KHUC/02 B.mp3")).expect("đổi tên");
+            fs::write(m.join("CA KHUC/02 B.mp3"), tagged("Hai mới")).expect("ghi");
+            let s = rig.run(LibraryCmd::Scan);
+            assert_eq!((titles(&s), rig.opens()), (vec!["Một", "Hai mới"], 1));
+        }
+    }
+
+    #[test]
+    fn tracks_already_doubled_by_letter_case_are_merged() {
+        let mut rig = Rig::new(DriveKind::Local);
+        rig.put("A/1.mp3", &tagged("Một"));
+        rig.add();
+        rig.lib = None;
+        // Dữ liệu do bản cũ để lại: dòng cũ có thẻ, dòng mới (tên đúng) chưa đọc.
+        let t = Instant::now();
+        let mut db = loop {
+            match Db::open(&rig.db()) {
+                Ok((db, _)) => break db,
+                Err(e) => assert!(t.elapsed() < Duration::from_secs(5), "{e:?}"),
+            }
+        };
+        let row = db.tracks(None).expect("đọc").remove(0);
+        let add = |rel: &str| Change::Seen {
+            root: row.root_id,
+            file: FileMeta {
+                rel: rel.into(),
+                size: row.size,
+                mtime: row.mtime,
+                attributes: 0,
+            },
+            keep: false,
+        };
+        let rename = Change::Rename {
+            id: row.id,
+            rel: "a\\1.MP3".into(),
+        };
+        db.apply(&[rename, add("A\\1.mp3"), add("A\\1.Mp3")], 0)
+            .expect("ghi");
+        assert_eq!(db.tracks(None).expect("đọc").len(), 3);
+        drop(db);
+        rig.start(vec![]);
+        rig.opens();
+        let s = rig.run(LibraryCmd::Scan);
+        assert_eq!((titles(&s), rig.opens()), (vec!["Một"], 0));
+        assert_eq!(s.library.tracks[0].id, row.id);
+        assert!(s.library.tracks[0].path.ends_with("A\\1.mp3"));
+    }
+
+    #[test]
+    fn recheck_scans_only_the_offline_root() {
+        let rig = Rig::new(DriveKind::Local);
+        rig.put("1.mp3", &tagged("Một"));
+        let id = rig.add().library.roots[0].id;
+        let other = rig.tmp.path().join("Khác");
+        fs::create_dir(&other).expect("mkdir");
+        fs::write(other.join("2.mp3"), tagged("Hai")).expect("ghi");
+        rig.run(LibraryCmd::AddRoot(other.clone()));
+        let away = rig.tmp.path().join("cất");
+        fs::rename(rig.music(), &away).expect("đổi tên");
+        assert!(!rig.run(LibraryCmd::Scan).library.roots[0].online);
+        // Vẫn chưa có: báo, đếm một lần.
+        let s = rig.run(LibraryCmd::Recheck(id));
+        assert_eq!((s.rechecks, s.library.missing().len()), (1, 1));
+        assert!(s.notices[0].contains("Giữ nguyên 1 bài"));
+        // Có lại: chỉ gốc đó được quét.
+        fs::rename(&away, rig.music()).expect("đổi tên");
+        fs::write(other.join("3.mp3"), tagged("Ba")).expect("ghi");
+        let s = rig.run(LibraryCmd::Recheck(id));
+        assert_eq!((s.rechecks, titles(&s)), (2, vec!["Một", "Hai"]));
+        assert!(s.library.missing().is_empty());
+        // Đã truy cập được thì không quét nữa.
+        rig.put("4.mp3", &tagged("Bốn"));
+        let s = rig.run(LibraryCmd::Recheck(id));
+        assert_eq!((s.rechecks, s.library.tracks.len()), (3, 2));
     }
 
     #[test]

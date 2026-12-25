@@ -63,6 +63,7 @@ const TWO_COLUMNS: f32 = 720.0;
 const GROUP_WIDTH: f32 = 230.0;
 
 const GONE: &str = "Không truy cập được file. Kiểm tra ổ đĩa rồi quét lại.";
+const CHECKING: &str = "Đang kiểm tra lại ổ… Khi bài hết mờ thì nhấp đúp lại để phát.";
 const WAIT: &str = "Chưa phát được lúc này: đang tìm thiết bị hoặc đang thử DoP.";
 
 #[derive(Debug, Default)]
@@ -82,6 +83,8 @@ pub struct LibraryView {
     confirm: Option<Confirm>,
     /// Câu hỏi gỡ bài mà người dùng đã trả lời "Giữ lại".
     kept: Vec<u64>,
+    /// Đã nhờ kiểm tra lại một thư mục gốc: `LibraryState::rechecks` lúc đó.
+    rechecking: Option<u64>,
 }
 
 /// "1,2 GB", "35 MB".
@@ -204,6 +207,10 @@ impl LibraryView {
             return;
         }
         let lib = &s.library;
+        if self.rechecking.is_some_and(|n| s.rechecks > n) {
+            self.rechecking = None;
+            self.notice.take_if(|n| *n == CHECKING);
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Thư mục…").clicked() {
                 self.folders_open = true;
@@ -560,7 +567,15 @@ impl LibraryView {
                 // Cú nhấp đầu phải trúng đúng bài này: nhấp đúp để mở album, hay danh sách vừa
                 // xê dịch vì đang quét, thì không được phát nhầm bài nằm dưới con trỏ.
                 if resp.double_clicked() && self.selected == Some(t.id) {
-                    if !cx.can_play {
+                    let mut roots = lib.roots.iter();
+                    if t.missing && roots.any(|r| r.id == t.root && !r.online) {
+                        // Ổ vừa được cắm lại thì quét là hết. Không tự phát khi xong.
+                        self.notice = Some(CHECKING);
+                        if self.rechecking.is_none() {
+                            self.rechecking = Some(cx.state.rechecks);
+                            actions.push(UiAction::Library(LibraryCmd::Recheck(t.root)));
+                        }
+                    } else if !cx.can_play {
                         self.notice = Some(WAIT);
                     } else if let Some((paths, start)) = lib.playable(lib.album_of[i], Some(i)) {
                         actions.push(UiAction::PlayFromLibrary { paths, start });
@@ -1095,6 +1110,32 @@ mod tests {
         };
         assert_eq!(s.double("Biển nhớ"), [want]);
         assert!(!s.has(GONE));
+    }
+
+    #[test]
+    fn double_click_on_an_offline_root_rechecks_it_once_and_never_plays() {
+        let online = tagged();
+        let mut state = online.clone();
+        let mut lib = Library::clone(&state.library);
+        lib.roots[0].online = false;
+        lib.tracks.iter_mut().for_each(|t| t.missing = true);
+        state.library = Arc::new(lib);
+        let mut s = tracks_screen(state);
+        let want = UiAction::Library(LibraryCmd::Recheck(1));
+        assert_eq!(s.double("Hạ trắng"), std::slice::from_ref(&want));
+        assert!(s.has(CHECKING));
+        assert_eq!(s.double("Biển nhớ"), [], "đang kiểm tra thì không gửi thêm");
+        // Vẫn chưa có ổ: hết báo, và lần sau được kiểm tra lại.
+        s.state.rechecks = 1;
+        assert!(!s.has(CHECKING));
+        assert_eq!(s.double("Hạ trắng"), [want]);
+        // Ổ trở lại: không tự phát gì.
+        s.state = LibraryState {
+            rechecks: 2,
+            ..online
+        };
+        assert!(!s.has(CHECKING));
+        assert_eq!(s.frame(vec![]).0, []);
     }
 
     #[test]

@@ -344,6 +344,10 @@ impl Db {
                     tx.prepare("UPDATE tracks SET cloud = ?2, missing = ?3 WHERE id = ?1")?
                         .execute(params![id, cloud, missing])?;
                 }
+                Change::Rename { id, rel } => {
+                    tx.prepare("UPDATE tracks SET rel_path = ?2 WHERE id = ?1")?
+                        .execute(params![id, rel])?;
+                }
                 Change::Remove(id) => {
                     tx.prepare("DELETE FROM tracks WHERE id = ?1")?
                         .execute([id])?;
@@ -378,6 +382,11 @@ pub enum Change {
         root: i64,
         file: FileMeta,
         keep: bool,
+    },
+    /// Cùng một file, tên chỉ khác chữ hoa/thường. Phải đứng trước mọi thay đổi khác của bài.
+    Rename {
+        id: i64,
+        rel: String,
     },
     /// Gỡ bài khỏi thư viện. Không đụng tới file nhạc.
     Remove(i64),

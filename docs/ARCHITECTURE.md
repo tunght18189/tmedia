@@ -34,6 +34,7 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 4), chu
 - Quét: duyệt thư mục, ghi danh sách (bài hiện ngay theo tên file), rồi đọc thẻ bài mới/đổi (kích thước, ngày sửa). Lỗi đọc đĩa thì để lần sau thử lại; file hỏng thì ghi nhận và không đọc lại tới khi file đổi. Gốc mất hoặc trống trơn: đánh dấu cả gốc và báo.
 - Bài vắng mặt (`judge_missing`): chỉ gỡ khi mọi thư mục phía trên đọc trọn, hỏi đích danh file cũng "không tìm thấy", rồi SAU đó hỏi lại ổ vẫn đúng loại và số sê-ri đã lưu. Còn nghi ngờ thì đánh dấu. File không thấy khi duyệt mà vẫn mở được (thư mục cha nay là junction) thì giữ. Trên 20 bài và quá nửa gốc: `LibraryState::removals`, giao diện hỏi. `RemoveMissing` nhận đích danh ID đã hiện trong câu hỏi và kiểm lại từng file.
 - Tự quét khi mở app (`StartupScan`): 2 giây sau khung hình đầu, khi đã có danh sách thiết bị và không có bài nào đang mở. Một lần mỗi lần mở app, ở luồng thư viện mức nền. Dữ liệu đã lưu hiện ngay, không chờ quét.
+- Tên file so không kể hoa thường (`match_case`) TRƯỚC khi xét bài vắng mặt: chỉ khác hoa/thường thì đổi đường dẫn, giữ thẻ; hai dòng trỏ một file thì gộp. Ổ có phân biệt hoa thường và có cả hai file thì không đoán.
 - Số sê-ri đã lưu không bao giờ bị thay, và chỉ học số mới khi mọi bài đều đang nằm trên ổ đó. Nếu không, lần quét sau sẽ tưởng ổ khác là "đúng ổ cũ" rồi gỡ sạch. Đổi hẳn sang ổ mới thì người dùng bấm "Gỡ các bài không truy cập được", hoặc gỡ thư mục rồi thêm lại.
 - File đám mây: cờ `OFFLINE`/`RECALL_ON_*` là chưa tải về, không mở. `REPARSE_POINT` không có nghĩa gì: file OneDrive đã tải vẫn mang cờ này.
 - Ổ ảo: Google Drive không báo file nào chưa tải, nên phải nhận ra cả ổ. `IOCTL_STORAGE_GET_DEVICE_NUMBER` lỗi (pCloud), HOẶC thành công nhưng kiểu thiết bị không phải đĩa (Google Drive trả 8). Ổ mạng phải nói SMB hoặc NFS. Không chắc thì coi là ổ ảo: bật sẵn "Không đọc thẻ", không lưu số sê-ri. Kiểm lại mỗi lần quét.
@@ -60,8 +61,8 @@ Lát 3, mỗi mục một commit:
 - [x] **D. Tự quét khi mở app,** sau khi cửa sổ đã hiện; không làm chậm việc mở app và phát nhạc.
 
 Sửa trước lát 4 (một commit, có test):
-- [ ] **1. Đổi chữ hoa/thường** của file hoặc thư mục là CÙNG một file (Windows không phân biệt): cập nhật đường dẫn, giữ thẻ đã đọc, không tạo bài thứ hai.
-- [ ] **2. Nhấp đúp bài bị đánh dấu do cả thư mục gốc không truy cập được:** báo "Đang kiểm tra lại ổ…" và tự quét lại đúng gốc đó một lần. Không tự phát khi ổ trở lại.
+- [x] **1. Đổi chữ hoa/thường** của file hoặc thư mục là CÙNG một file (Windows không phân biệt): cập nhật đường dẫn, giữ thẻ đã đọc, không tạo bài thứ hai.
+- [x] **2. Nhấp đúp bài bị đánh dấu do cả thư mục gốc không truy cập được:** báo "Đang kiểm tra lại ổ…" và tự quét lại đúng gốc đó một lần. Không tự phát khi ổ trở lại.
 
 Lát 4, ảnh bìa (giới hạn trong kế hoạch: nguồn tối đa 20 MB và 8000 px mỗi cạnh, lưu JPEG 320 px trong `covers/`, UI nạp ở luồng riêng, tối đa 128 texture):
 - [ ] **3.** File chưa tải về và thư mục "Không đọc thẻ": không mở file nào để lấy bìa, kể cả `cover.jpg`. Người dùng bấm "Đọc thẻ album này" thì được lấy bìa của album đó.
