@@ -314,10 +314,13 @@ impl Worker {
 
     fn command(&mut self, cmd: Command) {
         match cmd {
-            Command::Open { paths, autoplay } => {
+            Command::Open {
+                paths,
+                start,
+                autoplay,
+            } => {
                 if !paths.is_empty() {
-                    self.queue.replace(paths);
-                    self.queue.advance(false);
+                    self.queue.replace(paths, start);
                     self.load(Dir::Forward, self.start_state(autoplay));
                 }
             }
@@ -332,6 +335,9 @@ impl Worker {
             Command::Remove(ids) => self.queue.remove(&ids),
             Command::MoveBefore { ids, before } => self.queue.move_before(&ids, before),
             Command::ClearQueue => self.queue.clear(),
+            Command::RestoreQueue => {
+                self.queue.restore();
+            }
             Command::Jump { id, autoplay } => {
                 if self.queue.jump(id) {
                     self.load(Dir::Forward, self.start_state(autoplay));

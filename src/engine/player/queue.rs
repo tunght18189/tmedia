@@ -36,6 +36,8 @@ pub struct QueueSnapshot {
     pub current: Option<ItemId>,
     pub repeat: Repeat,
     pub shuffle: bool,
+    /// Có danh sách trước để khôi phục.
+    pub can_restore: bool,
 }
 
 /// PRNG nhỏ (splitmix64), chỉ để trộn bài.
@@ -84,6 +86,17 @@ impl Cursor {
     }
 }
 
+/// Hàng đợi vừa bị thay, giữ nguyên thứ tự phát và chỗ đang đứng.
+#[derive(Clone, Debug)]
+struct Saved {
+    items: Arc<Vec<QueueItem>>,
+    order: Vec<ItemId>,
+    cursor: Cursor,
+    prev_order: Option<Vec<ItemId>>,
+    next_order: Option<Vec<ItemId>>,
+    shuffle: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Queue {
     items: Arc<Vec<QueueItem>>,
@@ -99,6 +112,8 @@ pub struct Queue {
     version: u64,
     next_id: u64,
     rng: Rng,
+    /// Danh sách bị thay gần nhất, tới khi danh sách hiện tại bị sửa.
+    saved: Option<Box<Saved>>,
 }
 
 fn index_of(order: &[ItemId], id: ItemId) -> Option<usize> {
@@ -118,6 +133,7 @@ impl Queue {
             version: 0,
             next_id: 0,
             rng: Rng::new(seed),
+            saved: None,
         }
     }
 
@@ -149,19 +165,61 @@ impl Queue {
             current: self.current(),
             repeat: self.repeat,
             shuffle: self.shuffle,
+            can_restore: self.saved.is_some(),
         }
     }
 
     // ---------- sửa danh sách ----------
 
-    /// Thay cả danh sách. Chưa chọn bài nào: gọi [`Self::advance`] để tới bài đầu của vòng
-    /// (shuffle thì là bài ngẫu nhiên).
-    pub fn replace(&mut self, paths: Vec<PathBuf>) {
+    /// Thay cả danh sách và đứng ở bài `start`; `None` là bài đầu của vòng (shuffle thì là bài
+    /// ngẫu nhiên). Danh sách cũ, nếu có bài, được giữ để [`Self::restore`].
+    pub fn replace(&mut self, paths: Vec<PathBuf>, start: Option<usize>) {
+        let saved = (!self.is_empty()).then(|| {
+            Box::new(Saved {
+                items: self.items.clone(),
+                order: std::mem::take(&mut self.order),
+                cursor: self.cursor,
+                prev_order: self.prev_order.take(),
+                next_order: self.next_order.take(),
+                shuffle: self.shuffle,
+            })
+        });
         self.clear();
         self.append(paths);
+        self.saved = saved;
+        match start.and_then(|i| self.items.get(i)).map(|x| x.id) {
+            Some(id) => self.jump(id),
+            None => self.advance(false),
+        };
+    }
+
+    /// Lấy lại danh sách trước. Bài đang nghe không thuộc danh sách đó nên không còn là bài hiện
+    /// tại; hết nó thì tới bài từng bị ngắt. Trộn và lặp theo chế độ đang bật.
+    pub fn restore(&mut self) -> bool {
+        let Some(saved) = self.saved.take() else {
+            return false;
+        };
+        let mode = self.shuffle;
+        self.items = saved.items;
+        self.order = saved.order;
+        self.cursor = saved.cursor;
+        self.prev_order = saved.prev_order;
+        self.next_order = saved.next_order;
+        self.shuffle = saved.shuffle;
+        if self.repeat != Repeat::All {
+            self.forget_rounds();
+        }
+        // Đổi chế độ khi còn đứng ở bài bị ngắt, để nó vẫn là bài tới đầu tiên.
+        self.set_shuffle(mode);
+        if let Cursor::At(i) = self.cursor {
+            self.cursor = Cursor::Gap(i);
+        }
+        self.version += 1;
+        true
     }
 
     pub fn clear(&mut self) {
+        self.saved = None;
         self.items = Arc::default();
         self.order.clear();
         self.cursor = Cursor::Gap(0);
@@ -171,6 +229,7 @@ impl Queue {
 
     /// Nối vào cuối danh sách. Shuffle thì bài mới vào chỗ ngẫu nhiên trong phần chưa phát.
     pub fn append(&mut self, paths: Vec<PathBuf>) {
+        self.saved = None;
         let items = Arc::make_mut(&mut self.items);
         for path in paths {
             let id = ItemId(self.next_id);
@@ -199,6 +258,7 @@ impl Queue {
 
     /// Xoá các bài. Xoá bài đang phát thì bài kế vẫn là bài từng đứng ngay sau nó.
     pub fn remove(&mut self, ids: &[ItemId]) {
+        self.saved = None;
         let ids: HashSet<ItemId> = ids.iter().copied().collect();
         let (Cursor::At(i) | Cursor::Gap(i)) = self.cursor;
         let before = self.order[..i].iter().filter(|x| ids.contains(x)).count();
@@ -236,6 +296,7 @@ impl Queue {
                 None => return,
             },
         };
+        self.saved = None;
         let current = self.current();
         // Bài đang phát đã bị xoá: giữ chỗ theo bài đứng yên kế tiếp.
         let anchor = self.order[self.cursor.next_index().min(self.order.len())..]
@@ -660,8 +721,7 @@ mod tests {
         let mut q = Queue::new(3);
         q.set_shuffle(true);
         for _ in 0..50 {
-            q.replace(paths(10));
-            q.advance(false);
+            q.replace(paths(10), None);
             firsts.extend(q.current_path());
         }
         assert!(firsts.len() > 3, "luôn bắt đầu bằng cùng một bài");
@@ -778,5 +838,101 @@ mod tests {
                 Cursor::Gap(i) => assert!(i <= q.order.len(), "bước {step}"),
             }
         }
+    }
+
+    fn names(q: &Queue, ids: &[ItemId]) -> Vec<String> {
+        let name = |id: &ItemId| q.path_of(*id).expect("có bài").display().to_string();
+        ids.iter().map(name).collect()
+    }
+
+    #[test]
+    fn replace_can_start_at_any_track_even_when_shuffled() {
+        for shuffle in [false, true] {
+            for start in 0..5 {
+                let mut q = Queue::new(start as u64);
+                q.set_shuffle(shuffle);
+                q.replace(paths(5), Some(start));
+                let all = list(&q);
+                assert_eq!(q.current(), Some(all[start]));
+                let rest = drain(&mut q);
+                if shuffle {
+                    // Đủ mọi bài còn lại, không bài nào hai lần.
+                    assert_eq!(rest.len(), 4);
+                    assert_eq!(sorted([rest, vec![all[start]]].concat()), all);
+                } else {
+                    assert_eq!(rest, all[start + 1..]);
+                }
+            }
+        }
+        let mut q = Queue::new(1);
+        q.replace(paths(3), Some(99));
+        assert_eq!(q.current(), Some(list(&q)[0]), "chỉ số sai thì từ đầu");
+    }
+
+    #[test]
+    fn restore_returns_to_the_interrupted_track() {
+        let (mut q, old) = queue(5);
+        q.jump(old[2]);
+        q.replace(vec!["x".into(), "y".into()], Some(1));
+        assert!(q.snapshot().can_restore);
+        // Chuyển bài, đổi lặp không phải là sửa.
+        q.back();
+        q.set_repeat(Repeat::All);
+        q.set_repeat(Repeat::Off);
+        assert!(q.restore());
+        assert_eq!((list(&q), q.current()), (old.clone(), None));
+        assert_eq!(drain(&mut q), old[2..]);
+        assert!(!q.snapshot().can_restore && !q.restore());
+    }
+
+    #[test]
+    fn restore_follows_the_current_shuffle_mode() {
+        for (before, after) in [(false, true), (true, false), (true, true)] {
+            let (mut q, old) = queue(6);
+            q.set_shuffle(before);
+            q.jump(old[3]);
+            q.advance(false);
+            let interrupted = q.current().expect("có bài");
+            let left = {
+                let mut copy = q.clone();
+                drain(&mut copy)
+            };
+            q.replace(paths(2), None);
+            q.set_shuffle(after);
+            assert!(q.restore());
+            assert_eq!(q.snapshot().shuffle, after);
+            let next = drain(&mut q);
+            assert_eq!(next[0], interrupted);
+            if before == after {
+                assert_eq!(next[1..], left);
+            } else if after {
+                assert_eq!(sorted(next), old, "trộn mới: đủ mọi bài");
+            }
+        }
+    }
+
+    #[test]
+    fn any_edit_forgets_the_previous_list() {
+        let edits: [fn(&mut Queue); 4] = [
+            |q| q.append(vec!["z".into()]),
+            |q| q.remove(&[q.items[0].id]),
+            |q| q.move_before(&[q.items[0].id], None),
+            |q| q.clear(),
+        ];
+        for edit in edits {
+            let (mut q, _) = queue(3);
+            q.replace(paths(2), None);
+            edit(&mut q);
+            assert!(!q.snapshot().can_restore && !q.restore());
+        }
+        // Thay hai lần: chỉ nhớ bản gần nhất. Danh sách trống thì không có gì để nhớ.
+        let mut q = Queue::new(1);
+        q.replace(vec!["a".into()], None);
+        assert!(!q.snapshot().can_restore);
+        q.replace(vec!["b".into()], None);
+        q.replace(vec!["c".into()], None);
+        assert!(q.restore());
+        let ids = list(&q);
+        assert_eq!(names(&q, &ids), ["b"]);
     }
 }

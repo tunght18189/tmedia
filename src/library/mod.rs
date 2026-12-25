@@ -2,6 +2,7 @@
 
 pub mod db;
 pub mod drive;
+pub mod fold;
 pub mod model;
 pub mod names;
 pub mod scan;

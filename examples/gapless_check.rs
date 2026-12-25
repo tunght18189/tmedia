@@ -31,6 +31,7 @@ fn confirm(prompt: &str, word: &str) -> bool {
 fn play(player: &Player, what: &str, files: &[&PathBuf]) -> bool {
     println!("> {what}");
     player.send(Command::Open {
+        start: None,
         paths: files.iter().map(|p| p.to_path_buf()).collect(),
         autoplay: false,
     });

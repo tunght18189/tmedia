@@ -1,6 +1,7 @@
 //! Giao diện egui. Chỉ vẽ và trả về [`UiAction`]; app gửi lệnh vào player sau khi vẽ xong.
 //! Không chứa logic âm thanh, không gọi engine trong lúc vẽ.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -24,6 +25,8 @@ use queue_view::QueueView;
 const KEY_HINT: &str =
     "Space: phát/tạm dừng · Enter: phát bài đang chọn · Delete: xoá khỏi danh sách";
 
+const RESTORE: &str = "Khôi phục danh sách trước";
+
 /// Màu cảnh báo.
 const WARN: egui::Color32 = egui::Color32::from_rgb(230, 160, 60);
 
@@ -42,6 +45,12 @@ pub enum UiAction {
     },
     CancelScan,
     Library(LibraryCmd),
+    /// Thay danh sách phát bằng các bài này; `start`: bài phát trước tiên.
+    PlayFromLibrary {
+        paths: Vec<PathBuf>,
+        start: Option<usize>,
+    },
+    AddFromLibrary(Vec<PathBuf>),
     /// Huỷ lần quét thư viện đang chạy.
     CancelLibrary,
     /// Mở hộp chọn thư mục để thêm vào thư viện.
@@ -269,6 +278,8 @@ pub struct UiView<'a> {
     /// Có hộp thoại của app đang mở: danh sách không nhận phím.
     pub dialog_open: bool,
     pub library: &'a LibraryState,
+    /// Phát được từ thư viện: đã có danh sách thiết bị và không đang thử DoP.
+    pub library_can_play: bool,
 }
 
 /// Màn hình chính.
@@ -376,6 +387,13 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
             {
                 actions.push(UiAction::Player(Command::SetRepeat(next)));
             }
+            if s.queue.can_restore {
+                ui.separator();
+                let hint = "Lấy lại danh sách vừa bị thay. Bài đang nghe vẫn phát nốt.";
+                if ui.button(RESTORE).on_hover_text(hint).clicked() {
+                    actions.push(UiAction::Player(Command::RestoreQueue));
+                }
+            }
         });
         ui.add_space(6.0);
 
@@ -429,7 +447,9 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
 
         if state.tab == Tab::Library {
             ui.separator();
-            state.library.draw(ui, view.library, &mut actions);
+            state
+                .library
+                .draw(ui, view.library, view.library_can_play, &mut actions);
             return;
         }
 
@@ -595,6 +615,7 @@ mod tests {
             std::sync::LazyLock::new(LibraryState::default);
         UiView {
             library: &LIBRARY,
+            library_can_play: true,
             status,
             devices: &[],
             devices_loading: false,
@@ -780,6 +801,31 @@ mod tests {
                 .iter()
                 .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == notice));
             assert!(seen, "{tab:?}");
+        }
+    }
+
+    #[test]
+    fn restore_button_shows_on_every_tab_only_when_possible() {
+        let ctx = egui::Context::default();
+        for (tab, can_restore) in [
+            (Tab::Playing, true),
+            (Tab::Library, true),
+            (Tab::Playing, false),
+            (Tab::Library, false),
+        ] {
+            let mut status = PlayerStatus::default();
+            std::sync::Arc::make_mut(&mut status.queue).can_restore = can_restore;
+            let mut state = UiState::new(0.3);
+            state.tab = tab;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                draw_main(ui, &mut state, &view_of(&status));
+            });
+            out.textures_delta.clear();
+            let seen = out
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == RESTORE));
+            assert_eq!(seen, can_restore, "{tab:?}");
         }
     }
 

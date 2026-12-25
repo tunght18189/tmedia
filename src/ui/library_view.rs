@@ -1,13 +1,16 @@
-//! Thẻ "Thư viện": danh sách phẳng các bài, thư mục gốc, tiến độ quét. Chỉ vẽ và trả lệnh.
+//! Thẻ "Thư viện": xem theo album, nghệ sĩ, thể loại, bài; tìm; thư mục gốc và tiến độ quét.
+//! Chỉ vẽ và trả lệnh, không chạm đĩa.
+
+use std::rc::Rc;
 
 use eframe::egui;
 use egui::{Color32, Rect, Sense, TextWrapMode, pos2, vec2};
 
 use super::{UiAction, WARN};
-use crate::engine::decode::dsd_multiple;
 use crate::engine::player::position::format_time;
 use crate::library::db::{RootRow, TagState};
 use crate::library::drive::DriveKind;
+use crate::library::fold::Query;
 use crate::library::model::{Library, Track, Unread};
 use crate::library::worker::{LibraryCmd, LibraryState};
 
@@ -22,9 +25,58 @@ enum Confirm {
     RereadAll,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum Mode {
+    #[default]
+    Albums,
+    Artists,
+    Genres,
+    Tracks,
+}
+
+/// Kết quả của ô tìm.
+#[derive(Debug)]
+struct Hits {
+    version: u64,
+    search: String,
+    tracks: Vec<usize>,
+    /// Album nào có bài khớp, theo chỉ số album.
+    albums: Vec<bool>,
+}
+
+/// Dữ liệu của một khung hình.
+struct Cx<'a> {
+    state: &'a LibraryState,
+    lib: &'a Library,
+    can_play: bool,
+}
+
+/// Một dòng trong danh sách bài.
+enum Line {
+    Disc(u32),
+    Track(usize),
+}
+
+/// Rộng từ đây thì danh sách nghệ sĩ/thể loại nằm cạnh danh sách album.
+const TWO_COLUMNS: f32 = 720.0;
+const GROUP_WIDTH: f32 = 230.0;
+
+const GONE: &str = "Không truy cập được file. Kiểm tra ổ đĩa rồi quét lại.";
+const WAIT: &str = "Chưa phát được lúc này: đang tìm thiết bị hoặc đang thử DoP.";
+
 #[derive(Debug, Default)]
 pub struct LibraryView {
+    mode: Mode,
+    search: String,
+    hits: Option<Rc<Hits>>,
+    /// Nghệ sĩ hoặc thể loại đang chọn.
+    group: Option<String>,
+    /// ID một bài của album đang xem.
+    open: Option<i64>,
+    /// ID bài đang chọn.
     selected: Option<i64>,
+    /// Vì sao cú nhấp đúp vừa rồi không phát.
+    notice: Option<&'static str>,
     folders_open: bool,
     confirm: Option<Confirm>,
 }
@@ -42,12 +94,10 @@ pub fn format_size(bytes: u64) -> String {
 
 /// "DSD64", "FLAC 96 kHz/24", hoặc đuôi file khi chưa đọc thẻ.
 fn format_name(t: &Track) -> String {
-    if let Some((mult, _)) = t.tags.dsd_rate.and_then(dsd_multiple) {
-        return format!("DSD{mult}");
+    let mut s = t.format();
+    if t.tags.dsd_rate.is_some() {
+        return s;
     }
-    let ext = || t.path.extension().map(|e| e.to_string_lossy().into_owned());
-    let mut s = t.tags.codec.clone().or_else(ext).unwrap_or_default();
-    s = s.to_uppercase();
     if let Some(rate) = t.tags.sample_rate {
         let khz = (f64::from(rate) / 1000.0).to_string().replace('.', ",");
         s.push_str(&format!(" {khz} kHz"));
@@ -76,13 +126,68 @@ fn read_album_label(u: Unread) -> String {
     )
 }
 
+/// Bấm nút, bỏ qua cú thứ hai của một lần nhấp đúp: nhấp đúp vào album mở trang album, và cú thứ
+/// hai rơi vào nút vừa hiện ra dưới con trỏ.
+fn pressed(resp: &egui::Response) -> bool {
+    resp.clicked() && !resp.double_clicked() && !resp.triple_clicked()
+}
+
+fn read_album_button(ui: &mut egui::Ui, cx: &Cx, t: &Track, actions: &mut Vec<UiAction>) {
+    let same = |o: &Track| o.root == t.root && o.folder == t.folder;
+    let unread = cx.lib.unread(same);
+    if unread.count == 0 {
+        return;
+    }
+    let button = egui::Button::new(read_album_label(unread));
+    let resp = ui
+        .add_enabled(cx.state.progress.is_none(), button)
+        .on_disabled_hover_text("Đang quét: chờ xong hoặc bấm Huỷ trước");
+    if pressed(&resp) {
+        actions.push(UiAction::Library(LibraryCmd::ReadAlbum {
+            root: t.root,
+            folder: t.folder.clone(),
+        }));
+    }
+}
+
+/// Danh sách cuộn, chỉ vẽ các dòng đang thấy.
+fn rows(
+    ui: &mut egui::Ui,
+    salt: impl egui::AsIdSalt,
+    count: usize,
+    mut draw: impl FnMut(&mut egui::Ui, usize, Rect, &egui::Response),
+) {
+    ui.scope(|ui| {
+        let height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical()
+            .id_salt(salt)
+            .auto_shrink(false)
+            .show_rows(ui, height, count, |ui, range| {
+                for i in range {
+                    let size = vec2(ui.available_width(), height);
+                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                    draw(ui, i, rect, &resp);
+                }
+            });
+    });
+}
+
 impl LibraryView {
     /// Đang mở hộp thoại: phím tắt của cửa sổ phải nghỉ.
     pub fn is_asking(&self) -> bool {
         self.folders_open || self.confirm.is_some()
     }
 
-    pub fn draw(&mut self, ui: &mut egui::Ui, s: &LibraryState, actions: &mut Vec<UiAction>) {
+    /// `can_play`: đã có danh sách thiết bị và không đang thử DoP.
+    pub fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        s: &LibraryState,
+        can_play: bool,
+        actions: &mut Vec<UiAction>,
+    ) {
         if let Some(why) = &s.disabled {
             ui.colored_label(WARN, format!("Không dùng được thư viện: {why}"));
             ui.label("Mở file và thư mục ở thẻ Đang phát vẫn bình thường.");
@@ -133,42 +238,79 @@ impl LibraryView {
             ui.colored_label(WARN, n);
         }
 
-        self.details(ui, s, actions);
-        self.list(ui, lib);
+        self.search_bar(ui);
+        ui.separator();
+        let cx = Cx {
+            state: s,
+            lib,
+            can_play,
+        };
+        self.details(ui, &cx, actions);
+        self.content(ui, &cx, actions);
         self.folders(ui.ctx(), s, actions);
         self.confirmation(ui.ctx(), lib, actions);
     }
 
-    /// Bài đang chọn: đường dẫn, lỗi, và nút đọc thẻ của album.
-    fn details(&self, ui: &mut egui::Ui, s: &LibraryState, actions: &mut Vec<UiAction>) {
-        let lib = &s.library;
-        let Some(t) = lib.tracks.iter().find(|t| Some(t.id) == self.selected) else {
-            return;
-        };
-        egui::Panel::bottom("bai-dang-chon").show(ui, |ui| {
-            let path = egui::RichText::new(t.path.display().to_string()).weak();
-            ui.add(egui::Label::new(path).truncate());
-            if let Some(e) = &t.error {
-                ui.colored_label(WARN, e);
+    fn search_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Tìm");
+            let edit = egui::TextEdit::singleline(&mut self.search)
+                .hint_text("tên bài, nghệ sĩ, album…")
+                .desired_width(200.0);
+            let mut changed = ui.add(edit).changed();
+            let clear = egui::Button::new("Xoá chữ");
+            if ui.add_enabled(!self.search.is_empty(), clear).clicked() {
+                self.search.clear();
+                changed = true;
             }
-            let unread = lib.unread(|o| o.root == t.root && o.folder == t.folder);
-            if unread.count > 0 {
-                let button = egui::Button::new(read_album_label(unread));
-                let resp = ui
-                    .add_enabled(s.progress.is_none(), button)
-                    .on_disabled_hover_text("Đang quét: chờ xong hoặc bấm Huỷ trước");
-                if resp.clicked() {
-                    actions.push(UiAction::Library(LibraryCmd::ReadAlbum {
-                        root: t.root,
-                        folder: t.folder.clone(),
-                    }));
+            ui.separator();
+            for (mode, label) in [
+                (Mode::Albums, "Album"),
+                (Mode::Artists, "Nghệ sĩ"),
+                (Mode::Genres, "Thể loại"),
+                (Mode::Tracks, "Bài"),
+            ] {
+                if ui.selectable_label(self.mode == mode, label).clicked() {
+                    self.mode = mode;
+                    self.group = None;
+                    changed = true;
                 }
+            }
+            if changed {
+                // Đang xem một album thì quay ra để thấy kết quả.
+                self.open = None;
+                self.selected = None;
+                self.notice = None;
             }
         });
     }
 
-    /// Chỉ vẽ các dòng đang thấy.
-    fn list(&mut self, ui: &mut egui::Ui, lib: &Library) {
+    /// Kết quả lọc theo ô tìm; chỉ tính lại khi thư viện hoặc chữ cần tìm đổi.
+    fn hits(&mut self, s: &LibraryState) -> Rc<Hits> {
+        if let Some(h) = &self.hits
+            && h.version == s.version
+            && h.search == self.search
+        {
+            return h.clone();
+        }
+        let lib = &s.library;
+        let tracks = lib.find(&Query::new(&self.search));
+        let mut albums = vec![false; lib.albums.len()];
+        for &i in &tracks {
+            albums[lib.album_of[i]] = true;
+        }
+        let h = Rc::new(Hits {
+            version: s.version,
+            search: self.search.clone(),
+            tracks,
+            albums,
+        });
+        self.hits = Some(h.clone());
+        h
+    }
+
+    fn content(&mut self, ui: &mut egui::Ui, cx: &Cx, actions: &mut Vec<UiAction>) {
+        let lib = cx.lib;
         if lib.tracks.is_empty() {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
@@ -180,22 +322,248 @@ impl LibraryView {
             });
             return;
         }
-        let row = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
-        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-        ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::vertical()
-            .id_salt("cuon-thu-vien")
-            .auto_shrink(false)
-            .show_rows(ui, row, lib.tracks.len(), |ui, range| {
-                for t in &lib.tracks[range] {
-                    let size = vec2(ui.available_width(), row);
-                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                    if resp.clicked() {
-                        self.selected = Some(t.id);
+        // Nhớ album qua một bài của nó: chỉ số album đổi mỗi khi thư viện đổi.
+        if let Some(id) = self.open {
+            match lib.tracks.iter().position(|t| t.id == id) {
+                Some(i) => return self.album_page(ui, cx, lib.album_of[i], actions),
+                None => self.open = None,
+            }
+        }
+        let hits = self.hits(cx.state);
+        if hits.tracks.is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| ui.weak("Không tìm thấy bài nào."));
+            return;
+        }
+        let shown = |list: &[usize]| -> Vec<usize> {
+            let keep = list.iter().copied().filter(|&a| hits.albums[a]);
+            keep.collect()
+        };
+        let groups = match self.mode {
+            Mode::Tracks => {
+                let line = |&i: &usize| Line::Track(i);
+                return self.track_list(ui, cx, "bai", hits.tracks.iter().map(line), actions);
+            }
+            Mode::Albums => {
+                let all: Vec<usize> = (0..lib.albums.len()).collect();
+                return self.album_list(ui, lib, &shown(&all));
+            }
+            Mode::Artists => &lib.artists,
+            Mode::Genres => &lib.genres,
+        };
+        let groups: Vec<(&str, Vec<usize>)> = groups
+            .iter()
+            .map(|g| (g.name.as_str(), shown(&g.albums)))
+            .filter(|(_, albums)| !albums.is_empty())
+            .collect();
+        let chosen = self.group.as_ref();
+        let chosen = groups.iter().find(|(n, _)| chosen.is_some_and(|c| c == n));
+        if ui.available_width() >= TWO_COLUMNS {
+            egui::Panel::left("nhom-thu-vien")
+                .resizable(false)
+                .exact_size(GROUP_WIDTH)
+                .show(ui, |ui| self.group_list(ui, &groups));
+            match chosen {
+                Some((_, albums)) => self.album_list(ui, lib, albums),
+                None => {
+                    ui.weak("Chọn một mục bên trái để xem album.");
+                }
+            }
+        } else if let Some((name, albums)) = chosen {
+            ui.horizontal(|ui| {
+                if pressed(&ui.button("← Quay lại")) {
+                    self.group = None;
+                }
+                ui.add(egui::Label::new(egui::RichText::new(*name).strong()).truncate());
+            });
+            self.album_list(ui, lib, albums);
+        } else {
+            self.group_list(ui, &groups);
+        }
+    }
+
+    fn group_list(&mut self, ui: &mut egui::Ui, groups: &[(&str, Vec<usize>)]) {
+        rows(
+            ui,
+            ("nhom", self.mode),
+            groups.len(),
+            |ui, i, rect, resp| {
+                let (name, albums) = &groups[i];
+                let on = self.group.as_deref() == Some(*name);
+                if resp.clicked() {
+                    self.group = Some(name.to_string());
+                }
+                let v = ui.visuals();
+                let count = albums.len().to_string();
+                let columns = [
+                    (name.to_string(), 0.82, v.text_color()),
+                    (count, 0.18, faded(v, on)),
+                ];
+                draw_columns(ui, rect, on, &columns);
+            },
+        );
+    }
+
+    fn album_list(&mut self, ui: &mut egui::Ui, lib: &Library, albums: &[usize]) {
+        // Mỗi nghệ sĩ hay thể loại nhớ chỗ cuộn riêng.
+        let salt = ("album", self.mode, self.group.clone());
+        rows(ui, salt, albums.len(), |ui, i, rect, resp| {
+            let a = &lib.albums[albums[i]];
+            if resp.clicked() {
+                self.open = a.tracks.first().map(|&t| lib.tracks[t].id);
+                self.selected = None;
+                self.notice = None;
+            }
+            if resp.hovered() {
+                let fill = ui.visuals().widgets.hovered.weak_bg_fill;
+                ui.painter().rect_filled(rect, 0.0, fill);
+            }
+            let (main, weak) = (ui.visuals().text_color(), ui.visuals().weak_text_color());
+            let year = a.year.map_or(String::new(), |y| y.to_string());
+            let columns = [
+                (a.title.clone(), 0.38, main),
+                (a.artist(), 0.28, main),
+                (year, 0.08, weak),
+                (format!("{} bài", a.tracks.len()), 0.10, weak),
+                (a.formats.join(", "), 0.16, weak),
+            ];
+            draw_columns(ui, rect, false, &columns);
+        });
+    }
+
+    fn album_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        cx: &Cx,
+        index: usize,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let lib = cx.lib;
+        let a = &lib.albums[index];
+        ui.horizontal_wrapped(|ui| {
+            if pressed(&ui.button("← Quay lại")) {
+                self.open = None;
+                self.selected = None;
+                self.notice = None;
+            }
+            let ready = lib.playable(index, None);
+            let on = cx.can_play && ready.is_some();
+            let play = ui.add_enabled(on, egui::Button::new("Phát album"));
+            let add = ui.add_enabled(on, egui::Button::new("Thêm album vào danh sách phát"));
+            let why = if cx.can_play { GONE } else { WAIT };
+            let play = play.on_disabled_hover_text(why);
+            let add = add.on_disabled_hover_text(why);
+            if let Some((paths, start)) = ready {
+                if pressed(&play) {
+                    actions.push(UiAction::PlayFromLibrary { paths, start });
+                } else if pressed(&add) {
+                    actions.push(UiAction::AddFromLibrary(paths));
+                }
+            }
+            if let Some(&t) = a.tracks.first() {
+                read_album_button(ui, cx, &lib.tracks[t], actions);
+            }
+        });
+        let title = egui::RichText::new(&a.title).strong().size(17.0);
+        ui.add(egui::Label::new(title).truncate());
+        let mut about = vec![a.artist()];
+        about.extend(a.year.map(|y| y.to_string()));
+        about.extend(a.genres.iter().cloned());
+        about.push(a.formats.join(", "));
+        about.push(format!("{} bài", a.tracks.len()));
+        let about = egui::RichText::new(about.join(" · ")).weak();
+        ui.add(egui::Label::new(about).truncate());
+
+        let mut lines = Vec::with_capacity(a.tracks.len());
+        let mut disc = None;
+        for &i in &a.tracks {
+            let d = lib.tracks[i].disc_no.unwrap_or(1);
+            if a.multi_disc && disc != Some(d) {
+                disc = Some(d);
+                lines.push(Line::Disc(d));
+            }
+            lines.push(Line::Track(i));
+        }
+        self.track_list(
+            ui,
+            cx,
+            ("trang-album", self.open),
+            lines.into_iter(),
+            actions,
+        );
+    }
+
+    /// Nhấp chọn, nhấp đúp phát cả album chứa bài đó, bắt đầu từ chính nó.
+    fn track_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        cx: &Cx,
+        salt: impl egui::AsIdSalt,
+        lines: impl ExactSizeIterator<Item = Line>,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let lib = cx.lib;
+        let lines: Vec<Line> = lines.collect();
+        rows(ui, salt, lines.len(), |ui, n, rect, resp| {
+            let i = match lines[n] {
+                Line::Track(i) => i,
+                Line::Disc(d) => {
+                    let color = ui.visuals().strong_text_color();
+                    let columns = [(format!("Đĩa {d}"), 1.0, color)];
+                    return draw_columns(ui, rect, false, &columns);
+                }
+            };
+            let t = &lib.tracks[i];
+            if resp.clicked() {
+                self.notice = None;
+                // Cú nhấp đầu phải trúng đúng bài này: nhấp đúp để mở album, hay danh sách vừa
+                // xê dịch vì đang quét, thì không được phát nhầm bài nằm dưới con trỏ.
+                if resp.double_clicked() && self.selected == Some(t.id) {
+                    if !cx.can_play {
+                        self.notice = Some(WAIT);
+                    } else if let Some((paths, start)) = lib.playable(lib.album_of[i], Some(i)) {
+                        actions.push(UiAction::PlayFromLibrary { paths, start });
+                    } else {
+                        self.notice = Some(GONE);
                     }
-                    draw_row(ui, rect, t, self.selected == Some(t.id));
+                }
+                self.selected = Some(t.id);
+            }
+            draw_row(ui, rect, t, self.selected == Some(t.id));
+        });
+    }
+
+    /// Bài đang chọn: đường dẫn, lỗi, và việc làm được với nó.
+    fn details(&mut self, ui: &mut egui::Ui, cx: &Cx, actions: &mut Vec<UiAction>) {
+        let lib = cx.lib;
+        let Some(t) = lib.tracks.iter().find(|t| Some(t.id) == self.selected) else {
+            return;
+        };
+        egui::Panel::bottom("bai-dang-chon").show(ui, |ui| {
+            let path = egui::RichText::new(t.path.display().to_string()).weak();
+            ui.add(egui::Label::new(path).truncate());
+            if let Some(e) = &t.error {
+                ui.colored_label(WARN, e);
+            }
+            if let Some(n) = self.notice {
+                ui.colored_label(WARN, n);
+            }
+            ui.horizontal_wrapped(|ui| {
+                let add = egui::Button::new("Thêm bài này vào danh sách phát");
+                let add = ui
+                    .add_enabled(cx.can_play && !t.missing, add)
+                    .on_disabled_hover_text(if t.missing { GONE } else { WAIT });
+                if pressed(&add) {
+                    actions.push(UiAction::AddFromLibrary(vec![t.path.clone()]));
+                }
+                if self.open.is_none() {
+                    if pressed(&ui.button("Xem album")) {
+                        self.open = Some(t.id);
+                    }
+                    read_album_button(ui, cx, t, actions);
                 }
             });
+        });
     }
 
     fn folders(&mut self, ctx: &egui::Context, s: &LibraryState, actions: &mut Vec<UiAction>) {
@@ -341,15 +709,7 @@ impl LibraryView {
 
 fn draw_row(ui: &egui::Ui, rect: Rect, t: &Track, selected: bool) {
     let visuals = ui.visuals();
-    if selected {
-        let fill = visuals.selection.bg_fill;
-        ui.painter().rect_filled(rect, 0.0, fill);
-    }
-    let weak = if selected {
-        visuals.text_color()
-    } else {
-        visuals.weak_text_color()
-    };
+    let weak = faded(visuals, selected);
     let main = if t.missing {
         weak
     } else {
@@ -367,8 +727,7 @@ fn draw_row(ui: &egui::Ui, rect: Rect, t: &Track, selected: bool) {
     } else {
         weak
     };
-    // Bề rộng theo phần của dòng.
-    let columns: [(String, f32, Color32); 7] = [
+    let columns = [
         (number, 0.06, weak),
         (t.title.clone(), 0.27, main),
         (t.artist.clone(), 0.18, main),
@@ -377,10 +736,28 @@ fn draw_row(ui: &egui::Ui, rect: Rect, t: &Track, selected: bool) {
         (format_name(t), 0.12, weak),
         (state.to_string(), 0.13, state_color),
     ];
+    draw_columns(ui, rect, selected, &columns);
+}
+
+/// Chữ phụ; trên nền chọn thì dùng màu thường cho đủ tương phản.
+fn faded(visuals: &egui::Visuals, selected: bool) -> Color32 {
+    if selected {
+        visuals.text_color()
+    } else {
+        visuals.weak_text_color()
+    }
+}
+
+/// Các cột: chữ, bề rộng theo phần của dòng, màu.
+fn draw_columns(ui: &egui::Ui, rect: Rect, selected: bool, columns: &[(String, f32, Color32)]) {
+    if selected {
+        let fill = ui.visuals().selection.bg_fill;
+        ui.painter().rect_filled(rect, 0.0, fill);
+    }
     let mut x = rect.left() + 6.0;
     let full = rect.width() - 12.0;
     for (text, part, color) in columns {
-        let galley = egui::WidgetText::from(text).into_galley(
+        let galley = egui::WidgetText::from(text.as_str()).into_galley(
             ui,
             Some(TextWrapMode::Truncate),
             (full * part - 8.0).max(0.0),
@@ -388,7 +765,7 @@ fn draw_row(ui: &egui::Ui, rect: Rect, t: &Track, selected: bool) {
         );
         let y = rect.center().y - galley.size().y / 2.0;
         ui.painter()
-            .galley_with_override_text_color(pos2(x, y), galley, color);
+            .galley_with_override_text_color(pos2(x, y), galley, *color);
         x += full * part;
     }
 }
@@ -424,21 +801,26 @@ mod tests {
 
     struct Screen {
         ctx: egui::Context,
+        width: f32,
+        can_play: bool,
+        time: f64,
         view: LibraryView,
         state: LibraryState,
     }
 
     impl Screen {
         fn frame(&mut self, events: Vec<egui::Event>) -> (Vec<UiAction>, Vec<(String, Rect)>) {
-            let size = vec2(900.0, 600.0);
+            let size = vec2(self.width, 600.0);
+            self.time += 0.02;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
                 events,
+                time: Some(self.time),
                 ..Default::default()
             };
             let mut actions = Vec::new();
             let mut out = self.ctx.run_ui(input, |ui| {
-                self.view.draw(ui, &self.state, &mut actions);
+                self.view.draw(ui, &self.state, self.can_play, &mut actions);
             });
             out.textures_delta.clear();
             let texts = out.shapes.iter().filter_map(|s| match &s.shape {
@@ -462,6 +844,21 @@ mod tests {
             let found = texts.iter().rev().find(|(t, _)| is(t));
             let (_, rect) = found.unwrap_or_else(|| panic!("không thấy {label}: {texts:?}"));
             let pos = rect.center();
+            // Cách lần bấm trước đủ lâu để không thành nhấp đúp.
+            self.time += 2.0;
+            self.press(pos)
+        }
+        fn double(&mut self, label: &str) -> Vec<UiAction> {
+            let mut all = self.click_exact(label);
+            let pos = self.ctx.input(|i| i.pointer.latest_pos()).expect("con trỏ");
+            all.extend(self.press(pos));
+            all
+        }
+        fn has(&mut self, label: &str) -> bool {
+            self.frame(vec![]);
+            self.frame(vec![]).1.iter().any(|(t, _)| t == label)
+        }
+        fn press(&mut self, pos: egui::Pos2) -> Vec<UiAction> {
             let button = |pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -477,8 +874,179 @@ mod tests {
     fn screen(state: LibraryState) -> Screen {
         Screen {
             ctx: egui::Context::default(),
+            width: 900.0,
+            can_play: true,
+            time: 0.0,
             view: LibraryView::default(),
             state,
+        }
+    }
+
+    fn tracks_screen(state: LibraryState) -> Screen {
+        let mut s = screen(state);
+        s.view.mode = Mode::Tracks;
+        s
+    }
+
+    /// Hai album hai đĩa/một đĩa, có thẻ.
+    fn tagged() -> LibraryState {
+        let rows = [
+            (
+                "Ca\\CD1\\01.flac",
+                "Diễm xưa",
+                "Ca khúc",
+                "Khánh Ly",
+                "Nhạc Trịnh",
+            ),
+            (
+                "Ca\\CD2\\01.flac",
+                "Hạ trắng",
+                "Ca khúc",
+                "Khánh Ly",
+                "Nhạc Trịnh",
+            ),
+            (
+                "Ca\\CD2\\02.flac",
+                "Biển nhớ",
+                "Ca khúc",
+                "Khánh Ly",
+                "Nhạc Trịnh",
+            ),
+            (
+                "Live\\1.dsf",
+                "So What",
+                "Kind of Blue",
+                "Miles Davis",
+                "Jazz",
+            ),
+        ];
+        let row = |(i, r): (usize, &(&str, &str, &str, &str, &str))| {
+            let mut t = TrackRow {
+                id: i as i64 + 1,
+                root_id: 1,
+                rel: r.0.into(),
+                state: TagState::Read,
+                ..Default::default()
+            };
+            t.tags.title = Some(r.1.into());
+            t.tags.album = Some(r.2.into());
+            t.tags.artists = vec![r.3.into()];
+            t.tags.genres = vec![r.4.into()];
+            t
+        };
+        let root = RootRow {
+            id: 1,
+            path: "D:\\Nhạc".into(),
+            online: true,
+            ..Default::default()
+        };
+        let rows = rows.iter().enumerate().map(row).collect();
+        LibraryState {
+            ready: true,
+            library: Arc::new(Library::build(vec![root], rows)),
+            ..Default::default()
+        }
+    }
+    fn path(rel: &str) -> std::path::PathBuf {
+        std::path::Path::new("D:\\Nhạc").join(rel)
+    }
+    fn ca(start: Option<usize>) -> UiAction {
+        let rels = ["Ca\\CD1\\01.flac", "Ca\\CD2\\01.flac", "Ca\\CD2\\02.flac"];
+        UiAction::PlayFromLibrary {
+            paths: rels.map(path).to_vec(),
+            start,
+        }
+    }
+
+    #[test]
+    fn double_click_plays_the_whole_album_even_in_search_results() {
+        let mut s = tracks_screen(tagged());
+        assert_eq!(s.double("Biển nhớ"), [ca(Some(2))]);
+        s.view.search = "HA TRANG".into();
+        assert!(s.has("Hạ trắng") && !s.has("Biển nhớ"));
+        assert_eq!(s.double("Hạ trắng"), [ca(Some(1))]);
+        s.can_play = false;
+        assert_eq!(s.double("Hạ trắng"), []);
+        assert!(s.has(WAIT));
+    }
+
+    #[test]
+    fn double_click_on_an_album_only_opens_it() {
+        let mut s = screen(tagged());
+        // Dời con trỏ khắp hàng: chỗ nào cũng không được kích hoạt nút hay bài hiện ra bên dưới.
+        s.frame(vec![]);
+        let texts = s.frame(vec![]).1;
+        let row = texts.iter().find(|(t, _)| t == "Ca khúc").expect("album").1;
+        for x in (8..880).step_by(24) {
+            s.view.open = None;
+            s.time += 2.0;
+            s.frame(vec![]);
+            let pos = pos2(x as f32, row.center().y);
+            let mut all = s.press(pos);
+            all.extend(s.press(pos));
+            assert_eq!(all, [], "x = {x}");
+            assert!(s.view.open.is_some(), "x = {x}");
+        }
+    }
+
+    #[test]
+    fn album_page_shows_discs_plays_and_enqueues() {
+        let mut s = screen(tagged());
+        s.click_exact("Ca khúc");
+        assert!(s.has("Đĩa 1") && s.has("Đĩa 2"));
+        assert_eq!(s.click("Phát album"), [ca(None)]);
+        let UiAction::PlayFromLibrary { paths, .. } = ca(None) else {
+            unreachable!()
+        };
+        let add = s.click("Thêm album vào danh sách phát");
+        assert_eq!(add, [UiAction::AddFromLibrary(paths)]);
+        assert_eq!(s.double("Hạ trắng"), [ca(Some(1))]);
+        let add = s.click("Thêm bài này");
+        let one = vec![path("Ca\\CD2\\01.flac")];
+        assert_eq!(add, [UiAction::AddFromLibrary(one)]);
+        s.can_play = false;
+        assert_eq!(s.click("Phát album"), []);
+        s.click("← Quay lại");
+        assert!(s.has("Kind of Blue"));
+    }
+
+    #[test]
+    fn missing_tracks_do_not_play() {
+        let mut state = tagged();
+        let mut lib = Library::clone(&state.library);
+        for t in &mut lib.tracks {
+            t.missing = t.title == "Hạ trắng";
+        }
+        state.library = Arc::new(lib);
+        let mut s = tracks_screen(state);
+        assert_eq!(s.double("Hạ trắng"), []);
+        assert!(s.has(GONE));
+        let want = UiAction::PlayFromLibrary {
+            paths: vec![path("Ca\\CD1\\01.flac"), path("Ca\\CD2\\02.flac")],
+            start: Some(1),
+        };
+        assert_eq!(s.double("Biển nhớ"), [want]);
+        assert!(!s.has(GONE));
+    }
+
+    #[test]
+    fn groups_use_two_columns_only_when_wide() {
+        for (width, mode, name, album) in [
+            (900.0, Mode::Artists, "Miles Davis", "Kind of Blue"),
+            (560.0, Mode::Artists, "Khánh Ly", "Ca khúc"),
+            (560.0, Mode::Genres, "Jazz", "Kind of Blue"),
+        ] {
+            let mut s = screen(tagged());
+            s.width = width;
+            s.view.mode = mode;
+            assert!(!s.has(album));
+            s.click_exact(name);
+            assert!(s.has(album), "{width} {name}");
+            let wide = width >= TWO_COLUMNS;
+            assert_eq!(s.has("← Quay lại"), !wide);
+            // Lọc hết album của nhóm đang chọn thì nhóm cũng biến mất.
+            s.view.search = "khong co gi".into();
+            assert!(!s.has(album) && s.has("Không tìm thấy bài nào."));
         }
     }
 
@@ -491,7 +1059,7 @@ mod tests {
 
     #[test]
     fn draws_only_visible_rows() {
-        let mut s = screen(state(5000));
+        let mut s = tracks_screen(state(5000));
         s.frame(vec![]);
         let rows = s.frame(vec![]).1;
         let rows = rows.iter().filter(|(t, _)| t.ends_with(" x")).count();
@@ -500,7 +1068,7 @@ mod tests {
 
     #[test]
     fn reading_an_album_shows_size_and_needs_a_click() {
-        let mut s = screen(state(12));
+        let mut s = tracks_screen(state(12));
         assert_eq!(s.click("0003 x"), []);
         let want = UiAction::Library(LibraryCmd::ReadAlbum {
             root: 1,

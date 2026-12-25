@@ -1,12 +1,14 @@
 //! Bản chụp thư viện cho giao diện, tính từ dữ kiện trong SQLite. Thuần, không I/O.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use super::db::{RootRow, TagState, TrackRow};
+use super::fold::{Query, fold};
 use super::names::{album_folder, guess_folder, split_rel};
 use super::scan::natural_cmp;
 use super::tags::Tags;
+use crate::engine::decode::dsd_multiple;
 
 /// Một bài để hiện: thẻ trước, thiếu thì suy từ tên file và thư mục.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -27,6 +29,41 @@ pub struct Track {
     pub missing: bool,
     pub error: Option<String>,
     pub tags: Tags,
+    /// Chuỗi đã bỏ dấu để tìm: tên bài, nghệ sĩ, album artist, album, tên file.
+    pub search: String,
+}
+
+/// Tên hiện cho album có nhiều nghệ sĩ mà không có album artist.
+pub const VARIOUS: &str = "Nhiều nghệ sĩ";
+pub const UNKNOWN_ARTIST: &str = "Không rõ nghệ sĩ";
+pub const UNKNOWN_GENRE: &str = "Không rõ thể loại";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Album {
+    pub title: String,
+    /// Không bao giờ rỗng.
+    pub artists: Vec<String>,
+    pub genres: Vec<String>,
+    pub year: Option<u32>,
+    /// "FLAC", "DSD64"...
+    pub formats: Vec<String>,
+    /// Chỉ số trong [`Library::tracks`], theo đĩa rồi số bài.
+    pub tracks: Vec<usize>,
+    /// Có bài mang số đĩa khác nhau.
+    pub multi_disc: bool,
+}
+
+impl Album {
+    pub fn artist(&self) -> String {
+        self.artists.join(", ")
+    }
+}
+
+/// Một nghệ sĩ hoặc thể loại và các album của nó (chỉ số trong [`Library::albums`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Group {
+    pub name: String,
+    pub albums: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -34,6 +71,12 @@ pub struct Library {
     pub roots: Vec<RootRow>,
     /// Theo thư mục gốc, thư mục album, đĩa, số bài, tên file.
     pub tracks: Vec<Track>,
+    /// Theo tên, không phân biệt dấu.
+    pub albums: Vec<Album>,
+    /// Album chứa từng bài, cùng chỉ số với `tracks`.
+    pub album_of: Vec<usize>,
+    pub artists: Vec<Group>,
+    pub genres: Vec<Group>,
 }
 
 /// Các bài chưa đọc thẻ của một album: số bài và tổng dung lượng.
@@ -81,14 +124,20 @@ impl Library {
                 } else {
                     t.tags.artists.join(", ")
                 };
+                let name = split_rel(&t.rel).1;
+                let title = t.tags.title.clone().unwrap_or(guess.title);
+                let album = t.tags.album.clone().unwrap_or_else(|| album.clone());
+                let owner = t.tags.album_artists.join(", ");
+                let search = fold(&[&title, &artist, &owner, &album, name].join("\n"));
                 tracks.push(Track {
+                    search,
                     id: t.id,
                     root: root_id,
                     path: root.path.join(&t.rel),
                     folder: folder.to_string(),
-                    title: t.tags.title.clone().unwrap_or(guess.title),
+                    title,
                     artist,
-                    album: t.tags.album.clone().unwrap_or_else(|| album.clone()),
+                    album,
                     track_no: t.tags.track_no.or(guess.track_no),
                     disc_no: t.tags.disc_no.or(disc),
                     size: t.size,
@@ -109,7 +158,55 @@ impl Library {
                 .then_with(|| no(a).cmp(&no(b)))
                 .then_with(|| natural_cmp(&a.path.to_string_lossy(), &b.path.to_string_lossy()))
         });
-        Self { roots, tracks }
+        let (albums, album_of) = group_albums(&mut tracks);
+        let artists = group_by(&albums, |a| a.artists.clone(), true);
+        let genres = group_by(
+            &albums,
+            |a| match a.genres.is_empty() {
+                true => vec![UNKNOWN_GENRE.into()],
+                false => a.genres.clone(),
+            },
+            false,
+        );
+        Self {
+            roots,
+            tracks,
+            albums,
+            album_of,
+            artists,
+            genres,
+        }
+    }
+
+    /// Các bài khớp `query`, theo thứ tự `tracks`.
+    pub fn find(&self, query: &Query) -> Vec<usize> {
+        let all = self.tracks.iter().enumerate();
+        all.filter(|(_, t)| query.matches(&t.search))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Danh sách gửi player để phát một album, và chỗ bắt đầu nếu nhấp vào bài `clicked` (chỉ số
+    /// trong `tracks`). Bài không truy cập được bị bỏ TRƯỚC khi tính chỗ bắt đầu. `None`: không
+    /// có gì để phát, hoặc chính bài được nhấp không truy cập được.
+    pub fn playable(
+        &self,
+        album: usize,
+        clicked: Option<usize>,
+    ) -> Option<(Vec<PathBuf>, Option<usize>)> {
+        let album = self.albums.get(album)?;
+        let ready: Vec<usize> = album
+            .tracks
+            .iter()
+            .copied()
+            .filter(|&i| !self.tracks[i].missing)
+            .collect();
+        let start = match clicked {
+            Some(c) => Some(ready.iter().position(|&i| i == c)?),
+            None => None,
+        };
+        let paths: Vec<PathBuf> = ready.iter().map(|&i| self.tracks[i].path.clone()).collect();
+        (!paths.is_empty()).then_some((paths, start))
     }
 
     /// Các bài còn truy cập được mà chưa đọc thẻ, thoả `pick`.
@@ -122,6 +219,150 @@ impl Library {
                 count: u.count + 1,
                 bytes: u.bytes.saturating_add(t.size),
             })
+    }
+}
+
+/// Khoá so tên: chỉ bỏ qua hoa thường. Khác dấu là khác tên ("Hà Anh" và "Hạ Anh").
+fn same(name: &str) -> String {
+    name.to_lowercase()
+}
+
+/// Gom bài thành album theo (gốc, thư mục album, tên album, album artist). Album nằm ở hai thư mục
+/// (vd. bản FLAC và bản DSD) là hai album.
+fn group_albums(tracks: &mut [Track]) -> (Vec<Album>, Vec<usize>) {
+    // Trong một thư mục, bài chưa có thẻ đi theo album duy nhất mà các bài khác khai.
+    let mut folders: BTreeMap<(i64, String), Vec<usize>> = BTreeMap::new();
+    for (i, t) in tracks.iter().enumerate() {
+        let key = (t.root, t.folder.clone());
+        folders.entry(key).or_default().push(i);
+    }
+    let mut albums: Vec<Album> = Vec::new();
+    for members in folders.into_values() {
+        let mut names = members.iter().filter_map(|&i| tracks[i].tags.album.clone());
+        if let Some(name) = names.next()
+            && names.all(|n| same(&n) == same(&name))
+        {
+            for &i in &members {
+                tracks[i].album = name.clone();
+            }
+        }
+        let mut titles: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for i in members {
+            titles.entry(same(&tracks[i].album)).or_default().push(i);
+        }
+        for members in titles.into_values() {
+            let owner = |i: &usize| same(&tracks[*i].tags.album_artists.join("\n"));
+            let mut owners: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for i in members {
+                owners.entry(owner(&i)).or_default().push(i);
+            }
+            // Thiếu album artist mà cả album chỉ có một: bài đó cũng thuộc album ấy.
+            if owners.len() == 2
+                && let Some(orphans) = owners.remove("")
+                && let Some(all) = owners.values_mut().next()
+            {
+                all.extend(orphans);
+                all.sort_unstable();
+            }
+            albums.extend(owners.into_values().map(|m| make_album(tracks, m)));
+        }
+    }
+    let key = |a: &Album| {
+        let first = a.tracks.first().copied().unwrap_or(0);
+        (fold(&a.title), fold(&a.artist()), first)
+    };
+    let mut keyed: Vec<_> = albums.into_iter().map(|a| (key(&a), a)).collect();
+    keyed.sort_by(|(a, _), (b, _)| {
+        natural_cmp(&a.0, &b.0)
+            .then_with(|| natural_cmp(&a.1, &b.1))
+            .then(a.2.cmp(&b.2))
+    });
+    let albums: Vec<Album> = keyed.into_iter().map(|(_, a)| a).collect();
+    let mut album_of = vec![0; tracks.len()];
+    for (n, a) in albums.iter().enumerate() {
+        for &i in &a.tracks {
+            album_of[i] = n;
+            // Tên hiện ở danh sách bài cũng phải tìm ra được.
+            let name = fold(&tracks[i].album);
+            if !tracks[i].search.contains(&name) {
+                tracks[i].search.push('\n');
+                tracks[i].search.push_str(&name);
+            }
+        }
+    }
+    (albums, album_of)
+}
+
+/// Các giá trị khác nhau (không kể hoa thường), giữ thứ tự gặp.
+fn distinct<'a>(values: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let new = values.filter(|v| !v.is_empty() && seen.insert(same(v)));
+    new.cloned().collect()
+}
+
+fn make_album(tracks: &[Track], members: Vec<usize>) -> Album {
+    let all = || members.iter().map(|&i| &tracks[i]);
+    let mut artists = distinct(all().flat_map(|t| &t.tags.album_artists));
+    if artists.is_empty() {
+        let singers = distinct(all().map(|t| &t.artist));
+        artists = match singers.len() {
+            _ if all().any(|t| t.tags.compilation) => vec![VARIOUS.into()],
+            0 => vec![UNKNOWN_ARTIST.into()],
+            1 if all().all(|t| !t.tags.artists.is_empty()) => {
+                distinct(all().flat_map(|t| &t.tags.artists))
+            }
+            1 => singers,
+            _ => vec![VARIOUS.into()],
+        };
+    }
+    let formats: Vec<String> = all().map(Track::format).collect();
+    let discs: HashSet<u32> = all().map(|t| t.disc_no.unwrap_or(1)).collect();
+    Album {
+        title: all().next().map_or(String::new(), |t| t.album.clone()),
+        artists,
+        genres: distinct(all().flat_map(|t| &t.tags.genres)),
+        year: all().filter_map(|t| t.tags.year).min(),
+        formats: distinct(formats.iter()),
+        multi_disc: discs.len() > 1,
+        tracks: members,
+    }
+}
+
+/// Gom album theo tên; `by_year`: album trong nhóm xếp theo năm.
+fn group_by(albums: &[Album], names: impl Fn(&Album) -> Vec<String>, by_year: bool) -> Vec<Group> {
+    let mut groups: HashMap<String, Group> = HashMap::new();
+    for (i, a) in albums.iter().enumerate() {
+        for name in names(a) {
+            let g = groups.entry(same(&name)).or_insert_with(|| Group {
+                name,
+                albums: Vec::new(),
+            });
+            if g.albums.last() != Some(&i) {
+                g.albums.push(i);
+            }
+        }
+    }
+    let mut keyed: Vec<_> = groups.into_values().map(|g| (fold(&g.name), g)).collect();
+    keyed.sort_by(|(a, x), (b, y)| natural_cmp(a, b).then_with(|| x.name.cmp(&y.name)));
+    let mut groups: Vec<Group> = keyed.into_iter().map(|(_, g)| g).collect();
+    if by_year {
+        for g in &mut groups {
+            g.albums
+                .sort_by_key(|&i| albums[i].year.unwrap_or(u32::MAX));
+        }
+    }
+    groups
+}
+
+impl Track {
+    /// "FLAC", "DSD64"; chưa đọc thẻ thì theo đuôi file.
+    pub fn format(&self) -> String {
+        if let Some((mult, _)) = self.tags.dsd_rate.and_then(dsd_multiple) {
+            return format!("DSD{mult}");
+        }
+        let ext = || self.path.extension().map(|e| e.to_string_lossy().into());
+        let name: Option<String> = self.tags.codec.clone().or_else(ext);
+        name.unwrap_or_default().to_uppercase()
     }
 }
 
@@ -203,5 +444,158 @@ mod tests {
         };
         assert_eq!(lib.unread(|t| t.folder == "A"), want);
         assert_eq!(lib.unread(|_| true).count, 2);
+    }
+
+    /// (đường dẫn, album, album artist, nghệ sĩ)
+    fn tagged(rows: &[(&str, &str, &str, &str)]) -> Library {
+        let root = RootRow {
+            id: 1,
+            path: PathBuf::from("D:\\Nhạc"),
+            ..Default::default()
+        };
+        let list = |s: &str| -> Vec<String> {
+            let parts = s.split(';').filter(|p| !p.is_empty());
+            parts.map(Into::into).collect()
+        };
+        let row = |(i, r): (usize, &(&str, &str, &str, &str))| {
+            let mut t = TrackRow {
+                id: i as i64,
+                root_id: 1,
+                rel: r.0.into(),
+                state: TagState::Read,
+                ..Default::default()
+            };
+            t.tags.album = (!r.1.is_empty()).then(|| r.1.into());
+            t.tags.album_artists = list(r.2);
+            t.tags.artists = list(r.3);
+            t
+        };
+        Library::build(vec![root], rows.iter().enumerate().map(row).collect())
+    }
+    fn albums(lib: &Library) -> Vec<(String, String, usize)> {
+        let all = lib.albums.iter();
+        all.map(|a| (a.title.clone(), a.artist(), a.tracks.len()))
+            .collect()
+    }
+    fn album(title: &str, artist: &str, n: usize) -> (String, String, usize) {
+        (title.into(), artist.into(), n)
+    }
+
+    #[test]
+    fn discs_join_and_compilations_stay_whole() {
+        let lib = tagged(&[
+            ("Bộ\\CD1\\01.flac", "Ca khúc", "Khánh Ly", "Khánh Ly"),
+            ("Bộ\\CD2\\01.flac", "ca khúc", "Khánh Ly", "Lệ Thu"),
+            ("Bộ\\CD2\\02.flac", "Ca khúc", "", "Lệ Thu"),
+            ("Tuyển\\1.mp3", "Tình ca", "", "A"),
+            ("Tuyển\\2.mp3", "Tình ca", "", "B"),
+            ("Riêng\\1.mp3", "Một mình", "", "P;Q"),
+            ("Riêng\\2.mp3", "Một mình", "", "P;Q"),
+        ]);
+        assert_eq!(
+            albums(&lib),
+            [
+                album("Ca khúc", "Khánh Ly", 3),
+                album("Một mình", "P, Q", 2),
+                album("Tình ca", VARIOUS, 2),
+            ]
+        );
+        assert!(lib.albums[0].multi_disc && !lib.albums[2].multi_disc);
+        // Nghệ sĩ theo album artist: ca sĩ từng bài của tuyển tập không thành mục riêng.
+        let names: Vec<_> = lib.artists.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Khánh Ly", VARIOUS, "P", "Q"]);
+        assert_eq!(lib.genres[0].name, UNKNOWN_GENRE);
+        for (i, &a) in lib.album_of.iter().enumerate() {
+            assert!(lib.albums[a].tracks.contains(&i));
+        }
+    }
+
+    #[test]
+    fn same_title_is_split_by_folder_and_album_artist() {
+        let lib = tagged(&[
+            ("FLAC\\1.flac", "Ca khúc", "Khánh Ly", ""),
+            ("DSD\\1.dsf", "Ca khúc", "Khánh Ly", ""),
+            ("Chung\\1.mp3", "Greatest Hits", "ABBA", ""),
+            ("Chung\\2.mp3", "Greatest Hits", "Queen", ""),
+            ("Chung\\3.mp3", "Greatest Hits", "", "X"),
+        ]);
+        assert_eq!(lib.albums.len(), 5);
+        assert_eq!(lib.albums[0].formats, ["DSF"]);
+        assert_eq!(lib.albums[1].formats, ["FLAC"]);
+        // Một nghệ sĩ gom cả hai bản.
+        let g = lib.artists.iter().find(|g| g.name == "Khánh Ly");
+        assert_eq!(g.map(|g| g.albums.len()), Some(2));
+    }
+
+    #[test]
+    fn albums_and_artists_sort_by_number_and_ignore_marks() {
+        let lib = tagged(&[
+            ("a\\1.mp3", "Tập 10", "", "Ca sĩ 10"),
+            ("b\\1.mp3", "Tập 2", "", "Ca sĩ 2"),
+            ("c\\1.mp3", "Đêm", "", "Ánh"),
+            ("d\\1.mp3", "Em", "", "Bình"),
+        ]);
+        let titles: Vec<_> = lib.albums.iter().map(|a| a.title.as_str()).collect();
+        assert_eq!(titles, ["Đêm", "Em", "Tập 2", "Tập 10"]);
+        let names: Vec<_> = lib.artists.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Ánh", "Bình", "Ca sĩ 2", "Ca sĩ 10"]);
+    }
+
+    #[test]
+    fn untagged_tracks_follow_the_only_album_of_their_folder() {
+        let lib = tagged(&[
+            ("tm\\1.flac", "Ca khúc", "Khánh Ly", "Khánh Ly"),
+            ("tm\\2.flac", "", "", ""),
+        ]);
+        assert_eq!(albums(&lib), [album("Ca khúc", "Khánh Ly", 2)]);
+        assert_eq!(lib.find(&Query::new("ca khuc")).len(), 2);
+        // Hai album khác nhau trong thư mục: không đoán.
+        let lib = tagged(&[
+            ("tm\\1.flac", "A", "", "x"),
+            ("tm\\2.flac", "B", "", "x"),
+            ("tm\\3.flac", "", "", "x"),
+        ]);
+        assert_eq!(lib.albums.len(), 3);
+    }
+
+    #[test]
+    fn unreachable_tracks_are_dropped_before_counting_the_start() {
+        let mut lib = build(&[
+            "A\\01. a.dsf",
+            "A\\02. b.dsf",
+            "A\\03. c.dsf",
+            "A\\04. d.dsf",
+        ]);
+        lib.tracks[0].missing = true;
+        lib.tracks[2].missing = true;
+        let names = |p: Vec<PathBuf>| -> Vec<String> {
+            let name = |p: &PathBuf| split_rel(&p.to_string_lossy()).1.to_string();
+            p.iter().map(name).collect()
+        };
+        let (paths, start) = lib.playable(0, Some(3)).expect("phát được");
+        assert_eq!(names(paths), ["02. b.dsf", "04. d.dsf"]);
+        assert_eq!(start, Some(1));
+        assert_eq!(lib.playable(0, Some(2)), None, "bài được nhấp đã mất");
+        assert_eq!(lib.playable(0, None).map(|p| p.1), Some(None));
+        lib.tracks.iter_mut().for_each(|t| t.missing = true);
+        assert_eq!(lib.playable(0, None), None);
+    }
+
+    #[test]
+    fn search_covers_names_artists_album_and_file() {
+        let lib = tagged(&[
+            (
+                "x\\dem-01.flac",
+                "Đêm thấy ta",
+                "Trịnh Công Sơn",
+                "Khánh Ly",
+            ),
+            ("y\\2.flac", "Khác", "", "Lệ Thu"),
+        ]);
+        for q in ["trinh cong son", "khanh ly", "dem thay", "đem-01", "SƠN ly"] {
+            assert_eq!(lib.find(&Query::new(q)), [0], "{q}");
+        }
+        assert_eq!(lib.find(&Query::new("")).len(), 2);
+        assert_eq!(lib.find(&Query::new("trinh thu")), [] as [usize; 0]);
     }
 }

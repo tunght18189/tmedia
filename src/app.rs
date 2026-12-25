@@ -245,7 +245,12 @@ impl TMediaApp {
         self.device_missing.is_none() && self.dop_test.is_none()
     }
 
-    /// Mọi đường mở file đều qua đây. Mở mới (không phải thêm) thì bỏ các lần quét cũ.
+    /// Chưa biết thiết bị thì chưa gửi bài nào; đang thử DoP thì thiết bị phải trống.
+    fn library_can_play(&self) -> bool {
+        self.devices_ready && self.dop_test.is_none()
+    }
+
+    /// Mọi đường mở file từ đĩa đều qua đây. Mở mới (không phải thêm) thì bỏ các lần quét cũ.
     fn scan(&mut self, inputs: Vec<PathBuf>, add: bool, origin: Origin) {
         self.scan_notice = None;
         if !add {
@@ -275,7 +280,11 @@ impl TMediaApp {
             self.player.send(if add {
                 Command::Enqueue { paths, autoplay }
             } else {
-                Command::Open { paths, autoplay }
+                Command::Open {
+                    paths,
+                    start: None,
+                    autoplay,
+                }
             });
         }
     }
@@ -380,6 +389,25 @@ impl TMediaApp {
             }
             UiAction::PickLibraryFolder => self.pick(true, PickFor::Library),
             UiAction::Library(cmd) => self.library.send(cmd),
+            UiAction::PlayFromLibrary { paths, start } => {
+                if self.library_can_play() {
+                    // Lần mở thư mục đang chờ không được ghi đè lựa chọn mới hơn này.
+                    self.scans.clear();
+                    self.scan_notice = None;
+                    let autoplay = self.autoplay();
+                    self.player.send(Command::Open {
+                        paths,
+                        start,
+                        autoplay,
+                    });
+                }
+            }
+            UiAction::AddFromLibrary(paths) => {
+                if self.library_can_play() {
+                    // Đi cùng đường với các lần thêm khác để giữ đúng thứ tự người dùng bấm.
+                    self.scan(paths, true, Origin::CommandLine);
+                }
+            }
             UiAction::CancelLibrary => self.library.cancel(),
             UiAction::CancelScan => self.scans.clear(),
             UiAction::Jump(id) => self.player.send(Command::Jump {
@@ -498,6 +526,7 @@ impl eframe::App for TMediaApp {
             scan_notice: self.scan_notice.as_deref(),
             dialog_open: self.dop_test.is_some() || self.about.is_some(),
             library: &library,
+            library_can_play: self.library_can_play(),
         };
         let actions = crate::ui::draw_main(ui, &mut self.ui, &view);
         for a in actions {

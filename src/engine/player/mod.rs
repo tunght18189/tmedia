@@ -83,9 +83,11 @@ pub const RESTART_SECS: f64 = 3.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    /// Thay hàng đợi rồi nạp bài đầu (shuffle: một bài ngẫu nhiên).
+    /// Thay hàng đợi rồi nạp bài `start`, kể cả khi shuffle; `None`: bài đầu (shuffle: một bài
+    /// ngẫu nhiên). Hàng đợi cũ lấy lại được bằng [`Command::RestoreQueue`].
     Open {
         paths: Vec<PathBuf>,
+        start: Option<usize>,
         autoplay: bool,
     },
     /// Nối vào cuối hàng đợi. Hàng đợi đang trống và không có bài nào đang phát hay tạm dừng
@@ -102,6 +104,8 @@ pub enum Command {
         before: Option<ItemId>,
     },
     ClearQueue,
+    /// Lấy lại hàng đợi vừa bị thay. Bài đang phát vẫn phát nốt, không đụng tới output.
+    RestoreQueue,
     /// Chọn đích danh một bài.
     Jump {
         id: ItemId,

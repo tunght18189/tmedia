@@ -89,6 +89,7 @@ fn play_file(dev: &DeviceInfo, path: PathBuf, mult: u32) {
     };
     let p = Player::new(Backends::real(), 1.0, Some(dev.id.clone()), config);
     p.send(Command::Open {
+        start: None,
         paths: vec![path],
         autoplay: false,
     });
