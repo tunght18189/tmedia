@@ -307,7 +307,8 @@ fn make_album(tracks: &[Track], members: Vec<usize>) -> Album {
         let singers = distinct(all().map(|t| &t.artist));
         artists = match singers.len() {
             _ if all().any(|t| t.tags.compilation) => vec![VARIOUS.into()],
-            0 => vec![UNKNOWN_ARTIST.into()],
+            // Còn bài chưa rõ ai hát thì không gán ca sĩ của bài khác cho cả album.
+            _ if all().any(|t| t.artist.is_empty()) => vec![UNKNOWN_ARTIST.into()],
             1 if all().all(|t| !t.tags.artists.is_empty()) => {
                 distinct(all().flat_map(|t| &t.tags.artists))
             }
@@ -525,6 +526,64 @@ mod tests {
         // Một nghệ sĩ gom cả hai bản.
         let g = lib.artists.iter().find(|g| g.name == "Khánh Ly");
         assert_eq!(g.map(|g| g.albums.len()), Some(2));
+    }
+
+    /// Thư mục thật của người dùng: 8 file DSF, chỉ bài 1 có thẻ, bài 2-4 đã đọc mà không có thẻ,
+    /// bài 5-8 chưa tải về.
+    #[test]
+    fn half_downloaded_folder_is_one_album_of_unknown_artist() {
+        let root = RootRow {
+            id: 1,
+            path: PathBuf::from("G:\\Nhạc"),
+            ..Default::default()
+        };
+        let rel = |n: i64| format!("Chieu cuoi tuan (DSD-128)\\{n:02}. Bai {n}.dsf");
+        let row = |n: i64| {
+            let mut t = TrackRow {
+                id: n,
+                root_id: 1,
+                rel: rel(n),
+                cloud: n >= 5,
+                state: if n >= 5 {
+                    TagState::Pending
+                } else {
+                    TagState::Read
+                },
+                ..Default::default()
+            };
+            if n == 1 {
+                t.tags.album = Some("Chiều Cuối Tuần".into());
+                t.tags.artists = vec!["Khánh Ly".into()];
+            }
+            t
+        };
+        // Thứ tự trong dữ liệu không được ảnh hưởng thứ tự phát.
+        let lib = Library::build(vec![root.clone()], (1..=8).rev().map(row).collect());
+        assert_eq!(albums(&lib), [album("Chiều Cuối Tuần", UNKNOWN_ARTIST, 8)]);
+        let names: Vec<_> = lib.artists.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, [UNKNOWN_ARTIST]);
+        // Vẫn tìm được theo ca sĩ của đúng bài 1, và mọi bài theo tên album.
+        assert_eq!(lib.find(&Query::new("khanh ly")), [0]);
+        assert_eq!(lib.find(&Query::new("chieu cuoi tuan")).len(), 8);
+
+        let all: Vec<PathBuf> = (1..=8).map(|n| root.path.join(rel(n))).collect();
+        assert_eq!(lib.playable(0, None), Some((all.clone(), None)));
+        assert_eq!(lib.playable(0, Some(5)), Some((all, Some(5))));
+    }
+
+    #[test]
+    fn album_artist_is_inferred_only_when_every_track_has_one() {
+        for (second, want) in [("X", "X"), ("Y", VARIOUS), ("", UNKNOWN_ARTIST)] {
+            let lib = tagged(&[("a\\1.mp3", "A", "", "X"), ("a\\2.mp3", "A", "", second)]);
+            assert_eq!(albums(&lib), [album("A", want, 2)]);
+        }
+        // Đã có hai ca sĩ khác nhau mà còn bài không rõ: vẫn là không rõ.
+        let lib = tagged(&[
+            ("a\\1.mp3", "A", "", "X"),
+            ("a\\2.mp3", "A", "", "Y"),
+            ("a\\3.mp3", "A", "", ""),
+        ]);
+        assert_eq!(albums(&lib), [album("A", UNKNOWN_ARTIST, 3)]);
     }
 
     #[test]
