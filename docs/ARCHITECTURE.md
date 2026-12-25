@@ -40,6 +40,24 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 4), chu
 - Phát từ thư viện: `Library::playable` bỏ bài không truy cập được TRƯỚC rồi mới tính `start`; nhấp đúp luôn phát cả album, kể cả ở kết quả tìm. Cú nhấp đầu phải trúng đúng bài đó: nhấp đúp để mở album không được phát bài hay bấm nút vừa hiện ra dưới con trỏ (`pressed`). App khoá nút khi chưa có danh sách thiết bị hoặc đang thử DoP; "thêm" đi qua `TMediaApp::scan` để giữ thứ tự.
 - Thử trên máy khác: `cargo run --example library_ls -- --drive "H:\"` hoặc `-- "D:\Nhac"` (không mở file nào).
 
+## Giai đoạn 5, yêu cầu còn lại
+Người dùng đã duyệt; đánh dấu [x] khi xong. Lát 1 và 2 đã thử tay đạt.
+
+Lát 3, mỗi mục một commit:
+- [ ] **A. Chủ album khi không bài nào có album artist:** nghệ sĩ ĐẦU TIÊN của mọi bài giống nhau thì dùng người đó ("Dan Nguyen", "Dan Nguyen & Cat Lynh", "Dan Nguyen feat. X" cùng nghệ sĩ đầu tiên). Chỉ để suy ra chủ album: không tách tên ca sĩ của từng bài, không ảnh hưởng tên có sẵn dấu & như "Simon & Garfunkel". Một bài khác nghệ sĩ đầu tiên thì vẫn "Nhiều nghệ sĩ".
+- [ ] **B. Mở bài ở luồng phụ, không mở trong luồng phát:** khi chờ hiện "Đang mở…"; Dừng, Kế, chọn bài khác có tác dụng ngay. Kết quả mở muộn của bài đã bỏ thì bị loại, không được phát. Bài kế đang được mở sẵn thì chờ tiếp lần mở đó, không mở lại. Giữ nguyên gapless, bỏ qua file lỗi, `awaiting_play`, `gain()` và chốt kiểm tra `wire`. Test bằng nguồn giả mở chậm vài giây, cả PCM và DoP.
+- [ ] **C. Bài vắng mặt,** xét từ trên xuống, dòng đầu khớp thì dùng ("thư mục cấp trên" là thư mục gần nhất còn tồn tại, không vượt ra ngoài gốc):
+  1. Gốc không còn, hoặc không còn file nhạc nào trong khi thư viện đang có bài ở đó: không gỡ, đánh dấu cả gốc và báo kèm đường dẫn.
+  2. Gốc không đọc được, có lỗi đọc trên đường đi, hoặc số sê-ri ổ khác/không lấy được: chỉ đánh dấu.
+  3. Thư mục cấp trên đọc trọn vẹn, đúng ổ cũ, không còn mục đó: gỡ khỏi thư viện.
+  4. Một lần quét sẽ gỡ trên 20 bài và quá nửa gốc: không gỡ, hỏi người dùng.
+  - Ổ ảo KHÔNG BAO GIỜ tự gỡ, chỉ đánh dấu. Quét bị huỷ thì không xét.
+  - Nút "Gỡ các bài không truy cập được", hỏi lại và ghi rõ số bài.
+- [ ] **D. Tự quét khi mở app,** sau khi cửa sổ đã hiện; không làm chậm việc mở app và phát nhạc.
+
+Lát 4:
+- [ ] Ảnh bìa: ảnh nhúng, không có thì `cover`/`folder` `.jpg`/`.png`; nguồn tối đa 20 MB và 8000 px mỗi cạnh; lưu JPEG 320 px trong `covers/`; ảnh hỏng coi như không có. Thư mục "Không đọc thẻ" và file chưa tải về: không mở file nào kể cả bìa. UI nạp bìa ở luồng riêng, giữ tối đa 128 texture. Lưới album.
+
 ## Ghi chú khác
 - Ring chở f32 (chính xác với nguồn <= 24 bit và DoP 24 bit); số underrun ở dòng định dạng là tạm thời.
 - Khi TMedia giữ Exclusive, trình duyệt (vd. YouTube) mất tiếng và phải tải lại trang sau khi Dừng: hành vi của trình duyệt, không sửa.
