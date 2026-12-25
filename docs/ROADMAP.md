@@ -10,12 +10,12 @@ Mỗi giai đoạn một nhánh, một phiên Claude Code, và chỉ sang giai �
 | ✅ 2. DSD sang PCM | Đọc .dsf/.dff, lọc hạ mẫu, seek | DSD64 và DSD128 nghe sạch, đúng tốc độ, đúng kênh trái/phải |
 | ✅ 3. Bit-perfect | WASAPI Exclusive, đổi sample rate theo bài, DoP; nút "Thử DoP" phát đoạn ngắn, có cảnh báo vặn nhỏ âm lượng trước | Màn hình DAC báo đúng "DSD64/DSD128"; chạy đúng trên ít nhất 2 DAC khác nhau mà không sửa code, đổi qua lại vẫn nhớ đúng cấu hình từng cái |
 
-Giai đoạn 3 còn chưa thử: DoP với DSD64 và DSD256, DAC thứ hai (mới thử HiBy FC4 với DSD128).
+Giai đoạn 3 còn chưa thử: DoP với DSD256, DAC thứ hai (mới thử HiBy FC4). DoP với DSD64 mới thử bằng file sin tự tạo, chưa thử bằng file nhạc thật.
 
 ## v0.2 - Dùng hằng ngày
 | Giai đoạn | Việc | Xong khi |
 |---|---|---|
-| 4. Hàng đợi | Playing Now, kéo thả file/thư mục, shuffle, repeat, gapless | Album live chuyển bài không hở tiếng |
+| ✅ 4. Hàng đợi | Playing Now, kéo thả file/thư mục, shuffle, repeat, gapless | Album live chuyển bài không hở tiếng |
 | 5. Thư viện | Quét thư mục nền, SQLite, ảnh bìa, xem theo Artist/Album/Genre, tìm kiếm | Quét lại lần hai nhanh; giao diện không đơ khi quét |
 | 6. Playlist | Playlist thường, M3U, nhớ phiên | Mở lại app đúng bài, đúng vị trí |
 
