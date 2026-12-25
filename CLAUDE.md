@@ -60,7 +60,9 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 ## Phát hành
 - Hỏi và chờ đồng ý cho TỪNG lần `git push` và TỪNG bản phát hành.
 - Nâng `version` trong `Cargo.toml`, tạo `.github/release-notes/v<ver>.md` (có bảng "Tải về"). CI tạo tag và release 4 file: exe, Portable.exe, Portable.zip, Setup.exe. `TMedia.pdb` chỉ là artifact riêng, không vào release.
-- `ci.yml` chạy fmt/check/test/clippy mỗi lần push; `build-windows.yml` chỉ chạy trên main và tag.
+- `ci.yml` chạy fmt/check/test/clippy mỗi lần push; `build-windows.yml` tự chạy trên main và tag; chạy tay từ nhánh khác thì chỉ build, không phát hành.
+- Trước khi merge vào main: chạy `gh workflow run build-windows.yml --ref <nhánh>` và chờ xanh (nó chạy test bản release, CI chỉ chạy bản debug).
+- Merge và push main là hai lệnh riêng. Chỉ push sau khi merge thành công và đã xem `git log origin/main..main` đúng những commit dự định.
 
 ## Tiến độ bàn giao hiện tại
 - Đã xong và nghe thử đạt trên HiBy FC4, đã merge vào main: giai đoạn 0 (khung, CI, build Windows), 1 (PCM qua WASAPI Shared), 2 (DSD sang PCM), 3 (Exclusive bit-perfect, DoP, cấu hình theo thiết bị), 4 (hàng đợi, giao diện hàng đợi, quét thư mục, gapless PCM, DoP và DSD sang PCM).
