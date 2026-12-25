@@ -62,6 +62,8 @@ enum Line {
 const TWO_COLUMNS: f32 = 720.0;
 const GROUP_WIDTH: f32 = 230.0;
 
+const NO_TAGS_KEPT: &str = "Một thư mục cũ đang đặt \"Không đọc thẻ\", nên thư mục này cũng sẽ \
+     không đọc thẻ.";
 const GONE: &str = "Không truy cập được file. Kiểm tra ổ đĩa rồi quét lại.";
 const CHECKING: &str = "Đang kiểm tra lại ổ… Khi bài hết mờ thì nhấp đúp lại để phát.";
 const WAIT: &str = "Chưa phát được lúc này: đang tìm thiết bị hoặc đang thử DoP.";
@@ -81,8 +83,10 @@ pub struct LibraryView {
     notice: Option<&'static str>,
     folders_open: bool,
     confirm: Option<Confirm>,
-    /// Câu hỏi gỡ bài mà người dùng đã trả lời "Giữ lại".
+    /// Các câu hỏi (gỡ bài, gộp thư mục) người dùng đã trả lời không.
     kept: Vec<u64>,
+    /// Đang hỏi có gộp thư mục không.
+    merging: bool,
     /// Đã nhờ kiểm tra lại một thư mục gốc: `LibraryState::rechecks` lúc đó.
     rechecking: Option<u64>,
 }
@@ -183,7 +187,7 @@ fn rows(
 impl LibraryView {
     /// Đang mở hộp thoại: phím tắt của cửa sổ phải nghỉ.
     pub fn is_asking(&self) -> bool {
-        self.folders_open || self.confirm.is_some()
+        self.folders_open || self.confirm.is_some() || self.merging
     }
 
     /// `can_play`: đã có danh sách thiết bị và không đang thử DoP.
@@ -270,6 +274,7 @@ impl LibraryView {
         self.content(ui, &cx, actions);
         self.folders(ui.ctx(), s, actions);
         self.confirmation(ui.ctx(), lib, actions);
+        self.merge_question(ui.ctx(), s, actions);
     }
 
     /// Lần quét thấy quá nhiều bài biến mất: hỏi trước khi gỡ.
@@ -296,6 +301,47 @@ impl LibraryView {
                     self.kept.push(r.number);
                 }
             });
+        }
+    }
+
+    /// Thư mục vừa thêm chứa các thư mục đã có.
+    fn merge_question(
+        &mut self,
+        ctx: &egui::Context,
+        s: &LibraryState,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let ask = s.merges.iter().find(|m| !self.kept.contains(&m.number));
+        self.merging = ask.is_some();
+        let Some(m) = ask else { return };
+        let modal = egui::Modal::new(egui::Id::unique("gop-thu-muc")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading("Gộp vào thư mục này?");
+            ui.label(m.path.display().to_string());
+            ui.add_space(4.0);
+            ui.label("Thư viện đã có các thư mục nằm trong đó:");
+            for p in m.inside.iter().take(8) {
+                ui.weak(p.display().to_string());
+            }
+            if m.inside.len() > 8 {
+                ui.weak(format!("… và {} thư mục nữa", m.inside.len() - 8));
+            }
+            ui.label("Gộp thì các bài cũ giữ nguyên thẻ đã đọc và không bị nhân đôi.");
+            if m.no_tags {
+                ui.colored_label(WARN, NO_TAGS_KEPT);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| (ui.button("Gộp").clicked(), ui.button("Không").clicked()))
+                .inner
+        });
+        let (yes, no) = modal.inner;
+        if yes {
+            let cmd = LibraryCmd::MergeRoots(m.path.clone());
+            actions.push(UiAction::Library(cmd));
+        }
+        if yes || no || modal.should_close() {
+            self.kept.push(m.number);
+            self.merging = false;
         }
     }
 
@@ -466,10 +512,18 @@ impl LibraryView {
                 let fill = ui.visuals().widgets.hovered.weak_bg_fill;
                 ui.painter().rect_filled(rect, 0.0, fill);
             }
-            let (main, weak) = (ui.visuals().text_color(), ui.visuals().weak_text_color());
+            resp.clone().on_hover_text(a.folder.display().to_string());
+            let mut weak = ui.visuals().weak_text_color();
+            let mut main = ui.visuals().text_color();
+            if a.gone {
+                (main, weak) = (weak.gamma_multiply(0.7), weak.gamma_multiply(0.7));
+            }
             let year = a.year.map_or(String::new(), |y| y.to_string());
+            // Album trùng tên: nhường một phần cột tên cho chỗ để file.
+            let title = if a.place.is_some() { 0.20 } else { 0.38 };
             let columns = [
-                (a.title.clone(), 0.38, main),
+                (a.title.clone(), title, main),
+                (a.place.clone().unwrap_or_default(), 0.38 - title, weak),
                 (a.artist(), 0.28, main),
                 (year, 0.08, weak),
                 (format!("{} bài", a.tracks.len()), 0.10, weak),
@@ -651,7 +705,7 @@ impl LibraryView {
             })
             .inner
         });
-        if self.confirm.is_none() && (modal.inner || modal.should_close()) {
+        if self.confirm.is_none() && !self.merging && (modal.inner || modal.should_close()) {
             self.folders_open = false;
         }
     }
@@ -857,7 +911,7 @@ fn draw_columns(ui: &egui::Ui, rect: Rect, selected: bool, columns: &[(String, f
 mod tests {
     use super::*;
     use crate::library::db::TrackRow;
-    use crate::library::worker::{Progress, Removal};
+    use crate::library::worker::{Merge, Progress, Removal};
     use std::sync::Arc;
 
     fn state(n: usize) -> LibraryState {
@@ -1136,6 +1190,39 @@ mod tests {
         };
         assert!(!s.has(CHECKING));
         assert_eq!(s.frame(vec![]).0, []);
+    }
+
+    #[test]
+    fn merging_folders_asks_first() {
+        let mut state = tagged();
+        state.merges = Arc::new(vec![Merge {
+            number: 1,
+            path: "D:\\Music".into(),
+            inside: vec!["D:\\Music\\CD01".into(), "D:\\Music\\CD02".into()],
+            no_tags: true,
+        }]);
+        let mut s = screen(state);
+        assert!(s.has("Gộp vào thư mục này?") && s.has("D:\\Music\\CD02"));
+        assert!(s.has(NO_TAGS_KEPT) && s.view.is_asking());
+        let want = UiAction::Library(LibraryCmd::MergeRoots("D:\\Music".into()));
+        assert_eq!(s.click_exact("Gộp"), [want]);
+        assert!(!s.has("Gộp vào thư mục này?") && !s.view.is_asking());
+        // Hỏi lần khác, trả lời không.
+        let mut again = s.state.merges[0].clone();
+        again.number = 2;
+        s.state.merges = Arc::new(vec![again]);
+        assert_eq!(s.click_exact("Không"), []);
+        assert!(!s.has("Gộp vào thư mục này?"));
+    }
+
+    #[test]
+    fn twin_albums_show_their_place_in_the_list() {
+        let mut state = tagged();
+        let mut lib = Library::clone(&state.library);
+        lib.albums[0].place = Some("D:\\…\\DSD".into());
+        state.library = Arc::new(lib);
+        let mut s = screen(state);
+        assert!(s.has("D:\\…\\DSD"));
     }
 
     #[test]

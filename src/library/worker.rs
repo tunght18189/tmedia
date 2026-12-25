@@ -28,6 +28,8 @@ const ASK_ABOVE: usize = 20;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LibraryCmd {
     AddRoot(PathBuf),
+    /// Thêm thư mục này và chuyển các gốc nằm trong nó vào, giữ thẻ đã đọc.
+    MergeRoots(PathBuf),
     /// Chỉ gỡ khỏi thư viện, không đụng tới file nhạc.
     RemoveRoot(i64),
     /// Tắt (false) thì quét lại ngay và đọc thẻ: có thể tải nhiều file về.
@@ -57,6 +59,17 @@ pub struct Progress {
     pub current: String,
 }
 
+/// Thư mục vừa thêm chứa các gốc đã có: chờ người dùng đồng ý gộp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Merge {
+    /// Đánh số chung với [`Removal::number`].
+    pub number: u64,
+    pub path: PathBuf,
+    pub inside: Vec<PathBuf>,
+    /// Gốc mới sẽ bật "Không đọc thẻ" vì một gốc cũ đang bật.
+    pub no_tags: bool,
+}
+
 /// Lần quét thấy quá nhiều bài biến mất: chờ người dùng quyết.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Removal {
@@ -82,6 +95,7 @@ pub struct LibraryState {
     pub progress: Option<Progress>,
     pub notices: Arc<Vec<String>>,
     pub removals: Arc<Vec<Removal>>,
+    pub merges: Arc<Vec<Merge>>,
     /// Số lệnh đã làm xong (kể cả bị huỷ).
     pub finished: u64,
     /// Số lần [`LibraryCmd::Recheck`] đã làm xong.
@@ -176,6 +190,12 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(&b) || b.starts_with(&a)
 }
 
+/// `child` nằm trong `parent` và không phải chính nó.
+fn is_inside(child: &Path, parent: &Path) -> bool {
+    let depth = |p: &Path| p.components().count();
+    depth(child) > depth(parent) && overlaps(child, parent)
+}
+
 /// File đang chỉ có trên mạng, hỏi ngay trước khi mở: có thể đã đổi từ lúc duyệt thư mục.
 #[cfg(windows)]
 fn cloud_now(path: &Path) -> bool {
@@ -213,7 +233,7 @@ struct Worker {
     published: Instant,
     /// Việc tự thêm, làm trước lệnh mới.
     todo: VecDeque<LibraryCmd>,
-    /// Số lần đã hỏi gỡ bài.
+    /// Số câu hỏi đã đặt cho người dùng.
     asked: u64,
     /// Đã quét mọi thư mục từ lúc mở app.
     scanned: bool,
@@ -392,6 +412,7 @@ impl Worker {
     fn execute(&mut self, cmd: LibraryCmd) -> rusqlite::Result<()> {
         match cmd {
             LibraryCmd::AddRoot(path) => self.add_root(path),
+            LibraryCmd::MergeRoots(path) => self.merge_roots(path),
             LibraryCmd::RemoveRoot(id) => {
                 self.forget_removal(id);
                 self.db.remove_root(id)
@@ -435,7 +456,21 @@ impl Worker {
             self.notice("Đường dẫn có ký tự không đọc được".into());
             return Ok(());
         };
-        if let Some(r) = self.db.roots()?.iter().find(|r| overlaps(&r.path, &path)) {
+        let roots = self.db.roots()?;
+        self.forget_merge(&path);
+        let inside: Vec<&RootRow> = roots.iter().filter(|r| is_inside(&r.path, &path)).collect();
+        if !inside.is_empty() {
+            self.asked += 1;
+            let ask = Merge {
+                number: self.asked,
+                no_tags: inside.iter().any(|r| r.no_tags),
+                inside: inside.iter().map(|r| r.path.clone()).collect(),
+                path,
+            };
+            Arc::make_mut(&mut self.shared.lock().merges).push(ask);
+            return Ok(());
+        }
+        if let Some(r) = roots.iter().find(|r| overlaps(&r.path, &path)) {
             self.notice(format!(
                 "{text} trùng hoặc lồng với {} đã có trong thư viện",
                 r.path.display()
@@ -452,6 +487,31 @@ impl Worker {
         match self.db.root(id)? {
             Some(root) => self.scan(vec![root], false),
             None => Ok(()),
+        }
+    }
+
+    /// Người dùng đã đồng ý gộp các gốc nằm trong `path`.
+    fn merge_roots(&mut self, path: PathBuf) -> rusqlite::Result<()> {
+        self.forget_merge(&path);
+        let mut roots = self.db.roots()?;
+        roots.retain(|r| is_inside(&r.path, &path));
+        let (Some(text), false) = (path.to_str(), roots.is_empty()) else {
+            return self.add_root(path);
+        };
+        self.progress(0, None, text);
+        let info = (self.access.probe)(&path);
+        let id = self.db.merge_roots(text, info.kind, &roots)?;
+        for r in &roots {
+            self.forget_removal(r.id);
+        }
+        self.publish();
+        self.scan(self.db.root(id)?.into_iter().collect(), false)
+    }
+
+    fn forget_merge(&self, path: &Path) {
+        let mut s = self.shared.lock();
+        if s.merges.iter().any(|m| m.path == path) {
+            Arc::make_mut(&mut s.merges).retain(|m| m.path != path);
         }
     }
 
@@ -1506,7 +1566,7 @@ mod tests {
         let f = rig.put("A/1.mp3", &tagged("Một"));
         let s = rig.add();
         let id = s.library.roots[0].id;
-        for p in [rig.music().join("a"), rig.tmp.path().into(), rig.music()] {
+        for p in [rig.music().join("a"), rig.music()] {
             let s = rig.run(LibraryCmd::AddRoot(p));
             assert_eq!(s.library.roots.len(), 1);
             assert!(s.notices[0].contains("lồng"), "{:?}", s.notices);
@@ -1514,6 +1574,51 @@ mod tests {
         let s = rig.run(LibraryCmd::RemoveRoot(id));
         assert!(s.library.roots.is_empty() && s.library.tracks.is_empty());
         assert!(f.is_file());
+    }
+
+    #[test]
+    fn adding_the_parent_folder_merges_after_asking() {
+        for no_tags in [false, true] {
+            let rig = Rig::new(DriveKind::Local);
+            let album = |name| mp3(&id3(&[("TIT2", name), ("TALB", "Tuyển tập")]), 20);
+            rig.put("CD01/01.mp3", &album("Một"));
+            rig.put("CD02/01.mp3", &album("Hai"));
+            rig.put("Khác/1.mp3", &tagged("Ba"));
+            for cd in ["CD01", "CD02"] {
+                rig.run(LibraryCmd::AddRoot(rig.music().join(cd)));
+            }
+            let s = rig.handle().state();
+            assert_eq!((s.library.roots.len(), s.library.albums.len()), (2, 2));
+            let mut ids: Vec<i64> = s.library.tracks.iter().map(|t| t.id).collect();
+            rig.run(LibraryCmd::SetNoTags(s.library.roots[1].id, no_tags));
+            rig.opens();
+
+            // Chỉ hỏi, chưa đổi gì; hỏi lại không cộng dồn.
+            rig.add();
+            let s = rig.add();
+            assert_eq!((s.library.roots.len(), s.merges.len()), (2, 1));
+            assert_eq!(s.merges[0].inside.len(), 2);
+            assert_eq!(s.merges[0].no_tags, no_tags);
+
+            let s = rig.run(LibraryCmd::MergeRoots(rig.music()));
+            assert!(s.merges.is_empty());
+            let root = &s.library.roots[0];
+            assert_eq!((s.library.roots.len(), &root.path), (1, &rig.music()));
+            assert_eq!((root.no_tags, root.serial), (no_tags, Some(1)));
+            // Thẻ cũ giữ nguyên, chỉ file chưa từng thấy mới được đọc.
+            assert_eq!(rig.opens(), usize::from(!no_tags));
+            let third = if no_tags { "1" } else { "Ba" };
+            assert_eq!(titles(&s), ["Một", "Hai", third]);
+            let mut now: Vec<i64> = s.library.tracks.iter().map(|t| t.id).collect();
+            now.truncate(2);
+            ids.sort_unstable();
+            assert_eq!(now, ids);
+            let disc = s.library.albums.iter().find(|a| a.title == "Tuyển tập");
+            assert!(disc.is_some_and(|a| a.multi_disc && a.tracks.len() == 2));
+            assert!(s.library.missing().is_empty());
+            // Quét lại không sinh bài trùng.
+            assert_eq!(rig.run(LibraryCmd::Scan).library.tracks.len(), 3);
+        }
     }
 
     #[test]

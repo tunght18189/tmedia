@@ -34,6 +34,7 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 4), chu
 - Quét: duyệt thư mục, ghi danh sách (bài hiện ngay theo tên file), rồi đọc thẻ bài mới/đổi (kích thước, ngày sửa). Lỗi đọc đĩa thì để lần sau thử lại; file hỏng thì ghi nhận và không đọc lại tới khi file đổi. Gốc mất hoặc trống trơn: đánh dấu cả gốc và báo.
 - Bài vắng mặt (`judge_missing`): chỉ gỡ khi mọi thư mục phía trên đọc trọn, hỏi đích danh file cũng "không tìm thấy", rồi SAU đó hỏi lại ổ vẫn đúng loại và số sê-ri đã lưu. Còn nghi ngờ thì đánh dấu. File không thấy khi duyệt mà vẫn mở được (thư mục cha nay là junction) thì giữ. Trên 20 bài và quá nửa gốc: `LibraryState::removals`, giao diện hỏi. `RemoveMissing` nhận đích danh ID đã hiện trong câu hỏi và kiểm lại từng file.
 - Tự quét khi mở app (`StartupScan`): 2 giây sau khung hình đầu, khi đã có danh sách thiết bị và không có bài nào đang mở. Một lần mỗi lần mở app, ở luồng thư viện mức nền. Dữ liệu đã lưu hiện ngay, không chờ quét.
+- Gộp gốc (`Db::merge_roots`): thêm thư mục chứa các gốc đã có thì hỏi trước (`LibraryState::merges`). Bài giữ nguyên ID và thẻ, chỉ đổi gốc và thêm tiền tố đường dẫn, trong một transaction. Số sê-ri chỉ được mang theo khi mọi gốc cũ cùng số.
 - Tên file so không kể hoa thường (`match_case`) TRƯỚC khi xét bài vắng mặt: chỉ khác hoa/thường thì đổi đường dẫn, giữ thẻ; hai dòng trỏ một file thì gộp. Ổ có phân biệt hoa thường và có cả hai file thì không đoán.
 - Số sê-ri đã lưu không bao giờ bị thay, và chỉ học số mới khi mọi bài đều đang nằm trên ổ đó. Nếu không, lần quét sau sẽ tưởng ổ khác là "đúng ổ cũ" rồi gỡ sạch. Đổi hẳn sang ổ mới thì người dùng bấm "Gỡ các bài không truy cập được", hoặc gỡ thư mục rồi thêm lại.
 - File đám mây: cờ `OFFLINE`/`RECALL_ON_*` là chưa tải về, không mở. `REPARSE_POINT` không có nghĩa gì: file OneDrive đã tải vẫn mang cờ này.
@@ -72,8 +73,8 @@ Lát 4, ảnh bìa (giới hạn trong kế hoạch: nguồn tối đa 20 MB và
 - [ ] **7.** Giữ kiểu xem danh sách chữ, có nút đổi qua lại và nhớ lựa chọn.
 - [ ] **8.** Đo và báo: bộ nhớ khi cuộn hết 500 album, thời gian tạo bìa, kích thước exe trước và sau giai đoạn 5.
 - [ ] **9.** Rê chuột vào album hiện đường dẫn thư mục. Có album trùng tên và nghệ sĩ thì hiện mờ tên ổ và thư mục ngay trên dòng/ô đó. Album có mọi bài không truy cập được thì hiện mờ.
-- [ ] **10.** Thêm thư mục chứa các gốc đã có (đã có `Music\CD01`, `Music\CD02`, nay thêm `Music`): hỏi "Gộp vào thư mục này?" thay vì từ chối. Đồng ý thì chuyển bài cũ sang gốc mới, giữ thẻ, không tạo bài trùng. Một gốc cũ bật "Không đọc thẻ" thì gốc mới cũng bật.
-- [ ] **11.** Test: `CD01` và `CD02` cùng tên album trong một gốc, không có album artist, thành một album hai đĩa.
+- [x] **10.** Thêm thư mục chứa các gốc đã có (đã có `Music\CD01`, `Music\CD02`, nay thêm `Music`): hỏi "Gộp vào thư mục này?" thay vì từ chối. Đồng ý thì chuyển bài cũ sang gốc mới, giữ thẻ, không tạo bài trùng. Một gốc cũ bật "Không đọc thẻ" thì gốc mới cũng bật.
+- [x] **11.** Test: `CD01` và `CD02` cùng tên album trong một gốc, không có album artist, thành một album hai đĩa.
 - [ ] **12.** Cập nhật tài liệu và `THIRD-PARTY-LICENSES.txt`. Push `feat/thu-vien`, không push main, chưa merge.
 
 ## Ghi chú khác

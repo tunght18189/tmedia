@@ -1,7 +1,7 @@
 //! Bản chụp thư viện cho giao diện, tính từ dữ kiện trong SQLite. Thuần, không I/O.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use super::db::{RootRow, TagState, TrackRow};
 use super::fold::{Query, fold};
@@ -51,6 +51,12 @@ pub struct Album {
     pub tracks: Vec<usize>,
     /// Có bài mang số đĩa khác nhau.
     pub multi_disc: bool,
+    /// Đường dẫn đầy đủ của thư mục album.
+    pub folder: PathBuf,
+    /// Khi có album khác trùng tên và nghệ sĩ: ổ và phần thư mục đủ để phân biệt.
+    pub place: Option<String>,
+    /// Mọi bài đều không truy cập được.
+    pub gone: bool,
 }
 
 impl Album {
@@ -158,7 +164,18 @@ impl Library {
                 .then_with(|| no(a).cmp(&no(b)))
                 .then_with(|| natural_cmp(&a.path.to_string_lossy(), &b.path.to_string_lossy()))
         });
-        let (albums, album_of) = group_albums(&mut tracks);
+        let (mut albums, album_of) = group_albums(&mut tracks);
+        for a in &mut albums {
+            let first = &tracks[a.tracks[0]];
+            if let Some(root) = roots.iter().find(|r| r.id == first.root) {
+                a.folder = match first.folder.as_str() {
+                    "" => root.path.clone(),
+                    dir => root.path.join(dir),
+                };
+            }
+            a.gone = a.tracks.iter().all(|&i| tracks[i].missing);
+        }
+        tell_apart(&mut albums);
         let artists = group_by(&albums, |a| a.artists.clone(), true);
         let genres = group_by(
             &albums,
@@ -376,7 +393,49 @@ fn make_album(tracks: &[Track], members: Vec<usize>) -> Album {
         formats: distinct(formats.iter()),
         multi_disc: discs.len() > 1,
         tracks: members,
+        ..Default::default()
     }
+}
+
+/// Ghi [`Album::place`] cho các album trùng tên và nghệ sĩ.
+fn tell_apart(albums: &mut [Album]) {
+    let mut twins: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (i, a) in albums.iter().enumerate() {
+        let key = (same(&a.title), same(&a.artist()));
+        twins.entry(key).or_default().push(i);
+    }
+    for group in twins.into_values().filter(|g| g.len() > 1) {
+        let paths: Vec<PathBuf> = group.iter().map(|&i| albums[i].folder.clone()).collect();
+        for (i, place) in group.into_iter().zip(short_places(&paths)) {
+            albums[i].place = Some(place);
+        }
+    }
+}
+
+/// "D:\\…\\FLAC\\Ca khúc": tên ổ và số thư mục cuối ít nhất đủ để các đường dẫn khác nhau.
+fn short_places(paths: &[PathBuf]) -> Vec<String> {
+    let parts = |p: &Path| -> Vec<String> {
+        let all = p.components().filter(|c| *c != Component::RootDir);
+        all.map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect()
+    };
+    let all: Vec<Vec<String>> = paths.iter().map(|p| parts(p)).collect();
+    let deepest = all.iter().map(Vec::len).max().unwrap_or(0);
+    let mut out = Vec::new();
+    for keep in 1..=deepest.max(1) {
+        let short = |(p, parts): (&PathBuf, &Vec<String>)| {
+            if parts.len() <= keep + 1 {
+                return p.display().to_string();
+            }
+            let tail = parts[parts.len() - keep..].join("\\");
+            format!("{}\\…\\{tail}", parts[0])
+        };
+        out = paths.iter().zip(&all).map(short).collect();
+        if out.iter().map(|s| same(s)).collect::<HashSet<_>>().len() == paths.len() {
+            break;
+        }
+    }
+    out
 }
 
 /// Gom album theo tên; `by_year`: album trong nhóm xếp theo năm.
@@ -559,6 +618,50 @@ mod tests {
         for (i, &a) in lib.album_of.iter().enumerate() {
             assert!(lib.albums[a].tracks.contains(&i));
         }
+    }
+
+    /// `CD01`, `CD02` cùng tên album, không có album artist, ca sĩ khác nhau.
+    #[test]
+    fn numbered_disc_folders_make_one_two_disc_album() {
+        let lib = tagged(&[
+            ("CD01\\01.flac", "Tuyển tập", "", "Khánh Ly"),
+            ("CD01\\02.flac", "Tuyển tập", "", "Lệ Thu"),
+            ("CD02\\01.flac", "Tuyển tập", "", "Khánh Ly"),
+        ]);
+        assert_eq!(albums(&lib), [album("Tuyển tập", VARIOUS, 3)]);
+        assert!(lib.albums[0].multi_disc);
+        let discs: Vec<_> = lib.tracks.iter().map(|t| t.disc_no).collect();
+        assert_eq!(discs, [Some(1), Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn twin_albums_show_where_they_are() {
+        let lib = tagged(&[
+            ("FLAC\\Ca khúc\\1.flac", "Ca khúc", "", "X"),
+            ("DSD\\Ca khúc\\1.dsf", "Ca khúc", "", "X"),
+            ("Khác\\1.dsf", "Ca khúc", "", "Y"),
+        ]);
+        let places: Vec<_> = lib.albums.iter().map(|a| a.place.as_deref()).collect();
+        assert_eq!(
+            places,
+            [
+                Some("D:\\…\\DSD\\Ca khúc"),
+                Some("D:\\…\\FLAC\\Ca khúc"),
+                None
+            ]
+        );
+        assert_eq!(
+            lib.albums[0].folder,
+            PathBuf::from("D:\\Nhạc\\DSD\\Ca khúc")
+        );
+
+        let short = |p: &[&str]| short_places(&p.iter().map(PathBuf::from).collect::<Vec<_>>());
+        assert_eq!(short(&["D:\\A", "E:\\A"]), ["D:\\A", "E:\\A"]);
+        assert_eq!(
+            short(&["\\\\nas\\nhac\\x\\Ca", "D:\\x\\y\\Ca"]),
+            ["\\\\nas\\nhac\\…\\Ca", "D:\\…\\Ca"]
+        );
+        assert_eq!(short(&["D:\\A", "D:\\A"]), ["D:\\A", "D:\\A"]);
     }
 
     #[test]

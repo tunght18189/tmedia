@@ -254,6 +254,39 @@ impl Db {
         Ok(())
     }
 
+    /// Chuyển mọi bài của các gốc `inside` (nằm trong `path`) sang một gốc mới, giữ nguyên thẻ và
+    /// ID. Một transaction: hỏng giữa chừng thì như chưa làm gì.
+    pub fn merge_roots(
+        &mut self,
+        path: &str,
+        kind: DriveKind,
+        inside: &[RootRow],
+    ) -> rusqlite::Result<i64> {
+        // Chỉ nhận số sê-ri khi mọi gốc cũ cùng một ổ; khác nhau thì để lần quét tự học.
+        let first = inside.first().and_then(|r| r.serial);
+        let serial = first.filter(|_| inside.iter().all(|r| r.serial == first));
+        let serial = serial.filter(|_| kind != DriveKind::Virtual);
+        let no_tags = kind == DriveKind::Virtual || inside.iter().any(|r| r.no_tags);
+        let depth = Path::new(path).components().count();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO roots(path, kind, volume_serial, no_tags) VALUES(?1, ?2, ?3, ?4)",
+            params![path, kind.to_db(), serial, no_tags],
+        )?;
+        let id = tx.last_insert_rowid();
+        for r in inside {
+            let mut prefix: PathBuf = r.path.components().skip(depth).collect();
+            prefix.push("");
+            tx.execute(
+                "UPDATE tracks SET root_id = ?2, rel_path = ?3 || rel_path WHERE root_id = ?1",
+                params![r.id, id, prefix.to_string_lossy()],
+            )?;
+            tx.execute("DELETE FROM roots WHERE id = ?1", [r.id])?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
     pub fn set_no_tags(&self, id: i64, on: bool) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE roots SET no_tags = ?2 WHERE id = ?1",
