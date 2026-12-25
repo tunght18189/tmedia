@@ -119,6 +119,8 @@ pub struct FakeCtl {
     pub gains: Mutex<Vec<(Option<String>, f32)>>,
     pub last_device: Mutex<Option<Option<String>>>,
     pub source_seeks: Arc<AtomicUsize>,
+    /// File "slow" mở mất chừng này mili giây; 0 là 400.
+    pub slow_ms: AtomicUsize,
     /// Mọi lần mở file, kể cả lần hỏng.
     pub source_opens: Mutex<Vec<String>>,
 }
@@ -282,7 +284,7 @@ fn open_fake_output(
 /// Tên file quyết định nguồn giả: "missing" lỗi mở, "dsd" là DSD, "short" dài 0,05 s,
 /// "sacd" là file DSD64 họ 48k (PCM ở [`RATE`], DoP ở 4 lần [`RATE`]),
 /// "r44" chạy ở 44 100 Hz, "dead" mở được nhưng hỏng ngay từ đầu, "zero" dài 0 mẫu,
-/// "mid" dài 1,5 s, "mono" chỉ 1 kênh, "slow" mở mất 400 ms, "@k" ghi số bài k vào mẫu,
+/// "mid" dài 1,5 s, "mono" chỉ 1 kênh, "slow" mở chậm ([`FakeCtl::slow_ms`]), "@k" ghi số bài k vào mẫu,
 /// "fail" hỏng ở giây thứ 1, "noseek" không seek được, còn lại dài [`TOTAL`].
 fn open_fake_source(
     ctl: &Arc<FakeCtl>,
@@ -293,14 +295,18 @@ fn open_fake_source(
     if let Ok(mut o) = ctl.source_opens.lock() {
         o.push(name.to_string());
     }
+    if name.contains("slow") {
+        let ms = match ctl.slow_ms.load(Ordering::SeqCst) {
+            0 => 400,
+            ms => ms as u64,
+        };
+        thread::sleep(Duration::from_millis(ms));
+    }
     if name.contains("missing") {
         return Err(DecodeError::Io(io::Error::new(
             io::ErrorKind::NotFound,
             "không có file",
         )));
-    }
-    if name.contains("slow") {
-        thread::sleep(Duration::from_millis(400));
     }
     let tag = name.split('@').nth(1).and_then(|s| s[..1].parse().ok());
     let total = if name.contains("short") {

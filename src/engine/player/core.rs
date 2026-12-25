@@ -50,6 +50,11 @@ pub enum Event {
     Opened {
         state: PlayState,
     },
+    /// Bài được chọn còn đang mở ở luồng phụ: chưa có bài nào. `state`: trạng thái sẽ vào khi
+    /// mở xong. Output được giữ nếu còn định phát tiếp.
+    Opening {
+        state: PlayState,
+    },
     /// Bài kế đã nối liền và vừa thành bài đang nghe: output và trạng thái giữ nguyên.
     Advanced,
     /// File lỗi, đang thử bài khác: chưa có bài nào.
@@ -124,6 +129,18 @@ impl PlayerCore {
                 self.state = state;
                 if state == Playing {
                     vec![F::EnsureOutput, F::SetPaused(false)]
+                } else {
+                    vec![]
+                }
+            }
+            Event::Opening { state } => {
+                self.has_track = false;
+                if !self.error.as_ref().is_some_and(PlayerError::is_output) {
+                    self.error = None;
+                }
+                if state == Stopped && self.state != Stopped {
+                    self.state = Stopped;
+                    vec![F::ReleaseOutput]
                 } else {
                     vec![]
                 }

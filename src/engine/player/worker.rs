@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::core::{Effect, Event, PlayState, PlayerCore};
-use super::preload::{FormatKey, Loaded, Preload, load};
+use super::preload::{FormatKey, Job, Loaded, Preload};
 use super::timeline::{Cut, MAX_AHEAD, Timeline};
 use super::{
     Backends, Command, ItemId, OutputConfig, PlayerStatus, Queue, RESTART_SECS, coalesce_seeks,
@@ -39,6 +39,9 @@ const LAST_CALL_MS: u64 = 200;
 const JOIN_WAIT: Duration = Duration::from_millis(50);
 /// Như [`JOIN_WAIT`] khi output chưa phát frame nào.
 const START_WAIT: Duration = Duration::from_millis(500);
+
+/// Chờ tại chỗ chừng này khi mở file, để file ở ổ nhanh không phải đi vòng qua "Đang mở…".
+const OPEN_GRACE: Duration = Duration::from_millis(30);
 
 struct OutputSlot {
     out: Box<dyn Output>,
@@ -123,6 +126,23 @@ struct Skip {
     state: PlayState,
 }
 
+/// Bài được chọn đang mở ở luồng phụ (kết quả nằm ở `Worker::preload`).
+struct Opening {
+    id: ItemId,
+    path: Arc<Path>,
+    dir: Dir,
+    /// Trạng thái sẽ vào khi mở xong.
+    state: PlayState,
+}
+
+/// Bài hiện tại đang được mở lại ở dạng DoP hoặc PCM, để mở output.
+struct Switch {
+    job: Job<Box<dyn Source>>,
+    dop: bool,
+    /// Vì sao không phát qua DoP, nếu vừa thử.
+    no_dop: Option<String>,
+}
+
 /// Dạng dữ liệu của output phải khớp với loại nguồn: từ DoP lọt vào đường PCM là tiếng ồn cực lớn.
 fn wire_for(kind: StreamKind) -> Option<WireFormat> {
     match kind {
@@ -139,6 +159,10 @@ pub(super) struct Worker {
     core: PlayerCore,
     queue: Queue,
     skip: Option<Skip>,
+    /// Không bao giờ có cùng lúc với `skip`. Trong lúc chờ thì `source` là `None`.
+    opening: Option<Opening>,
+    /// Chỉ có khi chưa có output; bỏ output hay đổi bài thì bỏ luôn.
+    switching: Option<Switch>,
     /// Số bài lỗi liên tiếp mà chưa phát được frame nào.
     failures: usize,
     notice: Option<String>,
@@ -213,6 +237,8 @@ impl Worker {
         Self {
             queue: Queue::new(seed),
             skip: None,
+            opening: None,
+            switching: None,
             failures: 0,
             notice: None,
             fresh: false,
@@ -295,6 +321,8 @@ impl Worker {
             self.check_flush();
             self.monitor_output();
             self.continue_skip();
+            self.continue_opening();
+            self.continue_switch();
             self.follow_queue();
             self.preload_next();
             busy = self.push() || self.skip.is_some();
@@ -354,15 +382,12 @@ impl Worker {
             Command::Play => self.play_pressed(false),
             Command::TogglePause => self.play_pressed(true),
             Command::Pause => {
-                if let Some(s) = &mut self.skip
-                    && s.state == PlayState::Playing
-                {
-                    s.state = PlayState::Paused;
-                }
+                self.hold_waiting();
                 self.apply(Event::Pause);
             }
             Command::Stop => {
                 self.skip = None;
+                self.cancel_opening();
                 self.apply(Event::Stop);
             }
             Command::Seek(secs) => {
@@ -386,14 +411,12 @@ impl Worker {
                 self.device_id = device_id;
                 self.config = config;
                 // Cấu hình quyết định bài kế mở ở dạng DoP hay PCM.
-                self.cancel_preload();
+                if self.opening.is_none() {
+                    self.cancel_preload();
+                }
                 if hold {
                     self.awaiting_play = true;
-                    if let Some(s) = &mut self.skip
-                        && s.state == PlayState::Playing
-                    {
-                        s.state = PlayState::Paused;
-                    }
+                    self.hold_waiting();
                     self.apply(Event::OutputHeld);
                 } else {
                     self.apply(Event::DeviceChanged);
@@ -409,8 +432,8 @@ impl Worker {
             return;
         }
         self.awaiting_play = false;
-        if let Some(s) = &mut self.skip {
-            s.state = if toggle && s.state == PlayState::Playing {
+        if let Some(s) = self.waiting_state() {
+            *s = if toggle && *s == PlayState::Playing {
                 PlayState::Paused
             } else {
                 PlayState::Playing
@@ -427,11 +450,11 @@ impl Worker {
         }
     }
 
-    /// Trạng thái người dùng đang thấy: đang bỏ qua file lỗi vẫn tính là đang phát.
+    /// Trạng thái người dùng đang thấy: đang bỏ qua file lỗi hay đang mở vẫn tính là đang phát.
     fn state(&self) -> PlayState {
-        self.skip
-            .as_ref()
-            .map_or_else(|| self.core.state(), |s| s.state)
+        let skip = self.skip.as_ref().map(|s| s.state);
+        let waiting = skip.or(self.opening.as_ref().map(|o| o.state));
+        waiting.unwrap_or_else(|| self.core.state())
     }
 
     fn start_state(&self, autoplay: bool) -> PlayState {
@@ -502,6 +525,8 @@ impl Worker {
 
     fn try_load(&mut self, dir: Dir, mut state: PlayState) {
         self.skip = None;
+        self.opening = None;
+        self.switching = None;
         let (Some(id), Some(path)) = (self.queue.current(), self.queue.current_path()) else {
             return;
         };
@@ -513,13 +538,72 @@ impl Worker {
         if state != PlayState::Stopped && self.lose_dead_output() {
             state = PlayState::Paused;
         }
-        let loaded = self.preload.take(id);
-        self.cancel_preload();
-        let loaded = loaded.unwrap_or_else(|| {
-            let dop = self.open_dop_key().filter(|_| state != PlayState::Stopped);
-            let (pcm, dsd) = (&self.backends.open_source, &self.backends.open_dop_source);
-            load(&**pcm, &**dsd, &path, dop).map_err(|e| e.to_string())
+        // Đang mở sẵn đúng bài này thì chờ tiếp lần mở đó.
+        self.skipped.clear();
+        let dop = self.open_dop_key().filter(|_| state != PlayState::Stopped);
+        self.preload.request(id, path.clone(), dop);
+        let slow = self.preload.wait(OPEN_GRACE).is_none();
+        self.opening = Some(Opening {
+            id,
+            path,
+            dir,
+            state,
         });
+        if slow {
+            self.silence_for_opening();
+        } else {
+            self.continue_opening();
+        }
+    }
+
+    /// Bài mới mở lâu: ngắt tiếng bài cũ ngay, nhưng giữ output (phát im lặng) vì bài mới có thể
+    /// dùng lại nó.
+    fn silence_for_opening(&mut self) {
+        let Some(o) = &self.opening else { return };
+        let (state, path) = (o.state, o.path.to_path_buf());
+        self.apply(Event::Opening { state });
+        self.source = None;
+        self.path = Some(path);
+        self.track_format = None;
+        self.discard_block();
+        self.source_eof = false;
+        self.need_resync = false;
+        self.heard = false;
+        self.decode_failed = None;
+        self.latched = 0;
+        self.underruns_before = 0;
+        self.late_before = 0;
+        if self.out.is_some() {
+            self.seek(0);
+        }
+        if let Some(slot) = &mut self.out {
+            // Tạm dừng thì ring trống không bị tính là underrun, và DoP vẫn giữ marker.
+            slot.shared.set_paused(true);
+            slot.mark_counters();
+        }
+    }
+
+    /// Xem bài đang mở đã xong chưa.
+    fn continue_opening(&mut self) {
+        let Some(o) = &self.opening else { return };
+        let (id, state) = (o.id, o.state);
+        if self.queue.current() != Some(id) {
+            // Bị xoá khỏi hàng đợi trước khi kịp phát: sang bài sau nó.
+            self.cancel_opening();
+            if self.queue.advance(false) {
+                self.try_load(Dir::Forward, state);
+            } else {
+                self.path = None;
+                self.apply(Event::Stop);
+            }
+            return;
+        }
+        let Some(loaded) = self.preload.take(id) else {
+            return;
+        };
+        let Some(Opening { path, dir, .. }) = self.opening.take() else {
+            return;
+        };
         match loaded {
             Ok(loaded) => {
                 self.queue.mark_failed(id, false);
@@ -537,6 +621,31 @@ impl Worker {
                     None => self.apply(Event::OpenFailed(msg)),
                 }
             }
+        }
+    }
+
+    /// Bỏ bài đang mở: kết quả tới muộn không được dùng.
+    fn cancel_opening(&mut self) {
+        if self.opening.take().is_some() {
+            self.cancel_preload();
+        }
+    }
+
+    /// Trạng thái sẽ vào khi bài đang tìm hoặc đang mở sẵn sàng. `None`: không chờ bài nào.
+    fn waiting_state(&mut self) -> Option<&mut PlayState> {
+        match (&mut self.skip, &mut self.opening) {
+            (Some(s), _) => Some(&mut s.state),
+            (None, Some(o)) => Some(&mut o.state),
+            (None, None) => None,
+        }
+    }
+
+    /// Đang chờ thì thôi tự phát khi bài sẵn sàng.
+    fn hold_waiting(&mut self) {
+        if let Some(s) = self.waiting_state()
+            && *s == PlayState::Playing
+        {
+            *s = PlayState::Paused;
         }
     }
 
@@ -702,6 +811,9 @@ impl Worker {
 
     /// Hàng đợi vừa có thể bị sửa: những gì đã nối hoặc mở sẵn còn đúng thứ tự không.
     fn follow_queue(&mut self) {
+        if self.opening.is_some() {
+            return;
+        }
         let mut n = 0;
         let mut wrong = None;
         for (i, t) in self.timeline.ahead().enumerate() {
@@ -752,7 +864,7 @@ impl Worker {
 
     /// Mở sẵn bài kế khi bài đang đọc sắp hết.
     fn preload_next(&mut self) {
-        if self.out.is_none() || self.pending.is_some() || self.skip.is_some() {
+        if self.out.is_none() || self.pending.is_some() || self.waiting_state().is_some() {
             return;
         }
         let reading = self.timeline.reading().map(|t| &t.source);
@@ -947,6 +1059,7 @@ impl Worker {
 
     fn release_output(&mut self) {
         // Chốt vị trí TRƯỚC khi bỏ output, để phát tiếp đúng chỗ. Các bài đã nối thì nối lại sau.
+        self.switching = None;
         self.settle();
         self.latched = self.position();
         self.drop_ahead();
@@ -966,46 +1079,39 @@ impl Worker {
     }
 
     fn ensure_output(&mut self) {
-        if self.out.is_some() {
-            return;
+        // Đang đổi giữa PCM và DoP: xong thì tự mở output.
+        if self.out.is_none() && self.switching.is_none() {
+            self.open_with(None);
         }
+    }
+
+    /// Mở output cho nguồn hiện tại. `no_dop`: lý do không phát được qua DoP, đã biết từ lần thử
+    /// ngay trước đó.
+    fn open_with(&mut self, no_dop: Option<String>) {
         self.fallback = None;
         let Some(info) = self.source.as_ref().map(|s| s.info().clone()) else {
             return;
         };
-        let mut notes: Vec<String> = Vec::new();
-        let mut dop = self.wants_dop(info.dsd_rate);
-        if dop != (info.kind == StreamKind::Dop)
-            && let Err(e) = self.switch_source(dop)
-        {
-            if !dop {
-                return self.source_failed(e);
-            }
-            notes.push(format!("DoP: {e}; đang phát PCM"));
-            dop = false;
+        let dop = no_dop.is_none() && self.wants_dop(info.dsd_rate);
+        if dop != (info.kind == StreamKind::Dop) {
+            return self.switch_source(dop, no_dop);
         }
         if self.need_resync && !self.resync_source(self.latched) {
             return;
         }
         if dop {
-            match self.open_output(ShareMode::Exclusive) {
+            return match self.open_output(ShareMode::Exclusive) {
                 // Bận, bị cấm, đã rút: PCM Exclusive cũng sẽ hỏng, nên báo lỗi luôn.
                 Err(
                     e @ (OutputError::FormatRejected { .. }
                     | OutputError::Unsupported(_)
                     | OutputError::Wasapi { .. }),
-                ) => {
-                    notes.push(format!("DoP: {e}; đang phát PCM"));
-                    if let Err(e) = self.switch_source(false) {
-                        return self.source_failed(e);
-                    }
-                    if !self.resync_source(self.latched) {
-                        return;
-                    }
-                }
-                r => return self.output_result(r, notes),
-            }
+                ) => self.switch_source(false, Some(e.to_string())),
+                r => self.output_result(r, Vec::new()),
+            };
         }
+        let mut notes: Vec<String> = Vec::new();
+        notes.extend(no_dop.map(|e| format!("DoP: {e}; đang phát PCM")));
         let result = if self.config.exclusive {
             match self.open_output(ShareMode::Exclusive) {
                 // Chỉ khi thiết bị không nhận định dạng mới chuyển sang Shared, và ghi rõ lý do.
@@ -1045,33 +1151,55 @@ impl Worker {
         }
     }
 
-    /// Mở lại file ở dạng DoP hoặc PCM, giữ nguyên vị trí. Chỉ gọi khi không có output.
-    /// Lỗi thì nguồn cũ còn nguyên.
-    fn switch_source(&mut self, dop: bool) -> Result<(), DecodeError> {
-        let (Some(old), Some(path)) = (&self.source, &self.path) else {
-            return Ok(());
+    /// Mở lại file ở dạng DoP hoặc PCM ở luồng phụ, rồi mở output. Chỉ gọi khi không có output.
+    fn switch_source(&mut self, dop: bool, no_dop: Option<String>) {
+        let Some(path) = self.path.clone() else {
+            return;
         };
         let open = if dop {
-            &self.backends.open_dop_source
+            self.backends.open_dop_source.clone()
         } else {
-            &self.backends.open_source
+            self.backends.open_source.clone()
         };
-        let new = open(path)?;
+        let mut job = Job::spawn(move || open(&path));
+        job.poll(OPEN_GRACE);
+        self.switching = Some(Switch { job, dop, no_dop });
+        self.continue_switch();
+    }
+
+    /// Xem bản DoP/PCM đang mở đã xong chưa; xong thì mở output. Lỗi thì nguồn cũ còn nguyên.
+    fn continue_switch(&mut self) {
+        let Some(result) = self.switching.as_mut().and_then(|s| s.job.take()) else {
+            return;
+        };
+        let Some(Switch { dop, no_dop, .. }) = self.switching.take() else {
+            return;
+        };
         let want = if dop {
             StreamKind::Dop
         } else {
             StreamKind::Pcm
         };
-        if new.info().kind != want {
-            return Err(DecodeError::Unsupported("nguồn sai dạng".into()));
+        let result = result.and_then(|s| match s.info().kind == want {
+            true => Ok(s),
+            false => Err("nguồn sai dạng".to_string()),
+        });
+        match result {
+            Ok(new) => {
+                if let Some(old) = &self.source {
+                    let (from, to) = (old.info().sample_rate, new.info().sample_rate);
+                    self.latched = position::rescale(self.latched, from, to);
+                }
+                self.source = Some(new);
+                self.fresh = true;
+                self.discard_block();
+                self.need_resync = true;
+                self.open_with(no_dop);
+            }
+            // Bản DoP không mở được thì phát bản PCM đang có.
+            Err(e) if dop => self.open_with(Some(e)),
+            Err(e) => self.source_failed(e),
         }
-        self.latched =
-            position::rescale(self.latched, old.info().sample_rate, new.info().sample_rate);
-        self.source = Some(new);
-        self.fresh = true;
-        self.discard_block();
-        self.need_resync = true;
-        Ok(())
     }
 
     /// Mở output với ring mới (lần mở hỏng đã tiêu thụ ring cũ).
@@ -1126,7 +1254,7 @@ impl Worker {
                 true
             }
             Err(e) => {
-                self.source_failed(e);
+                self.source_failed(e.to_string());
                 false
             }
         }
@@ -1137,9 +1265,9 @@ impl Worker {
         self.apply(Event::DecodeFailed(msg));
     }
 
-    fn source_failed(&mut self, e: DecodeError) {
+    fn source_failed(&mut self, e: String) {
         self.need_resync = false;
-        self.decode_error(e.to_string());
+        self.decode_error(e);
         // Không có output để phát nốt và báo drained: dừng hẳn, giữ thông báo lỗi.
         if self.out.is_none() && self.core.state() != PlayState::Stopped {
             self.apply(Event::Stop);
@@ -1209,6 +1337,10 @@ impl Worker {
 
     fn monitor_output(&mut self) {
         if self.lose_dead_output() {
+            self.hold_waiting();
+            return;
+        }
+        if self.opening.is_some() {
             return;
         }
         // Đọc drained TRƯỚC: khi nó bật thì frames_played đã là con số cuối.
@@ -1338,6 +1470,7 @@ impl Worker {
         st.underruns = underruns;
         st.volume = self.gain();
         st.awaiting_play = self.awaiting_play;
+        st.opening = self.opening.is_some() || self.switching.is_some();
         if st.error.as_ref() != self.core.error() {
             st.error = self.core.error().cloned();
         }

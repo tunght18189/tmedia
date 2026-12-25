@@ -452,7 +452,11 @@ fn random_commands() {
             "sacd-short.dsf",
             "dead.flac",
             "zero.wav",
+            "slow.flac",
+            "slow-sacd.dsf",
+            "slow-missing",
         ];
+        ctl.slow_ms.store(60, Ordering::SeqCst);
         for _ in 0..200 {
             let ids: Vec<ItemId> = p.status().queue.items.iter().map(|x| x.id).collect();
             let mut some = |n: u64| -> Vec<ItemId> {

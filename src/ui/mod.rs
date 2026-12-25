@@ -25,6 +25,7 @@ use queue_view::QueueView;
 const KEY_HINT: &str =
     "Space: phát/tạm dừng · Enter: phát bài đang chọn · Delete: xoá khỏi danh sách";
 
+const OPENING: &str = "Đang mở…";
 const RESTORE: &str = "Khôi phục danh sách trước";
 
 /// Màu cảnh báo.
@@ -324,6 +325,12 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         if let Some(p) = &s.path {
             ui.weak(p.display().to_string());
         }
+        if s.opening {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(OPENING);
+            });
+        }
         ui.add_space(6.0);
 
         // Thông báo.
@@ -352,7 +359,8 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         ui.add_space(6.0);
 
         // Nút điều khiển.
-        let has_track = s.info.is_some();
+        // Đang mở thì vẫn dừng hay đổi bài được.
+        let has_track = s.info.is_some() || s.opening;
         let has_items = !s.queue.items.is_empty();
         let can_play = (has_track || has_items) && view.device_missing.is_none();
         ui.horizontal_wrapped(|ui| {
@@ -826,6 +834,33 @@ mod tests {
                 .iter()
                 .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == RESTORE));
             assert_eq!(seen, can_restore, "{tab:?}");
+        }
+    }
+
+    #[test]
+    fn opening_a_slow_file_is_shown_on_every_tab() {
+        let ctx = egui::Context::default();
+        for (tab, opening) in [
+            (Tab::Playing, true),
+            (Tab::Library, true),
+            (Tab::Playing, false),
+        ] {
+            let status = PlayerStatus {
+                opening,
+                path: Some("a.dsf".into()),
+                ..Default::default()
+            };
+            let mut state = UiState::new(0.3);
+            state.tab = tab;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                draw_main(ui, &mut state, &view_of(&status));
+            });
+            out.textures_delta.clear();
+            let seen = out
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == OPENING));
+            assert_eq!(seen, opening, "{tab:?}");
         }
     }
 

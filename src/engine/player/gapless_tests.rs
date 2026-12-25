@@ -20,14 +20,14 @@ const SHORT: usize = RATE as usize / 20;
 
 /// Một đoạn liền tiếng của một bài.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Run {
+pub(super) struct Run {
     tag: u32,
     frames: usize,
     /// Có im lặng ngay trước đoạn này.
     gap: bool,
 }
 
-fn player(dop: bool) -> (Player, Arc<FakeCtl>) {
+pub(super) fn player(dop: bool) -> (Player, Arc<FakeCtl>) {
     let ctl = Arc::new(FakeCtl::default());
     ctl.record.store(true, Ordering::SeqCst);
     let p = Player::new(fakes::backends(&ctl), 1.0, None, OutputConfig::default());
@@ -44,7 +44,7 @@ fn len(dop: bool, frames: usize) -> usize {
 }
 
 /// Các đoạn đã nghe. Trong một đoạn, frame phải liền nhau (trừ lúc đang ramp thì không đọc được).
-fn heard(ctl: &FakeCtl, dop: bool) -> Vec<Run> {
+pub(super) fn heard(ctl: &FakeCtl, dop: bool) -> Vec<Run> {
     // (bài, số frame nếu đọc được, chu kỳ của số frame); `None` là im lặng.
     let frames: Vec<Option<(u32, Option<u32>, u32)>> = if dop {
         let out = ctl.dop_out.lock().expect("lock");
@@ -107,7 +107,7 @@ fn run_count(ctl: &FakeCtl, dop: bool) -> usize {
     heard(ctl, dop).len()
 }
 
-fn tags(runs: &[Run]) -> Vec<u32> {
+pub(super) fn tags(runs: &[Run]) -> Vec<u32> {
     runs.iter().map(|r| r.tag).collect()
 }
 

@@ -193,6 +193,8 @@ pub struct PlayerStatus {
     pub volume: f32,
     /// Đang chờ người dùng bấm Phát sau khi đổi cấu hình đầu ra: mở bài mới cũng không tự phát.
     pub awaiting_play: bool,
+    /// Bài được chọn đang mở (ổ chậm). `path` là bài đó, `info` có thể chưa có.
+    pub opening: bool,
 }
 
 /// Mẫu của nguồn tới thiết bị đúng từng bit (ngoài các đoạn ramp 5 ms khi mở, seek, pause).
@@ -288,6 +290,8 @@ impl Drop for Player {
 mod fakes;
 #[cfg(test)]
 mod gapless_tests;
+#[cfg(test)]
+mod opening_tests;
 #[cfg(test)]
 mod tests;
 
