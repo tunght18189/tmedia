@@ -33,6 +33,8 @@ pub enum LibraryCmd {
     /// Tắt (false) thì quét lại ngay và đọc thẻ: có thể tải nhiều file về.
     SetNoTags(i64, bool),
     Scan,
+    /// App tự quét sau khi mở. Bỏ qua nếu đã quét rồi, và không xoá các báo đang hiện.
+    StartupScan,
     /// Quét rồi đọc lại thẻ của mọi bài, trừ thư mục "Không đọc thẻ" và file chưa tải về.
     RereadTags,
     /// Gỡ đích danh các bài người dùng đã đồng ý gỡ. Bài nào nay lại có file thì giữ.
@@ -209,6 +211,8 @@ struct Worker {
     todo: VecDeque<LibraryCmd>,
     /// Số lần đã hỏi gỡ bài.
     asked: u64,
+    /// Đã quét mọi thư mục từ lúc mở app.
+    scanned: bool,
 }
 
 impl Worker {
@@ -234,6 +238,7 @@ impl Worker {
             published: Instant::now(),
             todo: VecDeque::new(),
             asked: 0,
+            scanned: false,
         };
         if let Some(kept) = &opened.kept {
             w.notice_recovered(kept);
@@ -250,7 +255,9 @@ impl Worker {
                 None => {
                     let Ok(cmd) = rx.recv() else { return };
                     // Báo của việc tự làm (dựng lại dữ liệu) thì giữ tới khi người dùng ra lệnh.
-                    w.shared.lock().notices = Arc::default();
+                    if cmd != LibraryCmd::StartupScan {
+                        w.shared.lock().notices = Arc::default();
+                    }
                     cmd
                 }
             };
@@ -391,7 +398,9 @@ impl Worker {
                     _ => Ok(()),
                 }
             }
-            LibraryCmd::Scan | LibraryCmd::RereadTags => {
+            LibraryCmd::StartupScan if self.scanned => Ok(()),
+            LibraryCmd::Scan | LibraryCmd::StartupScan | LibraryCmd::RereadTags => {
+                self.scanned = true;
                 let roots = self.db.roots()?;
                 self.scan(roots, cmd == LibraryCmd::RereadTags)
             }
@@ -1341,6 +1350,30 @@ mod tests {
         let kept = fs::read_dir(rig.tmp.path()).expect("thư mục").flatten();
         let kept = kept.filter(|e| e.file_name().to_string_lossy().contains(".hong-"));
         assert_eq!(kept.count(), 1);
+    }
+
+    #[test]
+    fn startup_scan_reads_only_changes_and_runs_once() {
+        let mut rig = Rig::new(DriveKind::Local);
+        rig.put("1.mp3", &tagged("Một"));
+        rig.put("2.mp3", &tagged("Hai"));
+        rig.add();
+        rig.opens();
+        rig.lib = None;
+        rig.put("3.mp3", &tagged("Ba"));
+        fs::remove_file(rig.music().join("1.mp3")).expect("xoá");
+        rig.start(vec![]);
+        // Chưa có lệnh thì hiện ngay dữ liệu đã lưu, chưa quét gì.
+        assert_eq!(titles(&rig.handle().state()), ["Một", "Hai"]);
+        assert_eq!(rig.opens(), 0);
+        let s = rig.run(LibraryCmd::StartupScan);
+        assert_eq!((titles(&s), rig.opens()), (vec!["Hai", "Ba"], 1));
+        // Đã quét rồi thì thôi, và báo của lần quét trước còn nguyên.
+        rig.put("4.mp3", &tagged("Bốn"));
+        let again = rig.run(LibraryCmd::StartupScan);
+        assert_eq!(titles(&again), ["Hai", "Ba"]);
+        assert!(!s.notices.is_empty() && again.notices == s.notices);
+        assert_eq!(rig.run(LibraryCmd::Scan).library.tracks.len(), 3);
     }
 
     #[test]

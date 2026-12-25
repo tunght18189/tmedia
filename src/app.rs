@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -29,6 +29,29 @@ const MIN_SIZE: [f32; 2] = [560.0, 520.0];
 
 /// Độ dài sin của hộp "Thử DoP".
 const TONE_SECS: f64 = 4.0;
+
+/// Chờ chừng này sau khung hình đầu tiên rồi mới tự quét thư viện.
+const STARTUP_SCAN_DELAY: Duration = Duration::from_secs(2);
+
+/// Hẹn giờ cho lần tự quét khi mở app: chỉ một lần, sau khi cửa sổ đã hiện và không tranh ổ đĩa
+/// với việc mở bài đầu tiên.
+#[derive(Debug, Default)]
+struct StartupScan {
+    shown: Option<Instant>,
+    done: bool,
+}
+
+impl StartupScan {
+    /// Gọi sau mỗi khung hình. `quiet`: không còn việc gì của lúc mở app.
+    fn due(&mut self, now: Instant, quiet: bool) -> bool {
+        let shown = *self.shown.get_or_insert(now);
+        if self.done || !quiet || now.duration_since(shown) < STARTUP_SCAN_DELAY {
+            return false;
+        }
+        self.done = true;
+        true
+    }
+}
 
 /// Sin đang phát ở luồng riêng. Bỏ đi thì dừng sin và chờ thiết bị được trả.
 struct ToneJob {
@@ -101,6 +124,7 @@ pub struct TMediaApp {
     library: LibraryHandle,
     /// Phiên bản thư viện đã đối chiếu với cài đặt.
     library_seen: u64,
+    startup_scan: StartupScan,
 }
 
 impl TMediaApp {
@@ -130,6 +154,7 @@ impl TMediaApp {
         let mut app = Self {
             library,
             library_seen: 0,
+            startup_scan: StartupScan::default(),
             ui: UiState::new(settings.volume),
             settings,
             settings_path,
@@ -539,8 +564,14 @@ impl eframe::App for TMediaApp {
             self.about = None;
         }
 
+        let quiet = self.devices_ready && self.scans.is_empty() && !status.opening;
+        if self.startup_scan.due(Instant::now(), quiet) {
+            self.library.send(LibraryCmd::StartupScan);
+        }
+
         let busy = status.state == PlayState::Playing
             || self.loader.is_loading()
+            || status.opening
             || self.dialog.is_some()
             || self.dop_test.is_some()
             || !self.scans.is_empty()
@@ -643,6 +674,16 @@ mod tests {
     fn window_icon_decodes() {
         let icon = eframe::icon_data::from_png_bytes(WINDOW_ICON).expect("icon PNG hợp lệ");
         assert_eq!((icon.width, icon.height), (256, 256));
+    }
+
+    #[test]
+    fn startup_scan_waits_for_the_window_and_the_first_track() {
+        let (t, mut s) = (Instant::now(), StartupScan::default());
+        assert!(!s.due(t, true), "khung hình đầu tiên");
+        assert!(!s.due(t + STARTUP_SCAN_DELAY / 2, true));
+        assert!(!s.due(t + STARTUP_SCAN_DELAY, false), "đang mở bài");
+        assert!(s.due(t + STARTUP_SCAN_DELAY * 2, true));
+        assert!(!s.due(t + STARTUP_SCAN_DELAY * 3, true), "chỉ một lần");
     }
 
     #[test]

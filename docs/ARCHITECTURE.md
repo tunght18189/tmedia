@@ -33,6 +33,7 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 4), chu
 - File dữ liệu hỏng: đổi tên thành `library.db.hong-<giờ>` (nhật ký đi trước), tạo mới, dựng lại từ `Settings.library_folders`. Đang bị khoá hoặc do bản mới hơn tạo thì không đụng tới, chỉ tắt thư viện.
 - Quét: duyệt thư mục, ghi danh sách (bài hiện ngay theo tên file), rồi đọc thẻ bài mới/đổi (kích thước, ngày sửa). Lỗi đọc đĩa thì để lần sau thử lại; file hỏng thì ghi nhận và không đọc lại tới khi file đổi. Gốc mất hoặc trống trơn: đánh dấu cả gốc và báo.
 - Bài vắng mặt (`judge_missing`): chỉ gỡ khi mọi thư mục phía trên đọc trọn, hỏi đích danh file cũng "không tìm thấy", rồi SAU đó hỏi lại ổ vẫn đúng loại và số sê-ri đã lưu. Còn nghi ngờ thì đánh dấu. File không thấy khi duyệt mà vẫn mở được (thư mục cha nay là junction) thì giữ. Trên 20 bài và quá nửa gốc: `LibraryState::removals`, giao diện hỏi. `RemoveMissing` nhận đích danh ID đã hiện trong câu hỏi và kiểm lại từng file.
+- Tự quét khi mở app (`StartupScan`): 2 giây sau khung hình đầu, khi đã có danh sách thiết bị và không có bài nào đang mở. Một lần mỗi lần mở app, ở luồng thư viện mức nền. Dữ liệu đã lưu hiện ngay, không chờ quét.
 - Số sê-ri đã lưu không bao giờ bị thay, và chỉ học số mới khi mọi bài đều đang nằm trên ổ đó. Nếu không, lần quét sau sẽ tưởng ổ khác là "đúng ổ cũ" rồi gỡ sạch. Đổi hẳn sang ổ mới thì người dùng bấm "Gỡ các bài không truy cập được", hoặc gỡ thư mục rồi thêm lại.
 - File đám mây: cờ `OFFLINE`/`RECALL_ON_*` là chưa tải về, không mở. `REPARSE_POINT` không có nghĩa gì: file OneDrive đã tải vẫn mang cờ này.
 - Ổ ảo: Google Drive không báo file nào chưa tải, nên phải nhận ra cả ổ. `IOCTL_STORAGE_GET_DEVICE_NUMBER` lỗi (pCloud), HOẶC thành công nhưng kiểu thiết bị không phải đĩa (Google Drive trả 8). Ổ mạng phải nói SMB hoặc NFS. Không chắc thì coi là ổ ảo: bật sẵn "Không đọc thẻ", không lưu số sê-ri. Kiểm lại mỗi lần quét.
@@ -56,7 +57,7 @@ Lát 3, mỗi mục một commit:
   4. Một lần quét sẽ gỡ trên 20 bài và quá nửa gốc: không gỡ, hỏi người dùng.
   - Ổ ảo KHÔNG BAO GIỜ tự gỡ, chỉ đánh dấu. Quét bị huỷ thì không xét.
   - Nút "Gỡ các bài không truy cập được", hỏi lại và ghi rõ số bài.
-- [ ] **D. Tự quét khi mở app,** sau khi cửa sổ đã hiện; không làm chậm việc mở app và phát nhạc.
+- [x] **D. Tự quét khi mở app,** sau khi cửa sổ đã hiện; không làm chậm việc mở app và phát nhạc.
 
 Lát 4:
 - [ ] Ảnh bìa: ảnh nhúng, không có thì `cover`/`folder` `.jpg`/`.png`; nguồn tối đa 20 MB và 8000 px mỗi cạnh; lưu JPEG 320 px trong `covers/`; ảnh hỏng coi như không có. Thư mục "Không đọc thẻ" và file chưa tải về: không mở file nào kể cả bìa. UI nạp bìa ở luồng riêng, giữ tối đa 128 texture. Lưới album.

@@ -70,7 +70,7 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - DSD64 (gồm qua DoP) mới thử bằng file sin tự tạo (`examples/gapless_gen.rs`), CHƯA thử bằng file nhạc thật.
 - Chưa thử: DSD256 trở lên (cả file lẫn DoP), .dff, file nhiều kênh, DAC thứ hai (roadmap yêu cầu ít nhất 2 DAC).
 - Đã phát hành v0.1.0 ngày 2026-12-24 (tag `v0.1.0`, giấy phép MIT; đã cài và gỡ thử bộ cài đạt). Bản phát hành sau: nâng `version` rồi mới tạo ghi chú mới. Giai đoạn 4 chưa nằm trong bản phát hành nào; README vẫn mô tả v0.1.0, cập nhật khi phát hành.
-- Đang làm: giai đoạn 5 (thư viện), nhánh `feat/thu-vien`, 4 lát. Lát 1 (dữ liệu, quét, đọc thẻ, chặn tải file đám mây) đã thử tay đạt. Lát 2 (xem, tìm, phát, khôi phục danh sách trước) viết xong, chờ thử tay. Còn: 3 ổ rút và gỡ bài (gồm nút "Gỡ các bài không truy cập được"), 4 ảnh bìa.
+- Đang làm: giai đoạn 5 (thư viện), nhánh `feat/thu-vien`, 4 lát. Lát 1 (dữ liệu, quét, đọc thẻ, chặn tải file đám mây) đã thử tay đạt. Lát 2 (xem, tìm, phát, khôi phục danh sách trước) đã thử tay đạt. Lát 3 (chủ album, mở file ở luồng phụ, gỡ bài vắng mặt, tự quét khi mở app) viết xong, chờ thử tay. Còn: 4 ảnh bìa. Yêu cầu chi tiết: `docs/ARCHITECTURE.md`, mục "Giai đoạn 5, yêu cầu còn lại".
 - Quét thư viện không được làm tải file đám mây: file chưa tải về và thư mục "Không đọc thẻ" thì không mở file nào.
 - Chỗ nối còn hở theo thiết kế: hai bài khác định dạng; sửa danh sách làm đổi bài kế đã nạp (khoảng 0,1 s).
 - Lỗi tồn đọng và hướng đã thử: chưa có.
