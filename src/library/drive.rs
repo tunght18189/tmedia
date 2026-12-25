@@ -39,6 +39,9 @@ impl DriveKind {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DriveInfo {
     pub kind: DriveKind,
+    /// Chưa hỏi được (vd. NAS vừa mất kết nối), nên `kind` chỉ là phỏng đoán an toàn: không
+    /// dùng để thay loại ổ đã biết.
+    pub uncertain: bool,
     /// Vì sao kết luận như vậy.
     pub reason: String,
     /// Gốc của ổ, vd. `D:\`.
@@ -109,7 +112,10 @@ mod win {
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+        GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_DEVICE_CD_ROM, FILE_DEVICE_DISK, FILE_DEVICE_DVD,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -133,6 +139,37 @@ mod win {
     /// ổ mạng thì mang số khác hoặc không trả lời.
     const SMB: u32 = 0x0002_0000;
     const NFS: u32 = 0x0042_0000;
+
+    /// Vì sao không coi là ổ thật.
+    struct Doubt {
+        why: String,
+        /// Windows không trả lời được lúc này, khác với việc ổ trả lời là không phải đĩa.
+        temporary: bool,
+    }
+
+    impl Doubt {
+        fn sure(why: impl Into<String>) -> Self {
+            Self {
+                why: why.into(),
+                temporary: false,
+            }
+        }
+
+        /// Lời gọi vừa lỗi. Ổ không biết câu hỏi thì chắc chắn không phải ổ thật; lỗi khác có
+        /// thể chỉ là tạm thời.
+        fn last_error(why: &str) -> Self {
+            // SAFETY: không có điều kiện gì.
+            let code = unsafe { GetLastError() };
+            let unknown_question = matches!(
+                code,
+                ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER
+            );
+            Self {
+                why: format!("{why}, lỗi {code}"),
+                temporary: !unknown_question,
+            }
+        }
+    }
 
     fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
         s.encode_wide().chain([0]).collect()
@@ -183,7 +220,7 @@ mod win {
     }
 
     /// Ổ có ứng với một thiết bị đĩa thật không.
-    fn has_disk(mount: &[u16]) -> Result<(), String> {
+    fn has_disk(mount: &[u16]) -> Result<(), Doubt> {
         let mut volume = [0u16; 64];
         // SAFETY: `mount` kết thúc bằng 0; bộ đệm đúng độ dài đã khai.
         let ok = unsafe {
@@ -194,7 +231,7 @@ mod win {
             )
         };
         if ok == 0 {
-            return Err("Windows không có tên ổ đĩa cho nó".into());
+            return Err(Doubt::last_error("Windows không có tên ổ đĩa cho nó"));
         }
         // Mở chính ổ đĩa, không phải thư mục gốc: bỏ dấu gạch cuối.
         let mut name: Vec<u16> = volume.iter().copied().take_while(|c| *c != 0).collect();
@@ -202,7 +239,8 @@ mod win {
             name.pop();
         }
         name.push(0);
-        let h = Handle::query(&name, 0).ok_or("không mở được ổ để hỏi")?;
+        let h =
+            Handle::query(&name, 0).ok_or_else(|| Doubt::last_error("không mở được ổ để hỏi"))?;
         let mut num = STORAGE_DEVICE_NUMBER::default();
         let mut got = 0u32;
         // SAFETY: handle hợp lệ; bộ đệm ra đúng kiểu và kích thước, sống qua lời gọi đồng bộ.
@@ -218,18 +256,22 @@ mod win {
                 null_mut(),
             )
         };
-        if ok == 0 || (got as usize) < size_of::<STORAGE_DEVICE_NUMBER>() {
-            return Err("không ứng với đĩa vật lý nào".into());
+        if ok == 0 {
+            return Err(Doubt::last_error("không ứng với đĩa vật lý nào"));
+        }
+        if (got as usize) < size_of::<STORAGE_DEVICE_NUMBER>() {
+            return Err(Doubt::sure("trả lời thiếu số đĩa"));
         }
         match num.DeviceType {
             FILE_DEVICE_DISK | FILE_DEVICE_CD_ROM | FILE_DEVICE_DVD => Ok(()),
-            t => Err(format!("thiết bị kiểu lạ ({t})")),
+            t => Err(Doubt::sure(format!("thiết bị kiểu lạ ({t})"))),
         }
     }
 
     /// Ổ mạng có đi qua giao thức chia sẻ file thật không.
-    fn has_share(mount: &[u16]) -> Result<(), String> {
-        let h = Handle::query(mount, FILE_FLAG_BACKUP_SEMANTICS).ok_or("không kết nối được")?;
+    fn has_share(mount: &[u16]) -> Result<(), Doubt> {
+        let h = Handle::query(mount, FILE_FLAG_BACKUP_SEMANTICS)
+            .ok_or_else(|| Doubt::last_error("không kết nối được"))?;
         let mut info = FILE_REMOTE_PROTOCOL_INFO::default();
         // SAFETY: handle hợp lệ; bộ đệm đúng kiểu và kích thước.
         let ok = unsafe {
@@ -241,9 +283,9 @@ mod win {
             )
         };
         match info.Protocol {
-            _ if ok == 0 => Err("không cho biết giao thức mạng".into()),
+            _ if ok == 0 => Err(Doubt::last_error("không cho biết giao thức mạng")),
             SMB | NFS => Ok(()),
-            p => Err(format!("giao thức mạng lạ (0x{p:X})")),
+            p => Err(Doubt::sure(format!("giao thức mạng lạ (0x{p:X})"))),
         }
     }
 
@@ -256,6 +298,7 @@ mod win {
             unsafe { GetVolumePathNameW(input.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) };
         if ok == 0 {
             info.reason = "không tìm được gốc của ổ".into();
+            info.uncertain = true;
             return info;
         }
         info.mount = PathBuf::from(from_wide(&mount));
@@ -287,7 +330,10 @@ mod win {
             (DriveKind::Local, has_disk(&mount))
         };
         match (checked, kind) {
-            (Err(why), _) => info.reason = why,
+            (Err(doubt), _) => {
+                info.reason = doubt.why;
+                info.uncertain = doubt.temporary;
+            }
             (Ok(()), DriveKind::Network) => {
                 info.kind = kind;
                 info.reason = "thư mục chia sẻ trong mạng".into();

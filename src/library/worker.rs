@@ -31,6 +31,8 @@ pub enum LibraryCmd {
     /// Tắt (false) thì quét lại ngay và đọc thẻ: có thể tải nhiều file về.
     SetNoTags(i64, bool),
     Scan,
+    /// Quét rồi đọc lại thẻ của mọi bài, trừ thư mục "Không đọc thẻ" và file chưa tải về.
+    RereadTags,
     /// Đọc thẻ mọi bài chưa đọc của một thư mục album, do người dùng bấm. Có thể tải file về.
     ReadAlbum {
         root: i64,
@@ -344,13 +346,13 @@ impl Worker {
                 self.db.set_no_tags(id, on)?;
                 self.publish();
                 match self.db.root(id)? {
-                    Some(root) if !on => self.scan(vec![root]),
+                    Some(root) if !on => self.scan(vec![root], false),
                     _ => Ok(()),
                 }
             }
-            LibraryCmd::Scan => {
+            LibraryCmd::Scan | LibraryCmd::RereadTags => {
                 let roots = self.db.roots()?;
-                self.scan(roots)
+                self.scan(roots, cmd == LibraryCmd::RereadTags)
             }
             LibraryCmd::ReadAlbum { root, folder } => {
                 let Some(root) = self.db.root(root)? else {
@@ -387,25 +389,26 @@ impl Worker {
             .add_root(text, info.kind, info.trusted_serial(), no_tags)?;
         self.publish();
         match self.db.root(id)? {
-            Some(root) => self.scan(vec![root]),
+            Some(root) => self.scan(vec![root], false),
             None => Ok(()),
         }
     }
 
     // ---------- quét ----------
 
-    fn scan(&mut self, roots: Vec<RootRow>) -> rusqlite::Result<()> {
+    /// `reread`: đọc lại cả những bài không đổi.
+    fn scan(&mut self, roots: Vec<RootRow>, reread: bool) -> rusqlite::Result<()> {
         let _background = BackgroundMode::enter();
         for root in roots {
             if self.shared.stopping() {
                 break;
             }
-            self.scan_root(root)?;
+            self.scan_root(root, reread)?;
         }
         Ok(())
     }
 
-    fn scan_root(&mut self, mut root: RootRow) -> rusqlite::Result<()> {
+    fn scan_root(&mut self, mut root: RootRow, reread: bool) -> rusqlite::Result<()> {
         let shown = root.path.display().to_string();
         self.progress(0, None, &shown);
         let shared = self.shared.clone();
@@ -449,13 +452,7 @@ impl Worker {
             ));
         }
 
-        // Cùng đường dẫn nhưng nay là ổ ảo: không đọc thẻ tới khi người dùng cho phép.
-        if root.kind != DriveKind::Virtual
-            && (self.access.probe)(&root.path).kind == DriveKind::Virtual
-        {
-            self.db.set_virtual(root.id)?;
-            root.no_tags = true;
-        }
+        self.check_drive(&mut root)?;
 
         self.record_listing(&root, &found, &known)?;
         self.publish();
@@ -463,12 +460,44 @@ impl Worker {
             let mut tracks = self.db.tracks(Some(root.id))?;
             tracks.retain(|t| {
                 let stale = t.reader_version < READER_VERSION;
-                !t.missing && !t.cloud && (t.state == TagState::Pending || stale)
+                !t.missing && !t.cloud && (reread || stale || t.state == TagState::Pending)
             });
             self.read_tags(&root, tracks, false)?;
         }
         if !self.shared.stopping() && self.db.root(root.id)?.is_some_and(|r| r.online) {
             self.db.root_scanned(root.id, now_secs() as i64)?;
+        }
+        Ok(())
+    }
+
+    /// Hỏi lại loại ổ: cùng đường dẫn nhưng ổ có thể đã khác. Sửa `root` theo kết quả.
+    fn check_drive(&mut self, root: &mut RootRow) -> rusqlite::Result<()> {
+        let now = (self.access.probe)(&root.path);
+        let serial = now.trusted_serial();
+        match (now.kind, root.kind) {
+            (DriveKind::Virtual, DriveKind::Virtual) => {}
+            // Chưa hỏi được: giữ loại ổ đã biết, nhưng lần này cũng chưa dám mở file.
+            (DriveKind::Virtual, _) if now.uncertain => {
+                if !root.no_tags {
+                    self.notice(format!(
+                        "{}: chưa xác định được loại ổ ({}), lần quét này không đọc thẻ.",
+                        root.path.display(),
+                        now.reason
+                    ));
+                }
+                root.no_tags = true;
+            }
+            // Nay là ổ ảo: không đọc thẻ tới khi người dùng cho phép.
+            (DriveKind::Virtual, _) => {
+                self.db.set_virtual(root.id)?;
+                (root.kind, root.no_tags) = (DriveKind::Virtual, true);
+            }
+            // Cùng loại mà khác số sê-ri có thể là một ổ khác: giữ số cũ để còn nhận ra.
+            (new, old) if new != old || (root.serial.is_none() && serial.is_some()) => {
+                self.db.set_drive(root.id, new, serial)?;
+                (root.kind, root.serial) = (new, serial);
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -497,6 +526,7 @@ impl Worker {
                 _ => changes.push(Change::Seen {
                     root: root.id,
                     file: f.clone(),
+                    keep: !root.no_tags && !cloud,
                 }),
             }
         }
@@ -594,7 +624,8 @@ mod tests {
     struct Rig {
         tmp: tempfile::TempDir,
         opened: Arc<AtomicUsize>,
-        kind: Arc<Mutex<DriveKind>>,
+        kind: Arc<Mutex<(DriveKind, bool)>>,
+        serial: Arc<AtomicUsize>,
         /// Mỗi lần đọc chờ chừng này ms.
         slow: Arc<AtomicUsize>,
         lib: Option<LibraryHandle>,
@@ -605,7 +636,8 @@ mod tests {
             let mut rig = Self {
                 tmp: tempfile::tempdir().expect("tempdir"),
                 opened: Arc::default(),
-                kind: Arc::new(Mutex::new(kind)),
+                kind: Arc::new(Mutex::new((kind, false))),
+                serial: Arc::new(AtomicUsize::new(1)),
                 slow: Arc::default(),
                 lib: None,
             };
@@ -621,16 +653,21 @@ mod tests {
         }
         fn start(&mut self, folders: Vec<LibraryFolder>) {
             let (n, kind, slow) = (self.opened.clone(), self.kind.clone(), self.slow.clone());
+            let serial = self.serial.clone();
             let access = Access {
                 read: Box::new(move |p, recall| {
                     n.fetch_add(1, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(slow.load(Ordering::SeqCst) as u64));
                     tags::read(p, recall)
                 }),
-                probe: Box::new(move |_| DriveInfo {
-                    kind: *kind.lock().expect("khoá"),
-                    serial: Some(1),
-                    ..Default::default()
+                probe: Box::new(move |_| {
+                    let (kind, uncertain) = *kind.lock().expect("khoá");
+                    DriveInfo {
+                        kind,
+                        uncertain,
+                        serial: Some(serial.load(Ordering::SeqCst) as u32),
+                        ..Default::default()
+                    }
                 }),
             };
             self.lib = Some(LibraryHandle::spawn(self.db(), folders, access));
@@ -664,6 +701,9 @@ mod tests {
         }
         fn add(&self) -> LibraryState {
             self.run(LibraryCmd::AddRoot(self.music()))
+        }
+        fn set_drive(&self, kind: DriveKind, uncertain: bool) {
+            *self.kind.lock().expect("khoá") = (kind, uncertain);
         }
         fn opens(&self) -> usize {
             self.opened.swap(0, Ordering::SeqCst)
@@ -781,12 +821,90 @@ mod tests {
         let s = rig.add();
         assert_eq!(s.library.roots[0].serial, Some(1));
         rig.opens();
-        *rig.kind.lock().expect("khoá") = DriveKind::Virtual;
+        rig.set_drive(DriveKind::Virtual, false);
         rig.put("2.mp3", &tagged("Hai"));
         let s = rig.run(LibraryCmd::Scan);
         assert_eq!(rig.opens(), 0);
         let root = &s.library.roots[0];
         assert!(root.no_tags && root.serial.is_none());
+    }
+
+    #[test]
+    fn failed_drive_query_keeps_what_is_known() {
+        let rig = Rig::new(DriveKind::Network);
+        rig.put("1.mp3", &tagged("Một"));
+        rig.add();
+        rig.opens();
+
+        // NAS không trả lời câu hỏi về ổ: chưa mở file, nhưng không quên đó là ổ mạng.
+        rig.set_drive(DriveKind::Virtual, true);
+        rig.put("2.mp3", &tagged("Hai"));
+        let s = rig.run(LibraryCmd::Scan);
+        let root = s.library.roots[0].clone();
+        assert_eq!((root.kind, root.serial), (DriveKind::Network, Some(1)));
+        assert!(!root.no_tags);
+        assert_eq!(rig.opens(), 0);
+        assert!(s.notices[0].contains("chưa xác định được loại ổ"));
+
+        rig.set_drive(DriveKind::Network, false);
+        let s = rig.run(LibraryCmd::Scan);
+        assert_eq!((titles(&s), rig.opens()), (vec!["Một", "Hai"], 1));
+        // Cùng loại nhưng số sê-ri khác: giữ số cũ.
+        rig.serial.store(9, Ordering::SeqCst);
+        let s = rig.run(LibraryCmd::Scan);
+        assert_eq!(s.library.roots[0].serial, Some(1));
+    }
+
+    #[test]
+    fn drive_recognised_later_keeps_the_users_choice() {
+        for no_tags in [true, false] {
+            let rig = Rig::new(DriveKind::Virtual);
+            rig.put("1.mp3", &tagged("Một"));
+            let id = rig.add().library.roots[0].id;
+            rig.run(LibraryCmd::SetNoTags(id, no_tags));
+            rig.set_drive(DriveKind::Network, false);
+            let s = rig.run(LibraryCmd::Scan);
+            let root = &s.library.roots[0];
+            assert_eq!((root.kind, root.serial), (DriveKind::Network, Some(1)));
+            assert_eq!(root.no_tags, no_tags);
+        }
+    }
+
+    #[test]
+    fn reread_replaces_tags_only_when_read_again() {
+        let rig = Rig::new(DriveKind::Local);
+        for i in 0..20 {
+            rig.put(&format!("{i:02}.mp3"), &tagged(&format!("Bài {i}")));
+        }
+        let old = rig.add();
+        rig.opens();
+        rig.put("00.mp3", &tagged("Bài mới"));
+
+        // Huỷ giữa chừng: bài nào cũng vẫn có thẻ, cũ hoặc mới.
+        rig.slow.store(20, Ordering::SeqCst);
+        let n = rig.handle().state().finished;
+        rig.handle().send(LibraryCmd::RereadTags);
+        let during = rig.wait(|_| rig.opened.load(Ordering::SeqCst) >= 2);
+        rig.handle().cancel();
+        let s = rig.wait(|s| s.finished > n);
+        rig.slow.store(0, Ordering::SeqCst);
+        assert!(rig.opens() < 20);
+        for s in [&during, &s] {
+            assert!(
+                titles(s).iter().all(|t| t.starts_with("Bài")),
+                "{:?}",
+                titles(s)
+            );
+        }
+        assert_eq!(titles(&s)[1..], titles(&old)[1..]);
+
+        let s = rig.run(LibraryCmd::RereadTags);
+        assert_eq!((rig.opens(), titles(&s)[0]), (20, "Bài mới"));
+
+        // Thư mục "Không đọc thẻ": không mở gì, thẻ đã có vẫn còn.
+        rig.run(LibraryCmd::SetNoTags(s.library.roots[0].id, true));
+        let s = rig.run(LibraryCmd::RereadTags);
+        assert_eq!((rig.opens(), titles(&s)[1]), (0, "Bài 1"));
     }
 
     #[test]

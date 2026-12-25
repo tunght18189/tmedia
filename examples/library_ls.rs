@@ -24,6 +24,9 @@ fn show_drive(path: &Path) {
         None => println!("  số sê-ri:     không có"),
     }
     println!("  nhận là:      {kind} ({})", d.reason);
+    if d.uncertain {
+        println!("  (chưa hỏi được lúc này, lần quét sau sẽ hỏi lại)");
+    }
     let no_tags = d.kind == DriveKind::Virtual;
     println!(
         "  \"Không đọc thẻ\" bật sẵn: {}",

@@ -262,6 +262,15 @@ impl Db {
         Ok(())
     }
 
+    /// Nhận ra ổ thật hoặc ổ mạng: ghi lại, giữ nguyên lựa chọn "Không đọc thẻ".
+    pub fn set_drive(&self, id: i64, kind: DriveKind, serial: Option<u32>) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE roots SET kind = ?2, volume_serial = ?3 WHERE id = ?1",
+            params![id, kind.to_db(), serial],
+        )?;
+        Ok(())
+    }
+
     /// Ổ của thư mục hoá ra là ổ ảo: từ nay không tin số sê-ri, và không đọc thẻ.
     pub fn set_virtual(&self, id: i64) -> rusqlite::Result<()> {
         self.conn.execute(
@@ -304,17 +313,13 @@ impl Db {
         let tx = self.conn.transaction()?;
         for c in changes {
             match c {
-                Change::Seen { root, file } => {
+                Change::Seen { root, file, keep } => {
                     tx.prepare(
                         "INSERT INTO tracks(root_id, rel_path, size, mtime, cloud, state, added_at)
                          VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6)
                          ON CONFLICT(root_id, rel_path) DO UPDATE SET
                            size = excluded.size, mtime = excluded.mtime, cloud = excluded.cloud,
-                           state = 1, missing = 0, error = NULL, reader_version = 0,
-                           title = NULL, artists = NULL, album = NULL, album_artists = NULL,
-                           genres = NULL, track_no = NULL, disc_no = NULL, year = NULL,
-                           compilation = 0, duration_ms = NULL, codec = NULL, sample_rate = NULL,
-                           bits = NULL, channels = NULL, dsd_rate = NULL",
+                           state = 1, missing = 0, error = NULL, reader_version = 0",
                     )?
                     .execute(params![
                         root,
@@ -324,6 +329,16 @@ impl Db {
                         file.cloud_only(),
                         now
                     ])?;
+                    if !keep {
+                        tx.prepare(
+                            "UPDATE tracks SET title = NULL, artists = NULL, album = NULL, album_artists = NULL,
+                           genres = NULL, track_no = NULL, disc_no = NULL, year = NULL,
+                           compilation = 0, duration_ms = NULL, codec = NULL, sample_rate = NULL,
+                           bits = NULL, channels = NULL, dsd_rate = NULL
+                             WHERE root_id = ?1 AND rel_path = ?2",
+                        )?
+                        .execute(params![root, file.rel])?;
+                    }
                 }
                 Change::Flags { id, cloud, missing } => {
                     tx.prepare("UPDATE tracks SET cloud = ?2, missing = ?3 WHERE id = ?1")?
@@ -353,10 +368,12 @@ impl Db {
 
 #[derive(Clone, Debug)]
 pub enum Change {
-    /// File mới, hoặc nội dung đã đổi: bỏ thẻ cũ, chờ đọc lại.
+    /// File mới, hoặc nội dung đã đổi: chờ đọc lại. `keep`: giữ thẻ cũ tới khi đọc xong; không
+    /// giữ thì về tên file (khi không được phép đọc file).
     Seen {
         root: i64,
         file: FileMeta,
+        keep: bool,
     },
     Flags {
         id: i64,
@@ -459,6 +476,7 @@ mod tests {
 
     fn seen(root: i64, rel: &str) -> Change {
         Change::Seen {
+            keep: false,
             root,
             file: FileMeta {
                 rel: rel.into(),

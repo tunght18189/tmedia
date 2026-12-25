@@ -2,20 +2,24 @@
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lofty::config::ParseOptions;
+use lofty::config::{GlobalOptions, ParseOptions, apply_global_options};
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag, TagType};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::crash::quietly;
 use crate::engine::decode::{DffSource, DsfSource, Source, StreamInfo};
 
 /// Tăng khi sửa cách đọc thẻ, để lần quét sau đọc lại mọi file.
 pub const READER_VERSION: i64 = 1;
+
+/// Bộ nhớ tối đa cho một lần cấp phát khi đọc thẻ. lofty nạp cả thẻ ID3v2 một lần, gồm cả ảnh bìa
+/// nhúng, nên phải đủ cho bìa lớn. Thẻ dài hơn thì bỏ qua, bài dùng tên file.
+const MAX_TAG_BYTES: usize = 32 * 1024 * 1024;
 
 /// Dài hơn chừng này ký tự thì cắt: thẻ hỏng, hoặc lời bài hát để nhầm chỗ.
 const MAX_TEXT: usize = 500;
@@ -101,6 +105,8 @@ fn open(path: &Path, recall: bool) -> io::Result<File> {
 /// Đọc thẻ của `path`. `Err` chỉ khi không đọc được đĩa hoặc mạng; file hỏng thì trả về những gì
 /// còn hiểu được kèm `problem`.
 pub fn read(path: &Path, recall: bool) -> io::Result<ReadTags> {
+    // Tuỳ chọn của lofty là riêng từng luồng, nên đặt ngay ở đây.
+    apply_global_options(GlobalOptions::new().allocation_limit(MAX_TAG_BYTES));
     let mut file = open(path, recall)?;
     let mut magic = [0u8; 4];
     let n = file.read(&mut magic)?;
@@ -120,7 +126,7 @@ pub fn read(path: &Path, recall: bool) -> io::Result<ReadTags> {
     // Bộ đọc thẻ gặp dữ liệu lạ có thể panic: chỉ hỏng một file, không hỏng cả lần quét.
     let guarded = |f: &mut dyn FnMut() -> Result<Tags, String>| {
         let _ = (&file).seek(SeekFrom::Start(0));
-        catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err("dữ liệu lạ".into()))
+        quietly(f).unwrap_or_else(|why| Err(format!("dữ liệu lạ ({why})")))
     };
 
     let mut out = ReadTags::default();
@@ -419,6 +425,50 @@ pub(crate) mod testutil {
     }
 }
 
+/// Đếm bộ nhớ từng luồng xin, để test giới hạn thật thay vì tin vào tuỳ chọn.
+#[cfg(test)]
+mod memory {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    fn count(n: isize) {
+        let _ = NOW.try_with(|now| {
+            now.set(now.get() + n);
+            let _ = PEAK.try_with(|p| p.set(p.get().max(now.get())));
+        });
+    }
+
+    // SAFETY: chuyển nguyên mọi lời gọi cho `System`; phần đếm không cấp phát.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            count(l.size() as isize);
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            count(-(l.size() as isize));
+            unsafe { System.dealloc(p, l) }
+        }
+    }
+
+    /// Bộ nhớ nhiều nhất luồng này giữ thêm trong lúc chạy `f`.
+    pub fn peak<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let start = NOW.get();
+        PEAK.set(start);
+        let r = f();
+        (r, (PEAK.get() - start).max(0) as usize)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::testutil::*;
@@ -517,6 +567,63 @@ mod tests {
         assert_eq!(leading_number("03/12"), Some(3));
         assert_eq!(leading_number("0"), None);
         assert_eq!(leading_number("abc"), None);
+    }
+
+    /// File nhỏ nhưng khai thẻ hàng trăm MB: bị từ chối, không xin chừng ấy bộ nhớ.
+    #[test]
+    fn huge_declared_sizes_do_not_use_memory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // Kích thước lớn nhất thẻ ID3v2 khai được: 256 MB.
+        let mut huge = id3(FRAMES);
+        huge[6..10].copy_from_slice(&[0x7F; 4]);
+        // Thẻ bình thường nhưng một frame khai 256 MB.
+        let mut frame = id3(FRAMES);
+        frame[14..18].copy_from_slice(&[0x7F; 4]);
+        // FLAC: chuỗi đầu tiên của VORBIS_COMMENT khai 4 GB; MP4: atom khai gần 4 GB.
+        let mut flac = b"fLaC\x00\x00\x00\x22".to_vec();
+        flac.extend([0x10, 0, 0x10, 0, 0, 0, 0, 0, 0, 0]);
+        flac.extend([0x0A, 0xC4, 0x42, 0xF0, 0, 0, 0xAC, 0x44]);
+        flac.extend([0; 16]);
+        flac.extend([
+            0x84, 0, 0, 8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        let mut mp4 = b"\x00\x00\x00\x14ftypM4A \x00\x00\x00\x00M4A ".to_vec();
+        mp4.extend(b"\xFF\xFF\xFF\x00moov\xFF\xFF\xFE\x00udta\xFF\xFF\xFD\x00meta");
+        for (name, bytes) in [
+            ("a.mp3", mp3(&huge, 40)),
+            ("a.dsf", dsf(&huge)),
+            ("a.dff", dff(&huge)),
+            ("a.wav", wav(&huge)),
+            ("b.mp3", mp3(&frame, 40)),
+            ("b.dsf", dsf(&frame)),
+            ("b.dff", dff(&frame)),
+            ("b.wav", wav(&frame)),
+            ("c.flac", flac),
+            ("c.m4a", mp4),
+        ] {
+            let path = write(tmp.path(), name, &bytes);
+            let (r, peak) = memory::peak(|| read(&path, false));
+            assert!(r.is_ok(), "{name}: {r:?}");
+            assert!(
+                peak <= MAX_TAG_BYTES + (4 << 20),
+                "{name}: {} MB",
+                peak >> 20
+            );
+        }
+        // Phần nhạc của file có thẻ hỏng vẫn đọc được thông số.
+        let r = read(&tmp.path().join("a.dsf"), false).expect("đọc được");
+        assert!(r.problem.is_some() && r.tags.duration_ms.is_some());
+    }
+
+    /// Bìa nhúng lớn (thường gặp ở bản hi-res) không làm mất thẻ.
+    #[test]
+    fn large_embedded_cover_does_not_lose_the_tags() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let picture = "x".repeat(20 << 20);
+        let tag = id3(&[("TIT2", "Diễm Xưa"), ("APIC", &picture)]);
+        let r = read(&write(tmp.path(), "a.dsf", &dsf(&tag)), false).expect("đọc được");
+        assert_eq!(r.problem, None);
+        assert_eq!(r.tags.title.as_deref(), Some("Diễm Xưa"));
     }
 
     /// File cắt cụt hoặc bị phá ở chỗ bất kỳ: không panic ra ngoài, không báo nhầm là mất ổ.

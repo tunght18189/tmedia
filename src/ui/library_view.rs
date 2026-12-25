@@ -19,6 +19,7 @@ const VIRTUAL_WHY: &str = "Đây là ổ ảo (đám mây) hoặc TMedia không 
 enum Confirm {
     RemoveRoot(i64),
     ReadTags(i64),
+    RereadAll,
 }
 
 #[derive(Debug, Default)]
@@ -105,6 +106,12 @@ impl LibraryView {
                 .clicked()
             {
                 actions.push(UiAction::Library(LibraryCmd::Scan));
+            }
+            if ui
+                .add_enabled(can_scan, egui::Button::new("Đọc lại toàn bộ thẻ…"))
+                .clicked()
+            {
+                self.confirm = Some(Confirm::RereadAll);
             }
             ui.weak(format!("{} bài", lib.tracks.len()));
             if let Some(p) = &s.progress {
@@ -262,20 +269,39 @@ impl LibraryView {
 
     fn confirmation(&mut self, ctx: &egui::Context, lib: &Library, actions: &mut Vec<UiAction>) {
         let Some(confirm) = self.confirm else { return };
-        let (Confirm::RemoveRoot(id) | Confirm::ReadTags(id)) = confirm;
-        let Some(root) = lib.roots.iter().find(|r| r.id == id) else {
+        let id = match confirm {
+            Confirm::RemoveRoot(id) | Confirm::ReadTags(id) => Some(id),
+            Confirm::RereadAll => None,
+        };
+        let root = lib.roots.iter().find(|r| Some(r.id) == id);
+        if id.is_some() && root.is_none() {
             self.confirm = None;
             return;
-        };
+        }
         let (title, text, button, cmd) = match confirm {
-            Confirm::RemoveRoot(_) => (
+            Confirm::RereadAll => {
+                let quiet = |id| lib.roots.iter().any(|r| r.id == id && r.no_tags);
+                let ready = |t: &&Track| !t.missing && !t.cloud && !quiet(t.root);
+                let n = lib.tracks.iter().filter(ready).count();
+                (
+                    "Đọc lại toàn bộ thẻ?",
+                    format!(
+                        "TMedia sẽ mở lại {n} file, có thể mất nhiều phút. Bỏ qua thư mục \
+                         \"Không đọc thẻ\" và file chưa tải về. Thẻ cũ được giữ tới khi đọc xong \
+                         thẻ mới."
+                    ),
+                    "Đọc lại",
+                    LibraryCmd::RereadTags,
+                )
+            }
+            Confirm::RemoveRoot(id) => (
                 "Gỡ thư mục khỏi thư viện?",
                 "Các bài của thư mục này biến khỏi thư viện. File nhạc trên đĩa không bị xoá."
                     .to_string(),
                 "Gỡ",
                 LibraryCmd::RemoveRoot(id),
             ),
-            Confirm::ReadTags(_) => {
+            Confirm::ReadTags(id) => {
                 let u = lib.unread(|t| t.root == id);
                 (
                     "Cho phép đọc thẻ?",
@@ -294,7 +320,9 @@ impl LibraryView {
         let modal = egui::Modal::new(egui::Id::unique("xac-nhan-thu-vien")).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.heading(title);
-            ui.label(root.path.display().to_string());
+            if let Some(r) = root {
+                ui.label(r.path.display().to_string());
+            }
             ui.add_space(4.0);
             ui.label(text);
             ui.add_space(8.0);
@@ -423,9 +451,15 @@ mod tests {
             (actions, texts.collect())
         }
         fn click(&mut self, label: &str) -> Vec<UiAction> {
+            self.click_if(label, |t| t.starts_with(label))
+        }
+        fn click_exact(&mut self, label: &str) -> Vec<UiAction> {
+            self.click_if(label, |t| t == label)
+        }
+        fn click_if(&mut self, label: &str, is: impl Fn(&str) -> bool) -> Vec<UiAction> {
             self.frame(vec![]);
             let texts = self.frame(vec![]).1;
-            let found = texts.iter().rev().find(|(t, _)| t.starts_with(label));
+            let found = texts.iter().rev().find(|(t, _)| is(t));
             let (_, rect) = found.unwrap_or_else(|| panic!("không thấy {label}: {texts:?}"));
             let pos = rect.center();
             let button = |pressed| egui::Event::PointerButton {
@@ -497,6 +531,20 @@ mod tests {
         let want = UiAction::Library(LibraryCmd::SetNoTags(1, false));
         assert_eq!(s.click("Cho phép đọc"), [want]);
         assert!(s.view.confirm.is_none());
+    }
+
+    #[test]
+    fn rereading_all_tags_asks_first() {
+        let mut s = screen(state(12));
+        assert_eq!(s.click("Đọc lại toàn bộ thẻ…"), []);
+        // Thư mục này đặt "Không đọc thẻ" nên không file nào được mở.
+        let texts = s.frame(vec![]).1;
+        assert!(texts.iter().any(|(t, _)| t.contains("mở lại 0 file")));
+        assert_eq!(s.click("Huỷ"), []);
+        s.click("Đọc lại toàn bộ thẻ…");
+        let want = UiAction::Library(LibraryCmd::RereadTags);
+        // Nút trong hộp có đúng chữ này; nút trên thanh dài hơn.
+        assert_eq!(s.click_exact("Đọc lại"), [want]);
     }
 
     #[test]

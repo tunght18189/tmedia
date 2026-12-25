@@ -1,8 +1,10 @@
 //! Ghi `crash.log` khi panic hoặc khi app không khởi động được.
 
 use std::backtrace::Backtrace;
+use std::cell::{Cell, RefCell};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,18 +27,41 @@ pub fn write_crash(
     f.flush()
 }
 
+thread_local! {
+    /// Luồng này đang chạy [`quietly`].
+    static QUIET: Cell<bool> = const { Cell::new(false) };
+    static QUIET_MESSAGE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn message_of(payload: &dyn std::any::Any) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "(panic không có thông điệp)".to_string()
+    }
+}
+
+/// Chạy `f` trên dữ liệu không đáng tin (thẻ nhạc). Panic trong `f` thành `Err` kèm lý do, không
+/// ghi `crash.log`. Chỉ áp dụng cho luồng đang gọi: panic ở luồng khác vẫn được ghi.
+pub fn quietly<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    let outer = QUIET.replace(true);
+    let result = catch_unwind(AssertUnwindSafe(f));
+    QUIET.set(outer);
+    let seen = QUIET_MESSAGE.take();
+    result.map_err(|p| seen.unwrap_or_else(|| message_of(&*p)))
+}
+
 /// Cài panic hook ghi vào `log_path`, sau đó vẫn gọi hook mặc định.
 pub fn install_hook(log_path: PathBuf) {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let payload = info.payload();
-        let message = if let Some(s) = payload.downcast_ref::<&str>() {
-            (*s).to_string()
-        } else if let Some(s) = payload.downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "(panic không có thông điệp)".to_string()
-        };
+        let message = message_of(info.payload());
+        if QUIET.get() {
+            QUIET_MESSAGE.set(Some(message));
+            return;
+        }
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
@@ -106,6 +131,26 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("khong-co").join("crash.log");
         assert!(write_crash(&log, "0", "x", "y", "").is_err());
+    }
+
+    #[test]
+    fn quiet_panics_are_not_logged_but_others_are() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("crash.log");
+        install_hook(log.clone());
+        assert_eq!(quietly(|| 5), Ok(5));
+        let r = quietly(|| {
+            // Panic ở luồng khác trong lúc đó vẫn phải được ghi.
+            let other = std::thread::spawn(|| panic!("luồng khác hỏng"));
+            assert!(other.join().is_err());
+            panic!("thẻ hỏng {}", 7)
+        });
+        assert_eq!(r, Err::<(), _>("thẻ hỏng 7".to_string()));
+        // Sau đó luồng này lại ghi như cũ.
+        assert!(catch_unwind(|| panic!("hỏng thật")).is_err());
+        let text = std::fs::read_to_string(&log).expect("có crash.log");
+        assert!(text.contains("luồng khác hỏng") && text.contains("hỏng thật"));
+        assert!(!text.contains("thẻ hỏng 7"));
     }
 
     #[test]
