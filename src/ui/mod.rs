@@ -8,12 +8,21 @@ use eframe::egui;
 use crate::engine::decode::{StreamInfo, StreamKind, dsd_multiple};
 use crate::engine::output::{DeviceInfo, ShareMode};
 use crate::engine::player::position::{format_time, fraction_of};
-use crate::engine::player::{Command, PlayState, PlayerStatus};
+use crate::engine::player::{Command, ItemId, PlayState, PlayerStatus, Repeat};
 use crate::settings::{DOP_LEVELS, DeviceProfile};
 
 pub mod about;
 pub mod devices;
 pub mod dop_dialog;
+pub mod queue_view;
+
+use queue_view::QueueView;
+
+const KEY_HINT: &str =
+    "Space: phát/tạm dừng · Enter: phát bài đang chọn · Delete: xoá khỏi danh sách";
+
+/// Màu cảnh báo.
+const WARN: egui::Color32 = egui::Color32::from_rgb(230, 160, 60);
 
 /// Phiên bản hiện ở góc cửa sổ, vd. "v0.1.0".
 const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -22,7 +31,15 @@ const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
     Player(Command),
-    OpenDialog,
+    /// Mở hộp chọn file hoặc thư mục.
+    Pick {
+        folder: bool,
+        /// Thêm vào cuối danh sách, thay vì thay cả danh sách.
+        add: bool,
+    },
+    CancelScan,
+    /// Phát đích danh một bài trong danh sách.
+    Jump(ItemId),
     RefreshDevices,
     /// `None`: mặc định của Windows.
     SelectDevice(Option<DeviceInfo>),
@@ -46,18 +63,18 @@ pub fn slider_to_gain(p: f32) -> f32 {
     p * p
 }
 
-/// Lấy mọi sự kiện phím Space không kèm phím bổ trợ ra khỏi `events` (để nút đang focus không
-/// nhận thêm), và trả true nếu có một lần nhấn mới. Sự kiện lặp khi giữ phím bị bỏ qua.
-pub fn take_space_press(events: &mut Vec<egui::Event>) -> bool {
+/// Lấy mọi sự kiện của phím `wanted` không kèm phím bổ trợ ra khỏi `events` (để nút đang focus
+/// không nhận thêm), và trả true nếu có một lần nhấn mới. Sự kiện lặp khi giữ phím bị bỏ qua.
+pub fn take_key_press(events: &mut Vec<egui::Event>, wanted: egui::Key) -> bool {
     let mut fresh = false;
     events.retain(|e| match e {
         egui::Event::Key {
-            key: egui::Key::Space,
+            key,
             pressed,
             repeat,
             modifiers,
             ..
-        } if modifiers.is_none() => {
+        } if *key == wanted && modifiers.is_none() => {
             if *pressed && !*repeat {
                 fresh = true;
             }
@@ -66,6 +83,10 @@ pub fn take_space_press(events: &mut Vec<egui::Event>) -> bool {
         _ => true,
     });
     fresh
+}
+
+pub fn take_space_press(events: &mut Vec<egui::Event>) -> bool {
+    take_key_press(events, egui::Key::Space)
 }
 
 /// Giữ giá trị thanh seek ổn định: đang kéo thì không nhảy theo vị trí phát; vừa thả thì giữ
@@ -196,6 +217,7 @@ pub struct UiState {
     pub seek: SeekBar,
     /// Vị trí thanh âm lượng 0..=1.
     pub volume: f32,
+    pub queue: QueueView,
 }
 
 impl UiState {
@@ -203,6 +225,7 @@ impl UiState {
         Self {
             seek: SeekBar::default(),
             volume: volume.clamp(0.0, 1.0),
+            queue: QueueView::default(),
         }
     }
 }
@@ -219,6 +242,12 @@ pub struct UiView<'a> {
     pub selected_id: Option<&'a str>,
     /// Cấu hình đã lưu của thiết bị đang chọn.
     pub profile: DeviceProfile,
+    /// Đang quét thư mục: số file đã thấy.
+    pub scanning: Option<usize>,
+    /// Báo nhẹ về lần quét vừa xong.
+    pub scan_notice: Option<&'a str>,
+    /// Có hộp thoại của app đang mở: danh sách không nhận phím.
+    pub dialog_open: bool,
 }
 
 /// Màn hình chính.
@@ -228,12 +257,17 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
     egui::Panel::bottom("phien-ban")
         .show_separator_line(false)
         .show(ui, |ui| {
+            // Nút phiên bản trước, để dòng gợi ý dài không đẩy mất nó.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let text = egui::RichText::new(APP_VERSION).weak();
                 let button = egui::Button::new(text).frame(false);
                 if ui.add(button).on_hover_text("Giới thiệu").clicked() {
                     actions.push(UiAction::About);
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let text = egui::RichText::new(KEY_HINT).weak();
+                    ui.add(egui::Label::new(text).truncate());
+                });
             });
         });
     egui::CentralPanel::default().show(ui, |ui| {
@@ -252,7 +286,7 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         ui.add_space(6.0);
 
         // Thông báo.
-        let warn = egui::Color32::from_rgb(230, 160, 60);
+        let warn = WARN;
         if let Some(name) = view.device_missing {
             ui.colored_label(
                 warn,
@@ -265,6 +299,12 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         if let Some(e) = &s.error {
             ui.colored_label(warn, e.to_string());
         }
+        if let Some(n) = &s.notice {
+            ui.colored_label(warn, n);
+        }
+        if let Some(n) = view.scan_notice {
+            ui.colored_label(warn, n);
+        }
         if let Some(t) = hold_notice(s) {
             ui.colored_label(warn, t);
         }
@@ -272,10 +312,11 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
 
         // Nút điều khiển.
         let has_track = s.info.is_some();
-        let can_play = has_track && view.device_missing.is_none();
-        ui.horizontal(|ui| {
-            if ui.button("Mở file…").clicked() {
-                actions.push(UiAction::OpenDialog);
+        let has_items = !s.queue.items.is_empty();
+        let can_play = (has_track || has_items) && view.device_missing.is_none();
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(has_track, egui::Button::new("Trước")).clicked() {
+                actions.push(UiAction::Player(Command::Previous));
             }
             let label = if s.state == PlayState::Playing {
                 "Tạm dừng"
@@ -290,6 +331,20 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
                 .clicked()
             {
                 actions.push(UiAction::Player(Command::Stop));
+            }
+            if ui.add_enabled(has_items, egui::Button::new("Kế")).clicked() {
+                actions.push(UiAction::Player(Command::Next));
+            }
+            ui.separator();
+            if ui.selectable_label(s.queue.shuffle, "Trộn bài").clicked() {
+                actions.push(UiAction::Player(Command::SetShuffle(!s.queue.shuffle)));
+            }
+            let (label, next) = repeat_button(s.queue.repeat);
+            if ui
+                .selectable_label(s.queue.repeat != Repeat::Off, label)
+                .clicked()
+            {
+                actions.push(UiAction::Player(Command::SetRepeat(next)));
             }
         });
         ui.add_space(6.0);
@@ -391,10 +446,53 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         draw_output_options(ui, &view.profile, can, &mut actions);
         ui.add_space(8.0);
         ui.small(format_line(s));
-        ui.add_space(12.0);
-        ui.weak("Space: phát/tạm dừng · Kéo thả file vào cửa sổ để phát");
+        ui.separator();
+        draw_queue(ui, state, view, &mut actions);
     });
     actions
+}
+
+/// Nhãn nút lặp, và chế độ kế tiếp khi bấm.
+fn repeat_button(r: Repeat) -> (&'static str, Repeat) {
+    match r {
+        Repeat::Off => ("Lặp: tắt", Repeat::All),
+        Repeat::All => ("Lặp: tất cả", Repeat::One),
+        Repeat::One => ("Lặp: một bài", Repeat::Off),
+    }
+}
+
+/// Hàng nút mở/thêm/xoá và danh sách đang phát.
+fn draw_queue(ui: &mut egui::Ui, state: &mut UiState, view: &UiView, actions: &mut Vec<UiAction>) {
+    let q = &view.status.queue;
+    ui.horizontal_wrapped(|ui| {
+        for (label, folder, add) in [
+            ("Mở file…", false, false),
+            ("Mở thư mục…", true, false),
+            ("Thêm file…", false, true),
+            ("Thêm thư mục…", true, true),
+        ] {
+            if ui.button(label).clicked() {
+                actions.push(UiAction::Pick { folder, add });
+            }
+        }
+        let clear = egui::Button::new("Xoá hết");
+        if ui.add_enabled(!q.items.is_empty(), clear).clicked() {
+            state.queue.clear_pressed(q, actions);
+        }
+        let mut text = format!("{} bài", q.items.len());
+        if state.queue.selected() > 0 {
+            text.push_str(&format!(" · chọn {}", state.queue.selected()));
+        }
+        ui.weak(text);
+        if let Some(n) = view.scanning {
+            ui.spinner();
+            ui.label(format!("Đang quét: {n} file"));
+            if ui.button("Huỷ quét").clicked() {
+                actions.push(UiAction::CancelScan);
+            }
+        }
+    });
+    state.queue.draw(ui, q, !view.dialog_open, actions);
 }
 
 /// Exclusive và DoP của thiết bị đang chọn. `can` = false khi dùng "mặc định của Windows" hoặc
@@ -455,6 +553,33 @@ fn draw_output_options(
 mod tests {
     use super::*;
     use crate::engine::output::{NegotiatedFormat, SampleLayout, WireFormat};
+
+    fn view_of(status: &PlayerStatus) -> UiView<'_> {
+        UiView {
+            status,
+            devices: &[],
+            devices_loading: false,
+            device_list_error: None,
+            device_missing: None,
+            selected_id: None,
+            profile: DeviceProfile::default(),
+            scanning: None,
+            scan_notice: None,
+            dialog_open: false,
+        }
+    }
+
+    #[test]
+    fn repeat_button_cycles_through_all_modes() {
+        let mut r = Repeat::Off;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.push(r);
+            r = repeat_button(r).1;
+        }
+        assert_eq!(seen, [Repeat::Off, Repeat::All, Repeat::One]);
+        assert_eq!(r, Repeat::Off);
+    }
 
     #[test]
     fn volume_curve_is_square_and_clamped() {
@@ -577,13 +702,9 @@ mod tests {
             let mut state = UiState::new(0.3);
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let view = UiView {
-                    status: &status,
-                    devices: &[],
-                    devices_loading: false,
-                    device_list_error: None,
-                    device_missing: None,
                     selected_id: selected,
                     profile: profile.clone(),
+                    ..view_of(&status)
                 };
                 assert_eq!(draw_main(ui, &mut state, &view), []);
             });
@@ -613,16 +734,7 @@ mod tests {
             };
             let mut actions = Vec::new();
             let mut out = ctx.run_ui(input, |ui| {
-                let view = UiView {
-                    status: &status,
-                    devices: &[],
-                    devices_loading: false,
-                    device_list_error: None,
-                    device_missing: None,
-                    selected_id: None,
-                    profile: DeviceProfile::default(),
-                };
-                actions.extend(draw_main(ui, &mut state, &view));
+                actions.extend(draw_main(ui, &mut state, &view_of(&status)));
             });
             out.textures_delta.clear();
             let version = out.shapes.iter().find_map(|s| match &s.shape {

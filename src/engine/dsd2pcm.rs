@@ -5,11 +5,15 @@
 //!
 //! Cửa sổ của mẫu ra `n` có tâm đúng tại bit `n * ratio`, nên không có trễ phải bù thêm. Kết quả
 //! chỉ phụ thuộc các byte trong cửa sổ: seek rồi đọc giống hệt đọc liên tục.
+//!
+//! Nối bài: xếp bit của bài sau ngay sau bit của bài trước rồi lọc tiếp trên cùng lưới mẫu, nên mẫu
+//! ra trùng với khi hai bài là một file. Xem [`DsdTail`].
 
 use std::f64::consts::PI;
 
+use super::decode::dsd_join::{BitQueue, PcmTail, TailBits};
 use super::decode::{
-    Block, DSD_SILENCE, DecodeError, ReadStatus, Source, StreamInfo, StreamKind, dsd_multiple,
+    Block, DecodeError, DsdTail, ReadStatus, Source, StreamInfo, StreamKind, dsd_multiple,
 };
 
 /// Phẳng tới đây.
@@ -108,10 +112,17 @@ pub struct Dsd2PcmSource {
     half: usize,
     /// Số byte DSD (mỗi kênh) cho một mẫu ra.
     step: usize,
-    /// Byte chờ lọc của từng kênh; byte đầu là đầu cửa sổ của frame `next`.
-    pending: Vec<Vec<u8>>,
-    next: u64,
+    /// Bit chờ lọc; bắt đầu ở đầu cửa sổ của frame kế tiếp.
+    pending: BitQueue,
+    /// Số frame chưa trả, kể cả frame nhận từ bài trước.
+    left: u64,
+    /// Số frame thuộc riêng bài này (nối bài thì có thể ít hơn `total` một frame).
+    own: u64,
+    /// Tổng số bit mỗi kênh, và số bit chưa đọc.
+    total_bits: u64,
+    bits_left: u64,
     inner_eof: bool,
+    hold_tail: bool,
     block: Block,
 }
 
@@ -148,36 +159,68 @@ impl Dsd2PcmSource {
             half,
             step: ratio as usize / 8,
             // Trước đầu bài là im lặng.
-            pending: vec![vec![DSD_SILENCE; half]; channels],
-            next: 0,
+            pending: BitQueue::new(channels, half),
+            left: total,
+            own: total,
+            total_bits: bits,
+            bits_left: bits,
             inner_eof: false,
+            hold_tail: false,
             block: Block::default(),
         })
     }
 
-    /// Đọc nguồn tới khi mỗi kênh có ít nhất `need` byte; hết bài thì thêm im lặng.
+    /// Giữ các frame cuối mà cửa sổ tràn qua cuối bài cho [`Source::take_tail`].
+    pub fn holding_tail(mut self) -> Self {
+        self.hold_tail = true;
+        self
+    }
+
+    fn window(&self) -> usize {
+        self.half * 2
+    }
+
+    /// Số byte để lọc được `frames` frame kế tiếp (luôn đủ để bỏ `frames * step` byte sau đó).
+    fn bytes_for(&self, frames: usize) -> usize {
+        match frames {
+            0 => 0,
+            n => (n - 1) * self.step + self.window(),
+        }
+    }
+
+    /// Đọc nguồn tới khi mỗi kênh có ít nhất `need` byte, hoặc hết bài.
     fn fill(&mut self, need: usize) -> Result<(), DecodeError> {
-        let ch = self.pending.len();
-        while self.pending[0].len() < need {
-            if !self.inner_eof {
-                match self.inner.read(&mut self.block)? {
-                    ReadStatus::EndOfStream => self.inner_eof = true,
-                    ReadStatus::Data => {
-                        let Block::Dsd(bytes) = &self.block else {
-                            return Err(DecodeError::Corrupt("nguồn DSD trả PCM".into()));
-                        };
-                        for (c, p) in self.pending.iter_mut().enumerate() {
-                            p.extend(bytes.iter().skip(c).step_by(ch));
-                        }
-                    }
-                }
-            } else {
-                for p in &mut self.pending {
-                    p.resize(need, DSD_SILENCE);
+        let ch = u64::from(self.info.channels);
+        while self.pending.len() < need && !self.inner_eof {
+            match self.inner.read(&mut self.block)? {
+                ReadStatus::EndOfStream => self.inner_eof = true,
+                ReadStatus::Data => {
+                    let Block::Dsd(bytes) = &self.block else {
+                        return Err(DecodeError::Corrupt("nguồn DSD trả PCM".into()));
+                    };
+                    let valid = (bytes.len() as u64 / ch * 8).min(self.bits_left);
+                    self.pending.push(bytes, valid);
+                    self.bits_left -= valid;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Lọc `frames` frame kế tiếp; `pending` phải có đủ [`Self::bytes_for`] byte.
+    fn filter(&self, pending: &BitQueue, frames: usize, buf: &mut Vec<f32>) {
+        let ch = pending.channels().len();
+        buf.clear();
+        buf.resize(frames * ch, 0.0);
+        for (c, p) in pending.channels().iter().enumerate() {
+            for (dst, w) in buf[c..]
+                .iter_mut()
+                .step_by(ch)
+                .zip(p.windows(self.window()).step_by(self.step))
+            {
+                *dst = convolve(&self.tables, w) as f32;
+            }
+        }
     }
 }
 
@@ -189,33 +232,33 @@ impl Source for Dsd2PcmSource {
     fn read(&mut self, out: &mut Block) -> Result<ReadStatus, DecodeError> {
         let buf = out.pcm_mut();
         buf.clear();
-        let frames = (self.total - self.next).min(FRAMES_PER_READ) as usize;
+        let mut frames = self.left.min(FRAMES_PER_READ) as usize;
         if frames == 0 {
             return Ok(ReadStatus::EndOfStream);
         }
-        let window = self.half * 2;
-        // Đủ cho frame cuối, và đủ để bỏ `frames * step` byte sau khi lọc.
-        self.fill((frames * self.step).max((frames - 1) * self.step + window))?;
-
-        let ch = self.pending.len();
-        buf.resize(frames * ch, 0.0);
-        for (c, p) in self.pending.iter_mut().enumerate() {
-            for (dst, w) in buf[c..]
-                .iter_mut()
-                .step_by(ch)
-                .zip(p.windows(window).step_by(self.step))
-            {
-                *dst = convolve(&self.tables, w) as f32;
+        let need = self.bytes_for(frames);
+        self.fill(need)?;
+        if self.pending.len() < need {
+            if self.hold_tail {
+                let spare = self.pending.len().checked_sub(self.window());
+                frames = spare.map_or(0, |s| s / self.step + 1);
+                if frames == 0 {
+                    return Ok(ReadStatus::EndOfStream);
+                }
+            } else {
+                self.pending.pad(need);
             }
-            p.drain(..frames * self.step);
         }
-        self.next += frames as u64;
+        self.filter(&self.pending, frames, buf);
+        self.pending.drop_front(frames * self.step);
+        self.left -= frames as u64;
         Ok(ReadStatus::Data)
     }
 
     fn seek(&mut self, frame: u64) -> Result<u64, DecodeError> {
+        self.own = self.total;
         if frame >= self.total {
-            self.next = self.total;
+            self.left = 0;
             return Ok(self.total);
         }
         // Lùi nửa cửa sổ để nạp bộ lọc; phần trước đầu bài là im lặng.
@@ -225,13 +268,61 @@ impl Source for Dsd2PcmSource {
         if self.inner.seek(start * 8)? != start * 8 {
             return Err(DecodeError::Corrupt("seek DSD lệch vị trí".into()));
         }
-        for p in &mut self.pending {
-            p.clear();
-            p.resize(lead, DSD_SILENCE);
-        }
+        self.pending.reset(lead);
+        self.bits_left = self.total_bits.saturating_sub(start * 8);
         self.inner_eof = false;
-        self.next = frame;
+        self.left = self.total - frame;
         Ok(frame)
+    }
+
+    fn take_tail(&mut self) -> Option<DsdTail> {
+        // Đọc dở (hoặc đọc lỗi) thì chưa có phần cuối nào.
+        if !self.hold_tail || !self.inner_eof || self.left == 0 {
+            return None;
+        }
+        let frames = self.left as usize;
+        let mut full = self.pending.clone();
+        full.pad(self.bytes_for(frames));
+        let mut padded = Vec::new();
+        self.filter(&full, frames, &mut padded);
+        let own = self.left.min(self.own) as usize;
+        self.left = 0;
+        let bits = TailBits::Pcm(PcmTail {
+            dsd_rate: self.inner.info().sample_rate,
+            bits: self.pending.clone(),
+        });
+        let channels = usize::from(self.info.channels);
+        Some(DsdTail::new(bits, padded, channels, own))
+    }
+
+    fn start_after(&mut self, tail: &DsdTail) -> Result<Vec<f32>, DecodeError> {
+        let t = match &tail.bits {
+            TailBits::Pcm(t)
+                if t.dsd_rate == self.inner.info().sample_rate
+                    && t.bits.channels().len() == self.pending.channels().len() =>
+            {
+                t
+            }
+            _ => return Ok(tail.padded().to_vec()),
+        };
+        self.pending = t.bits.clone();
+        let owed = tail.frames();
+        // Tâm của frame đầu tiên thuộc bài này, tính từ bit đầu của bài: 0 nếu bài trước chia hết
+        // cho hệ số hạ mẫu, không thì lưới của bài trước chạy tiếp.
+        let first = ((self.half + owed * self.step) as u64 * 8).saturating_sub(t.bits.bits());
+        let own = self.total_bits.saturating_sub(first);
+        self.own = own.div_ceil(self.step as u64 * 8);
+        self.left = owed as u64 + self.own;
+        let need = self.bytes_for(owed);
+        self.fill(need)?;
+        if self.pending.len() < need {
+            return Ok(Vec::new());
+        }
+        let mut head = Vec::new();
+        self.filter(&self.pending, owed, &mut head);
+        self.pending.drop_front(owed * self.step);
+        self.left = self.own;
+        Ok(head)
     }
 }
 
@@ -241,9 +332,10 @@ mod tests {
 
     use super::*;
     use crate::engine::decode::testutil::{
-        DsfSpec, FailAfter, dff_bytes, dsf_bytes, noise_bytes, sigma_delta_sine,
+        DsfSpec, FailAfter, bit_slice, dff_bytes, dsf_bytes, noise_bytes, sigma_delta_sine,
     };
     use crate::engine::decode::{DffSource, DsfSource};
+    use crate::engine::player::testing::{Rng, random_seed};
 
     const DSD64: u32 = 2_822_400;
     const RATES: [u32; 8] = [
@@ -554,5 +646,201 @@ mod tests {
             }
         };
         assert!(matches!(err, DecodeError::Io(e) if e.kind() == ErrorKind::NotConnected));
+    }
+
+    // ---------- nối bài ----------
+
+    /// Bộ lọc viết thẳng, không chia khối: cả bài, im lặng DSD hai đầu, cửa sổ tâm ở `n * ratio`.
+    fn reference(chan: &[u8], bits: usize, rate: u32) -> Vec<f32> {
+        let tables = build_tables(&design(rate));
+        let (window, half) = (tables.len(), tables.len() / 2);
+        let ratio = rate as usize / dsd_multiple(rate).map_or(0, |(_, b)| b as usize * 2);
+        let mut all = vec![0x69; half];
+        all.extend(bit_slice(chan, 0, bits));
+        if !bits.is_multiple_of(8) {
+            *all.last_mut().expect("có byte") |= 0x69 & 0xFF >> (bits % 8);
+        }
+        all.resize(all.len() + window, 0x69);
+        (0..bits.div_ceil(ratio))
+            .map(|n| convolve(&tables, &all[n * ratio / 8..][..window]) as f32)
+            .collect()
+    }
+
+    fn piece(chans: &[Vec<u8>], from: usize, to: usize, rate: u32) -> Dsd2PcmSource {
+        let part: Vec<_> = chans
+            .iter()
+            .map(|c| bit_slice(c, from, to - from))
+            .collect();
+        let spec = DsfSpec {
+            rate,
+            sample_count: Some((to - from) as u64),
+            ..Default::default()
+        };
+        from_dsf(dsf_bytes(&part, &spec))
+    }
+
+    /// Nối như worker. Trả mẫu của từng bài: các frame cuối tính cho bài trước.
+    fn play(sources: impl IntoIterator<Item = Dsd2PcmSource>) -> Vec<Vec<f32>> {
+        let mut tracks: Vec<Vec<f32>> = Vec::new();
+        let mut tail: Option<DsdTail> = None;
+        for s in sources {
+            let mut s = s.holding_tail();
+            if let Some(t) = tail.take() {
+                let end = s.start_after(&t).expect("nối");
+                tracks.last_mut().expect("có bài trước").extend(end);
+            }
+            tracks.push(read_all(&mut s));
+            tail = s.take_tail();
+            assert!(s.take_tail().is_none(), "chỉ lấy được một lần");
+        }
+        if let Some(t) = tail {
+            tracks.last_mut().expect("có bài").extend(t.padded());
+        }
+        tracks
+    }
+
+    fn same(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    #[test]
+    fn single_track_output_is_unchanged() {
+        for rate in RATES {
+            for bits in [1, 13, 100, 999, 40_001, 160_000] {
+                let chans = [noise_bytes(1, 20_000), noise_bytes(2, 20_000)];
+                let (l, r) = (
+                    reference(&chans[0], bits, rate),
+                    reference(&chans[1], bits, rate),
+                );
+                let want: Vec<f32> = l.iter().zip(&r).flat_map(|(l, r)| [*l, *r]).collect();
+                let got = read_all(&mut piece(&chans, 0, bits, rate));
+                assert!(same(&got, &want), "{rate}, {bits} bit");
+                // Bài lẻ trong player đi đường giữ phần cuối.
+                let got = play([piece(&chans, 0, bits, rate)]).concat();
+                assert!(same(&got, &want), "{rate}, {bits} bit, giữ phần cuối");
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_cut_at_random_bits_equal_the_uncut_track() {
+        let mut rng = Rng::new(random_seed());
+        for round in 0..60 {
+            let rate = [DSD64, DSD64 * 2, 3_072_000, DSD64 * 4][round % 4];
+            let window = design(rate).len() * 2;
+            let chans = [noise_bytes(3, 20_000), noise_bytes(4, 20_000)];
+            let total = 160_000 - rng.below(40);
+            let mut cuts = vec![1 + rng.below(total - 1)];
+            // Thêm các bài ngắn hơn bộ lọc, có khi chỉ vài bit, đứng liền nhau.
+            for _ in 0..round % 5 {
+                let max = [20, window][rng.below(2)];
+                let len = 1 + rng.below(max);
+                cuts.push((cuts[cuts.len() - 1] + len).min(total - 1));
+            }
+            cuts.dedup();
+            let edges: Vec<usize> = [0].into_iter().chain(cuts).chain([total]).collect();
+            let want = read_all(&mut piece(&chans, 0, total, rate));
+            let parts = edges.windows(2).map(|e| piece(&chans, e[0], e[1], rate));
+            let got = play(parts).concat();
+            assert!(same(&got, &want), "{rate}, cắt ở {edges:?}");
+        }
+    }
+
+    #[test]
+    fn end_frames_belong_to_the_track_that_ends() {
+        for cut in [64_000, 64_005, 64_031] {
+            let chans = [noise_bytes(5, 20_000)];
+            let tracks = play([
+                piece(&chans, 0, cut, DSD64),
+                piece(&chans, cut, 160_000, DSD64),
+            ]);
+            assert_eq!(tracks[0].len(), cut.div_ceil(32));
+            // Bài trước chỉ khác bản phát riêng ở nửa cửa sổ cuối: bài sau bị bỏ thì ảnh hưởng của
+            // nó không lan xa hơn.
+            let alone = read_all(&mut piece(&chans, 0, cut, DSD64));
+            let overlap = design(DSD64).len().div_ceil(32);
+            let safe = alone.len() - overlap;
+            assert!(same(&tracks[0][..safe], &alone[..safe]), "cắt ở {cut}");
+            assert!(!same(&tracks[0], &alone));
+        }
+    }
+
+    #[test]
+    fn unjoinable_tracks_keep_every_end_frame() {
+        let chans = [noise_bytes(6, 20_000), noise_bytes(7, 20_000)];
+        let first = || piece(&chans, 0, 100_003, DSD64);
+        let want = read_all(&mut first());
+        let mut others = [
+            piece(&chans, 0, 90_000, DSD64 * 2),
+            piece(&chans[..1], 0, 90_000, DSD64),
+        ];
+        for other in &mut others {
+            let mut a = first().holding_tail();
+            let mut got = read_all(&mut a);
+            let tail = a.take_tail().expect("có phần cuối");
+            got.extend(other.start_after(&tail).expect("nối"));
+            assert!(same(&got, &want));
+            let own = read_all(other);
+            other.seek(0).expect("seek");
+            assert!(same(&own, &read_all(other)), "bài sau như phát riêng");
+        }
+    }
+
+    #[test]
+    fn read_error_at_the_join_leaves_the_tail_usable() {
+        let chans = [noise_bytes(8, 20_000)];
+        let mut a = piece(&chans, 0, 80_005, DSD64).holding_tail();
+        read_all(&mut a);
+        let tail = a.take_tail().expect("có phần cuối");
+        let bytes = dsf_bytes(&chans, &DsfSpec::default());
+        let r = FailAfter::new(bytes, 100, ErrorKind::NotConnected);
+        let bad = DsfSource::new(r).expect("dsf");
+        let mut bad = Dsd2PcmSource::new(Box::new(bad)).expect("dsd2pcm");
+        assert!(bad.start_after(&tail).is_err());
+        let mut b = piece(&chans, 80_005, 160_000, DSD64);
+        let end = b.start_after(&tail).expect("nối");
+        let whole = read_all(&mut piece(&chans, 0, 160_000, DSD64));
+        let at = 80_005usize.div_ceil(32);
+        assert!(same(&end, &whole[at - end.len()..at]));
+        assert!(same(&read_all(&mut b), &whole[at..]));
+    }
+
+    #[test]
+    fn seek_after_a_join_equals_the_track_on_its_own() {
+        let chans = [noise_bytes(9, 20_000)];
+        let mut a = piece(&chans, 0, 80_005, DSD64).holding_tail();
+        read_all(&mut a);
+        let tail = a.take_tail().expect("có phần cuối");
+        let own = read_all(&mut piece(&chans, 80_005, 160_000, DSD64));
+        for frame in [0usize, 1, 5, 1000] {
+            for read_first in [false, true] {
+                let mut b = piece(&chans, 80_005, 160_000, DSD64);
+                b.start_after(&tail).expect("nối");
+                if read_first {
+                    b.read(&mut Block::default()).expect("read");
+                }
+                assert_eq!(b.seek(frame as u64).expect("seek"), frame as u64);
+                assert!(same(&read_all(&mut b), &own[frame..]), "frame {frame}");
+            }
+        }
+        // Seek tới cuối: không còn nợ frame nào.
+        let mut b = piece(&chans, 80_005, 160_000, DSD64).holding_tail();
+        b.start_after(&tail).expect("nối");
+        b.seek(u64::MAX).expect("seek");
+        assert!(read_all(&mut b).is_empty() && b.take_tail().is_none());
+    }
+
+    #[test]
+    fn dsf_joins_dff() {
+        let chans = [noise_bytes(10, 20_000), noise_bytes(11, 20_000)];
+        let want = read_all(&mut piece(&chans, 0, 160_000, DSD64));
+        let rest: Vec<u8> = (9_001..20_000)
+            .flat_map(|i| [chans[0][i], chans[1][i]])
+            .collect();
+        let got = play([
+            piece(&chans, 0, 9_001 * 8, DSD64),
+            from_dff(dff_bytes(&rest, 2, DSD64, b"DSD ")),
+        ]);
+        assert!(same(&got.concat(), &want));
     }
 }

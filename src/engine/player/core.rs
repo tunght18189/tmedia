@@ -46,9 +46,14 @@ impl fmt::Display for PlayerError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// Bài mới đã nạp (từ đầu bài). `Paused`: chuyển bài khi đang tạm dừng.
     Opened {
-        autoplay: bool,
+        state: PlayState,
     },
+    /// Bài kế đã nối liền và vừa thành bài đang nghe: output và trạng thái giữ nguyên.
+    Advanced,
+    /// File lỗi, đang thử bài khác: chưa có bài nào.
+    Skipped,
     OpenFailed(String),
     Play,
     Pause,
@@ -110,16 +115,29 @@ impl PlayerCore {
         use Effect as F;
         use PlayState::*;
         match ev {
-            Event::Opened { autoplay } => {
+            Event::Opened { state } => {
                 self.has_track = true;
-                self.error = None;
-                if autoplay {
-                    self.state = Playing;
+                // Đang tạm dừng vì mất thiết bị: chuyển bài không làm mất thông báo.
+                if state != Paused || !self.error.as_ref().is_some_and(PlayerError::is_output) {
+                    self.error = None;
+                }
+                self.state = state;
+                if state == Playing {
                     vec![F::EnsureOutput, F::SetPaused(false)]
                 } else {
-                    self.state = Stopped;
                     vec![]
                 }
+            }
+            Event::Advanced => {
+                if !self.error.as_ref().is_some_and(PlayerError::is_output) {
+                    self.error = None;
+                }
+                vec![]
+            }
+            Event::Skipped => {
+                self.has_track = false;
+                self.state = Stopped;
+                vec![F::ReleaseOutput]
             }
             Event::OpenFailed(m) => {
                 self.has_track = false;
@@ -222,9 +240,18 @@ mod tests {
     use super::Effect as F;
     use super::*;
 
+    fn opened(autoplay: bool) -> Event {
+        let state = if autoplay {
+            PlayState::Playing
+        } else {
+            PlayState::Stopped
+        };
+        Event::Opened { state }
+    }
+
     fn loaded(autoplay: bool) -> PlayerCore {
         let mut c = PlayerCore::default();
-        c.handle(Event::Opened { autoplay });
+        c.handle(opened(autoplay));
         c
     }
 
@@ -235,7 +262,7 @@ mod tests {
         assert!(c.has_track());
         let mut c = PlayerCore::default();
         assert_eq!(
-            c.handle(Event::Opened { autoplay: true }),
+            c.handle(opened(true)),
             vec![F::EnsureOutput, F::SetPaused(false)]
         );
         assert_eq!(c.state(), PlayState::Playing);
@@ -360,6 +387,28 @@ mod tests {
         assert!(!c.has_track());
         assert_eq!(c.state(), PlayState::Stopped);
         assert!(c.handle(Event::Play).is_empty());
+    }
+
+    #[test]
+    fn changing_track_while_paused_stays_paused_and_keeps_device_error() {
+        let state = PlayState::Paused;
+        let mut c = loaded(true);
+        c.handle(Event::OutputLost);
+        assert!(c.handle(Event::Opened { state }).is_empty());
+        assert_eq!(c.state(), PlayState::Paused);
+        assert_eq!(c.error(), Some(&PlayerError::DeviceLost));
+        // Lỗi của bài cũ thì không theo sang bài mới.
+        c.handle(Event::DecodeFailed("x".into()));
+        c.handle(Event::Opened { state });
+        assert_eq!(c.error(), None);
+    }
+
+    #[test]
+    fn skipped_file_leaves_no_track() {
+        let mut c = loaded(true);
+        assert_eq!(c.handle(Event::Skipped), vec![F::ReleaseOutput]);
+        assert!(!c.has_track());
+        assert_eq!((c.state(), c.error()), (PlayState::Stopped, None));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Vòng đời cửa sổ eframe: nối giao diện với player, danh sách thiết bị và cài đặt.
 //! Không chứa logic âm thanh; mọi việc với engine đi qua `Player::send`.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -12,19 +13,18 @@ use eframe::egui;
 use crate::engine::dop_test::play_tone;
 use crate::engine::output::{self, DeviceInfo};
 use crate::engine::player::{Backends, Command, OutputConfig, PlayState, Player, PlayerError};
+use crate::library::scan::{AUDIO_EXTS, Found, Origin, Scan};
 use crate::settings::{DeviceProfile, Settings};
 use crate::ui::about::{self, About};
 use crate::ui::devices::{DeviceLoader, DeviceSel, resolve};
 use crate::ui::dop_dialog::{self, DopDialogAction, DopTest};
 use crate::ui::{UiAction, UiState, UiView, slider_to_gain};
 
-/// Đuôi file mở được ở giai đoạn 1.
-const AUDIO_EXTS: &[&str] = &[
-    "flac", "mp3", "wav", "m4a", "mp4", "aac", "ogg", "oga", "dsf", "dff",
-];
-
 /// Icon cửa sổ và thanh tác vụ (icon của file exe do `build.rs` nhúng).
 const WINDOW_ICON: &[u8] = include_bytes!("../assets/tmedia-256.png");
+
+/// Cửa sổ nhỏ nhất vẫn còn chỗ cho vài dòng của danh sách.
+const MIN_SIZE: [f32; 2] = [560.0, 520.0];
 
 /// Độ dài sin của hộp "Thử DoP".
 const TONE_SECS: f64 = 4.0;
@@ -58,6 +58,12 @@ impl Drop for ToneJob {
     }
 }
 
+/// Hộp thoại chọn file hoặc thư mục đang mở ở luồng riêng.
+struct Picker {
+    add: bool,
+    rx: mpsc::Receiver<Option<Vec<PathBuf>>>,
+}
+
 pub struct TMediaApp {
     settings: Settings,
     settings_path: PathBuf,
@@ -68,10 +74,12 @@ pub struct TMediaApp {
     device_list_error: Option<String>,
     /// Thiết bị đã lưu chưa kết nối: không tự phát, chờ người dùng chọn.
     device_missing: Option<String>,
-    /// File chờ mở khi chưa có danh sách thiết bị lần đầu (vd. file từ dòng lệnh).
-    pending_open: Option<PathBuf>,
+    /// Chưa có danh sách thiết bị lần đầu thì chưa gửi bài nào cho player.
     devices_ready: bool,
-    dialog: Option<mpsc::Receiver<Option<PathBuf>>>,
+    dialog: Option<Picker>,
+    /// Các lần quét đang chạy, kèm "thêm vào cuối" hay không; gửi player theo đúng thứ tự.
+    scans: VecDeque<(bool, Scan)>,
+    scan_notice: Option<String>,
     was_device_lost: bool,
     /// Thiết bị và cấu hình đã gửi player lần gần nhất.
     sent: (Option<String>, OutputConfig),
@@ -82,7 +90,7 @@ pub struct TMediaApp {
 }
 
 impl TMediaApp {
-    fn new(settings: Settings, settings_path: PathBuf, initial_file: Option<PathBuf>) -> Self {
+    fn new(settings: Settings, settings_path: PathBuf, initial_files: Vec<PathBuf>) -> Self {
         let device_id = settings.output_device_id.clone();
         let config = device_id
             .as_deref()
@@ -95,7 +103,7 @@ impl TMediaApp {
         );
         let mut loader = DeviceLoader::default();
         loader.refresh();
-        Self {
+        let mut app = Self {
             ui: UiState::new(settings.volume),
             settings,
             settings_path,
@@ -104,15 +112,20 @@ impl TMediaApp {
             devices: Vec::new(),
             device_list_error: None,
             device_missing: None,
-            pending_open: initial_file,
             devices_ready: false,
             dialog: None,
+            scans: VecDeque::new(),
+            scan_notice: None,
             was_device_lost: false,
             sent: (device_id, config),
             dop_test: None,
             about: None,
             tone: None,
+        };
+        if !initial_files.is_empty() {
+            app.scan(initial_files, false, Origin::CommandLine);
         }
+        app
     }
 
     fn save_settings(&self) {
@@ -201,14 +214,70 @@ impl TMediaApp {
         }
     }
 
-    fn open_file(&mut self, path: PathBuf) {
-        if self.devices_ready {
-            self.player.send(Command::Open {
-                path,
-                autoplay: self.device_missing.is_none() && self.dop_test.is_none(),
+    /// Chưa được tự phát khi thiết bị đã lưu chưa cắm, hoặc đang thử DoP (thiết bị phải trống).
+    fn autoplay(&self) -> bool {
+        self.device_missing.is_none() && self.dop_test.is_none()
+    }
+
+    /// Mọi đường mở file đều qua đây. Mở mới (không phải thêm) thì bỏ các lần quét cũ.
+    fn scan(&mut self, inputs: Vec<PathBuf>, add: bool, origin: Origin) {
+        self.scan_notice = None;
+        if !add {
+            self.scans.clear();
+        }
+        match Scan::spawn(inputs, origin) {
+            Ok(s) => self.scans.push_back((add, s)),
+            Err(e) => self.scan_notice = Some(format!("Không quét được: {e}")),
+        }
+    }
+
+    /// Gửi player các lần quét đã xong, theo thứ tự người dùng yêu cầu.
+    fn poll_scans(&mut self) {
+        while self.devices_ready
+            && let Some((add, scan)) = self.scans.front()
+            && let Some(found) = scan.poll()
+        {
+            let add = *add;
+            self.scans.pop_front();
+            if let Some(n) = scan_notice(&found) {
+                self.scan_notice = Some(n);
+            }
+            if found.files.is_empty() {
+                continue;
+            }
+            let (paths, autoplay) = (found.files, self.autoplay());
+            self.player.send(if add {
+                Command::Enqueue { paths, autoplay }
+            } else {
+                Command::Open { paths, autoplay }
             });
-        } else {
-            self.pending_open = Some(path);
+        }
+    }
+
+    fn pick(&mut self, folder: bool, add: bool) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("tmedia-open-dialog".into())
+            .spawn(move || {
+                let d = rfd::FileDialog::new().set_title(match (folder, add) {
+                    (false, false) => "Mở file nhạc",
+                    (false, true) => "Thêm file nhạc",
+                    (true, false) => "Mở thư mục nhạc",
+                    (true, true) => "Thêm thư mục nhạc",
+                });
+                let _ = tx.send(if folder {
+                    d.pick_folders()
+                } else {
+                    d.add_filter("Nhạc", AUDIO_EXTS)
+                        .add_filter("Mọi file", &["*"])
+                        .pick_files()
+                });
+            });
+        if spawned.is_ok() {
+            self.dialog = Some(Picker { add, rx });
         }
     }
 
@@ -251,37 +320,19 @@ impl TMediaApp {
             }
             Err(e) => self.device_list_error = Some(e),
         }
-        if !self.devices_ready {
-            self.devices_ready = true;
-            if let Some(p) = self.pending_open.take() {
-                self.open_file(p);
-            }
-        }
+        self.devices_ready = true;
     }
 
     fn handle(&mut self, action: UiAction) {
         match action {
             UiAction::About => self.about = Some(About::default()),
             UiAction::Player(cmd) => self.player.send(cmd),
-            UiAction::OpenDialog => {
-                if self.dialog.is_some() {
-                    return;
-                }
-                let (tx, rx) = mpsc::channel();
-                let spawned = thread::Builder::new()
-                    .name("tmedia-open-dialog".into())
-                    .spawn(move || {
-                        let picked = rfd::FileDialog::new()
-                            .set_title("Mở file nhạc")
-                            .add_filter("Nhạc", AUDIO_EXTS)
-                            .add_filter("Mọi file", &["*"])
-                            .pick_file();
-                        let _ = tx.send(picked);
-                    });
-                if spawned.is_ok() {
-                    self.dialog = Some(rx);
-                }
-            }
+            UiAction::Pick { folder, add } => self.pick(folder, add),
+            UiAction::CancelScan => self.scans.clear(),
+            UiAction::Jump(id) => self.player.send(Command::Jump {
+                id,
+                autoplay: self.autoplay(),
+            }),
             UiAction::RefreshDevices => self.loader.refresh(),
             UiAction::SelectDevice(dev) => {
                 if let Some(d) = &dev {
@@ -327,29 +378,31 @@ impl eframe::App for TMediaApp {
         // Lấy phím trước để nút đang focus không nhận thêm lần nữa.
         if !ctx.text_edit_focused()
             && ctx.input_mut(|i| crate::ui::take_space_press(&mut i.events))
-            && self.device_missing.is_none()
-            && self.dop_test.is_none()
+            && self.autoplay()
             && self.about.is_none()
+            && !self.ui.queue.is_asking()
         {
             self.player.send(Command::TogglePause);
         }
 
-        // Kéo thả file.
-        let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+        // Kéo thả file hoặc thư mục: luôn thêm vào cuối.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            let files = i.raw.dropped_files.iter();
+            files.map(|f| f.path().to_path_buf()).collect()
+        });
         // Đang thử DoP thì thiết bị phải để trống cho sin.
-        if let Some(p) = dropped
-            && self.dop_test.is_none()
-        {
-            self.open_file(p);
+        if !dropped.is_empty() && self.dop_test.is_none() {
+            self.scan(dropped, true, Origin::Drop);
         }
 
         // Hộp thoại mở file (chạy ở luồng riêng).
-        if let Some(rx) = &self.dialog {
-            match rx.try_recv() {
+        if let Some(d) = &self.dialog {
+            match d.rx.try_recv() {
                 Ok(picked) => {
+                    let add = d.add;
                     self.dialog = None;
-                    if let Some(p) = picked {
-                        self.open_file(p);
+                    if let Some(paths) = picked {
+                        self.scan(paths, add, Origin::Dialog);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -369,6 +422,7 @@ impl eframe::App for TMediaApp {
         if let Some(r) = self.loader.poll() {
             self.on_devices(r);
         }
+        self.poll_scans();
 
         let view = UiView {
             status: &status,
@@ -378,6 +432,10 @@ impl eframe::App for TMediaApp {
             device_missing: self.device_missing.as_deref(),
             selected_id: self.settings.output_device_id.as_deref(),
             profile: self.profile(),
+            scanning: (!self.scans.is_empty())
+                .then(|| self.scans.iter().map(|(_, s)| s.count()).sum()),
+            scan_notice: self.scan_notice.as_deref(),
+            dialog_open: self.dop_test.is_some() || self.about.is_some(),
         };
         let actions = crate::ui::draw_main(ui, &mut self.ui, &view);
         for a in actions {
@@ -394,9 +452,28 @@ impl eframe::App for TMediaApp {
             || self.loader.is_loading()
             || self.dialog.is_some()
             || self.dop_test.is_some()
-            || self.pending_open.is_some();
+            || !self.scans.is_empty();
         ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 250 }));
     }
+}
+
+/// Câu báo sau khi quét; `None` khi không có gì đáng nói.
+fn scan_notice(found: &Found) -> Option<String> {
+    let mut parts = Vec::new();
+    if found.files.is_empty() {
+        parts.push("Không tìm thấy file nhạc nào".to_string());
+    }
+    if found.not_audio > 0 {
+        parts.push(format!("Đã bỏ {} file không phải nhạc", found.not_audio));
+    }
+    if let Some(dir) = found.unreadable.first() {
+        parts.push(format!(
+            "Bỏ qua {} thư mục không đọc được, vd. {}",
+            found.unreadable.len(),
+            dir.display()
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(". "))
 }
 
 /// Font mặc định của egui có thể thiếu dấu tiếng Việt: thêm Segoe UI của Windows nếu có.
@@ -430,12 +507,16 @@ fn setup_fonts(ctx: &egui::Context) {
 pub fn run(
     settings: Settings,
     settings_path: PathBuf,
-    initial_file: Option<PathBuf>,
+    initial_files: Vec<PathBuf>,
 ) -> anyhow::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("TMedia")
-        .with_inner_size([settings.window_width, settings.window_height])
-        .with_min_inner_size([480.0, 320.0])
+        // Kích thước đã lưu có thể nhỏ hơn mức tối thiểu của bản này.
+        .with_inner_size([
+            settings.window_width.max(MIN_SIZE[0]),
+            settings.window_height.max(MIN_SIZE[1]),
+        ])
+        .with_min_inner_size(MIN_SIZE)
         .with_drag_and_drop(true);
     // Icon hỏng thì vẫn mở cửa sổ bình thường.
     if let Ok(icon) = eframe::icon_data::from_png_bytes(WINDOW_ICON) {
@@ -453,7 +534,7 @@ pub fn run(
             Ok(Box::new(TMediaApp::new(
                 settings,
                 settings_path,
-                initial_file,
+                initial_files,
             )))
         }),
     )
@@ -468,5 +549,23 @@ mod tests {
     fn window_icon_decodes() {
         let icon = eframe::icon_data::from_png_bytes(WINDOW_ICON).expect("icon PNG hợp lệ");
         assert_eq!((icon.width, icon.height), (256, 256));
+    }
+
+    #[test]
+    fn scan_notice_reports_only_problems() {
+        let mut f = Found {
+            files: vec!["a.flac".into()],
+            ..Default::default()
+        };
+        assert_eq!(scan_notice(&f), None);
+        f.not_audio = 3;
+        assert_eq!(
+            scan_notice(&f).as_deref(),
+            Some("Đã bỏ 3 file không phải nhạc")
+        );
+        f.not_audio = 0;
+        f.unreadable.push("D:/kin".into());
+        assert!(scan_notice(&f).is_some_and(|t| t.starts_with("Bỏ qua 1 thư mục")));
+        assert!(scan_notice(&Found::default()).is_some_and(|t| t.starts_with("Không tìm thấy")));
     }
 }

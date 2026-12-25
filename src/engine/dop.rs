@@ -3,8 +3,10 @@
 //! [`DopSource`] chỉ gói dữ liệu, không đụng tới giá trị bit nào. Byte marker do luồng output
 //! gắn (xem `output/fill_dop.rs`), vì nó phải liên tục cả khi không có nhạc.
 
+use super::decode::dsd_join::BitPacker;
 use super::decode::{
-    Block, DSD_SILENCE, DecodeError, ReadStatus, Source, StreamInfo, StreamKind, dsd_multiple,
+    Block, DSD_SILENCE, DecodeError, DsdTail, ReadStatus, Source, StreamInfo, StreamKind,
+    dsd_multiple,
 };
 
 /// Hai marker luân phiên theo từng frame, nằm ở byte cao nhất của mẫu 24 bit.
@@ -21,8 +23,11 @@ pub struct DopSource {
     inner: Box<dyn Source>,
     info: StreamInfo,
     raw: Block,
-    /// Byte chưa đủ một frame DoP (nhiều nhất 1 byte mỗi kênh).
-    carry: Vec<u8>,
+    packer: BitPacker,
+    /// Tổng số bit mỗi kênh, và số bit chưa đọc.
+    total_bits: u64,
+    left: u64,
+    hold_tail: bool,
 }
 
 impl DopSource {
@@ -31,8 +36,13 @@ impl DopSource {
         if src.kind != StreamKind::Dsd || dsd_multiple(src.sample_rate).is_none() {
             return Err(DecodeError::Unsupported("nguồn không phải DSD".into()));
         }
+        let total_bits = src.total_frames.unwrap_or(u64::MAX);
         Ok(Self {
             inner,
+            packer: BitPacker::new(src.channels),
+            total_bits,
+            left: total_bits,
+            hold_tail: false,
             info: StreamInfo {
                 kind: StreamKind::Dop,
                 sample_rate: src.sample_rate / BITS_PER_FRAME,
@@ -43,8 +53,13 @@ impl DopSource {
                 ..src
             },
             raw: Block::default(),
-            carry: Vec::new(),
         })
+    }
+
+    /// Giữ phần lẻ cuối bài cho [`Source::take_tail`], thay vì tự đệm im lặng.
+    pub fn holding_tail(mut self) -> Self {
+        self.hold_tail = true;
+        self
     }
 }
 
@@ -54,7 +69,6 @@ impl Source for DopSource {
     }
 
     fn read(&mut self, out: &mut Block) -> Result<ReadStatus, DecodeError> {
-        let ch = usize::from(self.info.channels);
         let words = out.pcm_mut();
         words.clear();
         match self.inner.read(&mut self.raw)? {
@@ -62,41 +76,50 @@ impl Source for DopSource {
                 let Block::Dsd(bytes) = &self.raw else {
                     return Err(DecodeError::Unsupported("nguồn DSD trả PCM".into()));
                 };
-                self.carry.extend_from_slice(bytes);
+                self.packer.push(bytes, self.left, words);
+                let bits = (bytes.len() / usize::from(self.info.channels) * 8) as u64;
+                self.left = self.left.saturating_sub(bits);
+                Ok(ReadStatus::Data)
             }
-            ReadStatus::EndOfStream if self.carry.is_empty() => {
-                return Ok(ReadStatus::EndOfStream);
+            ReadStatus::EndOfStream if self.hold_tail || self.packer.is_empty() => {
+                Ok(ReadStatus::EndOfStream)
             }
-            // Số byte lẻ: bù nửa frame cuối bằng im lặng.
-            ReadStatus::EndOfStream => self.carry.resize(ch * 2, DSD_SILENCE),
+            ReadStatus::EndOfStream => {
+                words.extend(self.packer.padded());
+                self.packer.clear();
+                Ok(ReadStatus::Data)
+            }
         }
-        let used = self.carry.len() / (ch * 2) * (ch * 2);
-        for frame in self.carry[..used].chunks_exact(ch * 2) {
-            let (first, second) = frame.split_at(ch);
-            words.extend(
-                first
-                    .iter()
-                    .zip(second)
-                    .map(|(&a, &b)| f32::from(u16::from_be_bytes([a, b]))),
-            );
-        }
-        self.carry.drain(..used);
-        Ok(ReadStatus::Data)
     }
 
     fn seek(&mut self, frame: u64) -> Result<u64, DecodeError> {
-        self.carry.clear();
+        self.packer.clear();
         let bits = u64::from(BITS_PER_FRAME);
         if let Some(total) = self.info.total_frames
             && frame >= total
         {
             self.inner.seek(total * bits)?;
+            self.left = 0;
             return Ok(total);
         }
         if self.inner.seek(frame * bits)? != frame * bits {
             return Err(DecodeError::Corrupt("seek DSD lệch vị trí".into()));
         }
+        self.left = self.total_bits - frame * bits;
         Ok(frame)
+    }
+
+    fn take_tail(&mut self) -> Option<DsdTail> {
+        self.packer.take_tail()
+    }
+
+    fn start_after(&mut self, tail: &DsdTail) -> Result<Vec<f32>, DecodeError> {
+        // Phần lẻ thành đầu frame đầu tiên của bài này, bài trước không còn nợ frame nào.
+        Ok(if self.packer.start_after(tail) {
+            Vec::new()
+        } else {
+            tail.padded().to_vec()
+        })
     }
 }
 
@@ -105,7 +128,7 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::engine::decode::testutil::{DsfSpec, dff_bytes, dsf_bytes, noise_bytes};
+    use crate::engine::decode::testutil::{DsfSpec, bit_slice, dff_bytes, dsf_bytes, noise_bytes};
     use crate::engine::decode::{DffSource, DsfSource};
 
     fn read_words(s: &mut DopSource) -> Vec<u16> {
@@ -190,5 +213,58 @@ mod tests {
             assert_eq!(s.seek(99_999).expect("seek"), 4_500);
             assert!(read_words(s).is_empty());
         }
+    }
+
+    #[test]
+    fn pieces_joined_at_any_bit_equal_the_uncut_stream() {
+        let whole = [noise_bytes(7, 9_000), noise_bytes(8, 9_000)];
+        let total = 9_000 * 8 - 3;
+        let piece = |from: usize, to: usize| {
+            let chans: Vec<_> = whole
+                .iter()
+                .map(|c| bit_slice(c, from, to - from))
+                .collect();
+            let spec = DsfSpec {
+                sample_count: Some((to - from) as u64),
+                ..Default::default()
+            };
+            let s = DsfSource::new(Cursor::new(dsf_bytes(&chans, &spec))).expect("dsf");
+            DopSource::new(Box::new(s)).expect("dop")
+        };
+        let want = read_words(&mut piece(0, total));
+        for cuts in [
+            vec![32_768],
+            vec![32_776],
+            vec![40_001],
+            vec![33_333, 50_000],
+            // Bài ngắn hơn một frame DoP.
+            vec![20_005, 20_008, 20_010, 60_007],
+        ] {
+            let edges: Vec<usize> = [0].into_iter().chain(cuts).chain([total]).collect();
+            let (mut got, mut tail) = (Vec::new(), None);
+            for e in edges.windows(2) {
+                let mut s = piece(e[0], e[1]).holding_tail();
+                if let Some(t) = tail.take() {
+                    assert!(s.start_after(&t).expect("nối").is_empty());
+                }
+                got.extend(read_words(&mut s));
+                tail = s.take_tail();
+            }
+            if let Some(t) = tail {
+                got.extend(t.padded().iter().map(|&w| w as u16));
+            }
+            assert!(got == want, "cắt ở {edges:?}");
+        }
+        // Seek bỏ phần lẻ của bài trước, về lưới riêng.
+        let mut first = piece(0, 40_001).holding_tail();
+        read_words(&mut first);
+        let mut second = piece(40_001, total);
+        let own = read_words(&mut second);
+        second.seek(0).expect("seek");
+        let tail = first.take_tail().expect("có phần lẻ");
+        second.start_after(&tail).expect("nối");
+        assert_ne!(read_words(&mut second), own);
+        assert_eq!(second.seek(5).expect("seek"), 5);
+        assert_eq!(read_words(&mut second), own[10..]);
     }
 }

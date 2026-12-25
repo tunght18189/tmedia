@@ -3,15 +3,20 @@
 //! Không bao giờ chặn lâu: ring đầy, đang pause hay đang chờ ack flush thì vẫn nhận lệnh
 //! (chờ lệnh có timeout ngắn).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::core::{Effect, Event, PlayState, PlayerCore};
-use super::{Backends, Command, OutputConfig, PlayerStatus, coalesce_seeks, lock, position};
+use super::preload::{FormatKey, Loaded, Preload, load};
+use super::timeline::{Cut, MAX_AHEAD, Timeline};
+use super::{
+    Backends, Command, ItemId, OutputConfig, PlayerStatus, Queue, RESTART_SECS, coalesce_seeks,
+    lock, position,
+};
 use crate::engine::decode::{
-    Block, DecodeError, ReadStatus, Source, StreamInfo, StreamKind, dsd_multiple,
+    Block, DecodeError, DsdTail, ReadStatus, Source, StreamKind, dsd_multiple,
 };
 use crate::engine::output::{
     NegotiatedFormat, Output, OutputError, OutputRequest, OutputShared, ShareMode, WireFormat,
@@ -26,11 +31,52 @@ pub(super) const ACK_TIMEOUT: Duration = Duration::from_millis(500);
 const IDLE_WAIT: Duration = Duration::from_millis(10);
 /// Số lần đọc/đẩy tối đa mỗi vòng, để lệnh không phải chờ lâu.
 const PUSH_BUDGET: usize = 32;
+/// Mở sẵn bài kế khi bài đang đọc còn chừng này giây.
+const PRELOAD_SECS: u64 = 15;
+/// Bài kế chưa mở xong mà ring chỉ còn chừng này: thôi chờ, chấp nhận hở ở chỗ nối.
+const LAST_CALL_MS: u64 = 200;
+/// Nhưng luôn chờ ít nhất chừng này, để các bài rất ngắn vẫn nối được.
+const JOIN_WAIT: Duration = Duration::from_millis(50);
+/// Như [`JOIN_WAIT`] khi output chưa phát frame nào.
+const START_WAIT: Duration = Duration::from_millis(500);
 
 struct OutputSlot {
     out: Box<dyn Output>,
     tx: rtrb::Producer<f32>,
     shared: Arc<OutputShared>,
+    /// Tần số và số kênh của dữ liệu trong ring (thiết bị có thể nhân đôi kênh mono).
+    sample_rate: u32,
+    channels: u16,
+    /// Bộ đếm của output lúc bài hiện tại bắt đầu (output có thể được giữ qua nhiều bài).
+    underruns_mark: u64,
+    late_mark: u64,
+}
+
+impl OutputSlot {
+    fn dead(&self) -> bool {
+        self.shared.finished() || self.shared.device_lost() || self.shared.failed()
+    }
+    /// Số frame còn đẩy được vào ring.
+    fn room(&self) -> usize {
+        self.tx.slots() / usize::from(self.channels.max(1))
+    }
+    /// Ring còn dưới [`LAST_CALL_MS`].
+    fn running_low(&self) -> bool {
+        let used = self.tx.buffer().capacity() - self.tx.slots();
+        let frames = used as u64 / u64::from(self.channels.max(1));
+        frames < u64::from(self.sample_rate) * LAST_CALL_MS / 1000
+    }
+    fn mark_counters(&mut self) {
+        self.underruns_mark = self.shared.underruns();
+        self.late_mark = self.shared.late_wakes();
+    }
+    /// (underrun, lần trễ) của bài hiện tại trên output này.
+    fn counters(&self) -> (u64, u64) {
+        (
+            self.shared.underruns().saturating_sub(self.underruns_mark),
+            self.shared.late_wakes().saturating_sub(self.late_mark),
+        )
+    }
 }
 
 struct PendingFlush {
@@ -39,24 +85,99 @@ struct PendingFlush {
     target: u64,
 }
 
+/// Bài đã nối vào ring sau bài đang nghe.
+struct Track {
+    id: ItemId,
+    path: PathBuf,
+    format: FormatKey,
+    source: Box<dyn Source>,
+    /// Các bài lỗi đã bỏ qua ngay trước bài này. Chỉ báo khi tới lượt.
+    skipped: Vec<(ItemId, String)>,
+    /// Hỏng giữa chừng: báo khi bài này thành bài đang nghe.
+    failed: Option<String>,
+}
+
+/// Kết quả thử nối bài kế vào ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Join {
+    Joined,
+    /// Chưa mở xong, còn đủ dữ liệu để chờ.
+    Wait,
+    /// Không nối được: phát hết rồi mới sang bài.
+    End,
+}
+
+const NO_SAMPLES: &str = "không có mẫu âm thanh nào";
+
+/// Hướng đi tiếp khi gặp file lỗi.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dir {
+    Forward,
+    Back,
+}
+
+/// Đang bỏ qua file lỗi: mỗi vòng lặp chỉ thử một file, để lệnh (vd. Dừng) không phải chờ.
+struct Skip {
+    dir: Dir,
+    /// Trạng thái sẽ vào khi mở được bài.
+    state: PlayState,
+}
+
+/// Dạng dữ liệu của output phải khớp với loại nguồn: từ DoP lọt vào đường PCM là tiếng ồn cực lớn.
+fn wire_for(kind: StreamKind) -> Option<WireFormat> {
+    match kind {
+        StreamKind::Pcm => Some(WireFormat::Pcm),
+        StreamKind::Dop => Some(WireFormat::Dop),
+        StreamKind::Dsd => None,
+    }
+}
+
 pub(super) struct Worker {
     backends: Backends,
     rx: mpsc::Receiver<Command>,
     status: Arc<Mutex<PlayerStatus>>,
     core: PlayerCore,
+    queue: Queue,
+    skip: Option<Skip>,
+    /// Số bài lỗi liên tiếp mà chưa phát được frame nào.
+    failures: usize,
+    notice: Option<String>,
 
     source: Option<Box<dyn Source>>,
     path: Option<PathBuf>,
     block: Block,
     /// Vị trí (mẫu) trong `block` chưa đẩy vào ring.
     block_off: usize,
+    /// Bài đang đọc đã đọc hết (đang đọc có thể là một bài trong `timeline`, xem [`Track`]).
     source_eof: bool,
+    /// Lúc bài đang đọc hết.
+    ended_at: Option<Instant>,
+    /// Đã báo eof cho output. Không gỡ được nếu chưa flush: output có thể ghi `drained` muộn.
+    eof_sent: bool,
+    /// Phần cuối của bài DSD vừa đọc hết, chờ dữ liệu của bài kế.
+    tail: Option<DsdTail>,
+    /// Bài đang nghe là `source`; các bài sau nó đã vào ring nằm trong đây.
+    timeline: Timeline<Track>,
+    /// `frames_played` đọc ở lần [`Self::settle`] gần nhất.
+    played: u64,
+    /// Danh sách bị sửa khi bài cũ đã vào ring: output đang được giữ ở một vạch.
+    cut: Option<Cut<Track>>,
+    preload: Preload,
+    /// Bài lỗi đã bỏ qua khi tìm bài kế để nối.
+    skipped: Vec<(ItemId, String)>,
+    /// Nguồn vừa mở, chưa đọc gì: đang ở frame 0, khỏi seek.
+    fresh: bool,
+    /// Khoá định dạng của bài hiện tại, `dop_rate` là tốc độ DSD gốc (chưa xét cấu hình).
+    track_format: Option<FormatKey>,
+    /// Bài hiện tại đã có tiếng ra, hoặc người dùng đã seek trong bài.
+    heard: bool,
+    decode_failed: Option<String>,
 
     out: Option<OutputSlot>,
+    /// Khoá của bài mà `out` được mở cho.
+    out_key: Option<FormatKey>,
     negotiated: Option<NegotiatedFormat>,
     pending: Option<PendingFlush>,
-    /// Frame của nguồn ứng với `frames_played = 0` của output hiện tại.
-    base: u64,
     /// Vị trí chốt khi không có output.
     latched: u64,
     /// Nguồn đã đọc vượt `latched`: phải seek lại trước khi đẩy vào output mới.
@@ -86,7 +207,27 @@ impl Worker {
         config: OutputConfig,
     ) -> Self {
         let config = config.effective(device_id.as_deref());
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
         Self {
+            queue: Queue::new(seed),
+            skip: None,
+            failures: 0,
+            notice: None,
+            fresh: false,
+            track_format: None,
+            heard: false,
+            decode_failed: None,
+            out_key: None,
+            ended_at: None,
+            eof_sent: false,
+            tail: None,
+            timeline: Timeline::default(),
+            played: 0,
+            cut: None,
+            preload: Preload::new(&backends),
+            skipped: Vec::new(),
             backends,
             rx,
             status,
@@ -99,7 +240,6 @@ impl Worker {
             out: None,
             negotiated: None,
             pending: None,
-            base: 0,
             latched: 0,
             need_resync: false,
             underruns_before: 0,
@@ -145,14 +285,19 @@ impl Worker {
                     self.shutdown();
                     return;
                 }
+                self.settle();
                 self.command(cmd);
+                self.follow_queue();
             }
             if disconnected {
                 break;
             }
             self.check_flush();
             self.monitor_output();
-            busy = self.push();
+            self.continue_skip();
+            self.follow_queue();
+            self.preload_next();
+            busy = self.push() || self.skip.is_some();
             self.publish();
         }
         self.shutdown();
@@ -169,20 +314,55 @@ impl Worker {
 
     fn command(&mut self, cmd: Command) {
         match cmd {
-            Command::Open { path, autoplay } => self.open(path, autoplay && !self.awaiting_play),
-            Command::Play => {
-                self.play_pressed();
-                self.apply(Event::Play);
+            Command::Open { paths, autoplay } => {
+                if !paths.is_empty() {
+                    self.queue.replace(paths);
+                    self.queue.advance(false);
+                    self.load(Dir::Forward, self.start_state(autoplay));
+                }
             }
-            Command::Pause => self.apply(Event::Pause),
-            Command::TogglePause => {
-                self.play_pressed();
-                self.apply(Event::TogglePause);
+            Command::Enqueue { paths, autoplay } => {
+                // Bài đã xoá khỏi hàng đợi có thể còn đang phát nốt: không ngắt nó.
+                let idle = self.queue.is_empty() && self.state() == PlayState::Stopped;
+                self.queue.append(paths);
+                if idle && self.queue.advance(false) {
+                    self.load(Dir::Forward, self.start_state(autoplay));
+                }
             }
-            Command::Stop => self.apply(Event::Stop),
+            Command::Remove(ids) => self.queue.remove(&ids),
+            Command::MoveBefore { ids, before } => self.queue.move_before(&ids, before),
+            Command::ClearQueue => self.queue.clear(),
+            Command::Jump { id, autoplay } => {
+                if self.queue.jump(id) {
+                    self.load(Dir::Forward, self.start_state(autoplay));
+                }
+            }
+            Command::Next => {
+                if self.queue.advance(false) {
+                    self.load(Dir::Forward, self.state());
+                }
+            }
+            Command::Previous => self.previous(),
+            Command::SetRepeat(r) => self.queue.set_repeat(r),
+            Command::SetShuffle(on) => self.queue.set_shuffle(on),
+            Command::Play => self.play_pressed(false),
+            Command::TogglePause => self.play_pressed(true),
+            Command::Pause => {
+                if let Some(s) = &mut self.skip
+                    && s.state == PlayState::Playing
+                {
+                    s.state = PlayState::Paused;
+                }
+                self.apply(Event::Pause);
+            }
+            Command::Stop => {
+                self.skip = None;
+                self.apply(Event::Stop);
+            }
             Command::Seek(secs) => {
                 if let Some(info) = self.source.as_ref().map(|s| s.info().clone()) {
                     let f = position::secs_to_frames(secs, info.sample_rate, info.total_frames);
+                    self.heard = true;
                     self.apply(Event::Seek(f));
                 }
             }
@@ -199,8 +379,15 @@ impl Worker {
                 let hold = config != self.config || config.locks_gain();
                 self.device_id = device_id;
                 self.config = config;
+                // Cấu hình quyết định bài kế mở ở dạng DoP hay PCM.
+                self.cancel_preload();
                 if hold {
                     self.awaiting_play = true;
+                    if let Some(s) = &mut self.skip
+                        && s.state == PlayState::Playing
+                    {
+                        s.state = PlayState::Paused;
+                    }
                     self.apply(Event::OutputHeld);
                 } else {
                     self.apply(Event::DeviceChanged);
@@ -210,10 +397,53 @@ impl Worker {
         }
     }
 
-    /// Người dùng bấm Phát khi đã có bài.
-    fn play_pressed(&mut self) {
-        if self.source.is_some() {
-            self.awaiting_play = false;
+    /// Người dùng bấm Phát (hoặc nút phát/tạm dừng nếu `toggle`).
+    fn play_pressed(&mut self, toggle: bool) {
+        if self.source.is_none() && self.queue.is_empty() {
+            return;
+        }
+        self.awaiting_play = false;
+        if let Some(s) = &mut self.skip {
+            s.state = if toggle && s.state == PlayState::Playing {
+                PlayState::Paused
+            } else {
+                PlayState::Playing
+            };
+        } else if self.source.is_some() {
+            self.apply(if toggle {
+                Event::TogglePause
+            } else {
+                Event::Play
+            });
+        } else if self.queue.current().is_some() || self.queue.advance(false) {
+            // Bài đang chọn lần trước không mở được: thử lại.
+            self.load(Dir::Forward, PlayState::Playing);
+        }
+    }
+
+    /// Trạng thái người dùng đang thấy: đang bỏ qua file lỗi vẫn tính là đang phát.
+    fn state(&self) -> PlayState {
+        self.skip
+            .as_ref()
+            .map_or_else(|| self.core.state(), |s| s.state)
+    }
+
+    fn start_state(&self, autoplay: bool) -> PlayState {
+        if autoplay && !self.awaiting_play {
+            PlayState::Playing
+        } else {
+            PlayState::Stopped
+        }
+    }
+
+    fn previous(&mut self) {
+        let rate = self.source.as_ref().map(|s| s.info().sample_rate);
+        let secs = rate.map_or(0.0, |r| position::frames_to_secs(self.position(), r));
+        if secs <= RESTART_SECS && self.queue.back() {
+            self.load(Dir::Back, self.state());
+        } else {
+            self.heard = true;
+            self.apply(Event::Seek(0));
         }
     }
 
@@ -244,41 +474,448 @@ impl Worker {
             Effect::ReleaseOutput => self.release_output(),
             Effect::Rewind => {
                 self.latched = 0;
-                self.base = 0;
                 self.need_resync = self.source.is_some();
             }
             Effect::SeekTo(frame) => self.seek(frame),
             Effect::EndOfStream => {
                 self.source_eof = true;
                 self.discard_block();
-                if let Some(slot) = &self.out {
-                    slot.shared.set_eof();
+                self.send_eof();
+            }
+        }
+    }
+
+    // ---------- chuyển bài ----------
+
+    /// Nạp bài đang chọn của hàng đợi theo yêu cầu người dùng, từ đầu bài.
+    fn load(&mut self, dir: Dir, state: PlayState) {
+        self.failures = 0;
+        self.notice = None;
+        self.try_load(dir, state);
+    }
+
+    fn try_load(&mut self, dir: Dir, mut state: PlayState) {
+        self.skip = None;
+        let (Some(id), Some(path)) = (self.queue.current(), self.queue.current_path()) else {
+            return;
+        };
+        // Hàng đợi đã sang bài khác: các bài trong ring không còn là "bài kế" nữa. Bỏ chúng trước
+        // mọi việc khác, để không bài nào được coi là vừa tới lượt nghe.
+        self.drop_ahead();
+        // Output đang giữ đã hỏng mà chưa kịp xử lý: tạm dừng và báo như khi mất thiết bị, không
+        // lặng lẽ mở lại.
+        if state != PlayState::Stopped && self.lose_dead_output() {
+            state = PlayState::Paused;
+        }
+        let loaded = self.preload.take(id);
+        self.cancel_preload();
+        let loaded = loaded.unwrap_or_else(|| {
+            let dop = self.open_dop_key().filter(|_| state != PlayState::Stopped);
+            let (pcm, dsd) = (&self.backends.open_source, &self.backends.open_dop_source);
+            load(&**pcm, &**dsd, &path, dop).map_err(|e| e.to_string())
+        });
+        match loaded {
+            Ok(loaded) => {
+                self.queue.mark_failed(id, false);
+                self.set_track(loaded, &path, state);
+                self.apply(Event::Opened { state });
+            }
+            Err(msg) => {
+                self.queue.mark_failed(id, true);
+                self.note_failure(&path, &msg);
+                self.apply(Event::Skipped);
+                self.source = None;
+                self.path = None;
+                match self.step(dir) {
+                    Some(dir) => self.skip = Some(Skip { dir, state }),
+                    None => self.apply(Event::OpenFailed(msg)),
                 }
             }
         }
     }
 
-    fn open(&mut self, path: PathBuf, autoplay: bool) {
-        self.release_output();
-        self.source = None;
-        self.path = None;
+    /// Dời hàng đợi qua một bài lỗi, trả hướng đi tiếp. `None`: hết bài, hoặc bài nào cũng lỗi.
+    fn step(&mut self, dir: Dir) -> Option<Dir> {
+        if self.failures >= self.queue.len() {
+            return None;
+        }
+        if dir == Dir::Back && self.queue.back() {
+            return Some(Dir::Back);
+        }
+        // Lùi tới đầu mà vẫn lỗi thì quay lại đi tới.
+        self.queue.advance(false).then_some(Dir::Forward)
+    }
+
+    fn continue_skip(&mut self) {
+        let Some(s) = self.skip.take() else { return };
+        // Bài định thử có thể vừa bị xoá khỏi hàng đợi.
+        if self.queue.current().is_some() || self.queue.advance(false) {
+            self.try_load(s.dir, s.state);
+        }
+    }
+
+    fn note_failure(&mut self, path: &Path, msg: &str) {
+        self.failures += 1;
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        let name = name.to_string_lossy();
+        self.notice = Some(if self.failures == 1 {
+            format!("Bài lỗi: {name} ({msg})")
+        } else {
+            format!(
+                "{} bài lỗi liên tiếp, gần nhất: {name} ({msg})",
+                self.failures
+            )
+        });
+    }
+
+    /// Output đang giữ đã chết thì xử lý như mất thiết bị. Trả true nếu đúng vậy.
+    fn lose_dead_output(&mut self) -> bool {
+        let Some(slot) = self.out.as_ref().filter(|s| s.dead()) else {
+            return false;
+        };
+        if slot.shared.device_lost() {
+            self.apply(Event::OutputLost);
+        } else {
+            self.apply(Event::OutputFailed("luồng output đã dừng".into()));
+        }
+        true
+    }
+
+    /// Đặt bài mới. Cùng khoá định dạng thì giữ output và chỉ flush, để DAC không phải khoá lại.
+    fn set_track(&mut self, loaded: Loaded, path: &Path, state: PlayState) {
+        let Loaded { source, format } = loaded;
+        // Output DoP mà không mở được bản DoP: để ensure_output thử lại, rồi lùi về PCM kèm lý do.
+        let keep = state != PlayState::Stopped
+            && self.out_key == Some(self.key_for(format))
+            && self.fits_output(source.info().kind);
+        if !keep {
+            self.release_output();
+        }
+        self.source = Some(source);
+        self.path = Some(path.to_path_buf());
+        self.track_format = Some(format);
+        self.fresh = true;
+        self.need_resync = false;
         self.discard_block();
         self.source_eof = false;
-        self.base = 0;
+        self.heard = false;
+        self.decode_failed = None;
         self.latched = 0;
-        self.need_resync = false;
         self.underruns_before = 0;
         self.late_before = 0;
-        match (self.backends.open_source)(&path) {
-            Ok(src) if src.info().kind != StreamKind::Pcm => {
-                self.apply(Event::OpenFailed("nguồn trả DSD thô cho đường PCM".into()));
+        if keep {
+            if let Some(slot) = &mut self.out {
+                slot.mark_counters();
             }
-            Ok(src) => {
-                self.source = Some(src);
-                self.path = Some(path);
-                self.apply(Event::Opened { autoplay });
+            self.seek(0);
+        }
+    }
+
+    fn fits_output(&self, kind: StreamKind) -> bool {
+        let wire = wire_for(kind);
+        wire.is_some() && wire == self.negotiated.as_ref().map(|n| n.wire)
+    }
+
+    /// Khoá của output nếu nó đang chạy DoP.
+    fn open_dop_key(&self) -> Option<FormatKey> {
+        self.out_key.filter(|_| self.fits_output(StreamKind::Dop))
+    }
+
+    // ---------- nối bài kế ----------
+
+    /// Đọc `frames_played` MỘT lần rồi cho mọi thứ (bài đang nghe, hàng đợi, vị trí) theo đúng
+    /// con số đó.
+    fn settle(&mut self) {
+        // Đang chờ ack thì số của output còn thuộc về đoạn trước.
+        if self.pending.is_some() {
+            return;
+        }
+        let Some(slot) = &self.out else { return };
+        self.played = slot.shared.frames_played();
+        let crossed = self.cut.take_if(|c| self.played > c.mark);
+        let overrun = crossed.is_some();
+        if let Some(cut) = crossed {
+            self.timeline.restore(cut);
+        }
+        while let Some(track) = self.timeline.settle(self.played) {
+            self.enter(track);
+        }
+        if overrun {
+            // Output lỡ qua vạch trước khi thấy nó: bài sau vạch đang được nghe thì nghe tiếp.
+            // Vạch chỉ gỡ được bằng flush.
+            self.seek(self.position());
+        }
+    }
+
+    /// `t` vừa thành bài đang nghe.
+    fn enter(&mut self, t: Track) {
+        if self.failures == 0 {
+            self.notice = None;
+        }
+        self.queue.enter(t.id, t.skipped.len() + 1);
+        for (id, msg) in &t.skipped {
+            if let Some(path) = self.queue.path_of(*id) {
+                self.note_failure(&path, msg);
             }
-            Err(e) => self.apply(Event::OpenFailed(e.to_string())),
+            self.queue.mark_failed(*id, true);
+        }
+        self.queue.mark_failed(t.id, false);
+        self.source = Some(t.source);
+        self.path = Some(t.path);
+        self.track_format = Some(t.format);
+        self.fresh = false;
+        self.heard = false;
+        self.decode_failed = None;
+        self.underruns_before = 0;
+        self.late_before = 0;
+        if let Some(slot) = &mut self.out {
+            slot.mark_counters();
+        }
+        self.apply(Event::Advanced);
+        if let Some(msg) = t.failed {
+            self.decode_error(msg);
+        }
+    }
+
+    /// Bài kế để nối, tính cả các bài đã ở trong ring và các bài lỗi đã bỏ qua.
+    fn next_to_join(&mut self) -> Option<ItemId> {
+        if self.skipped.len() >= self.queue.len() {
+            return None;
+        }
+        let ahead: usize = self.timeline.ahead().map(|t| t.skipped.len() + 1).sum();
+        self.queue.peek(ahead + self.skipped.len() + 1)
+    }
+
+    /// Hàng đợi vừa có thể bị sửa: những gì đã nối hoặc mở sẵn còn đúng thứ tự không.
+    fn follow_queue(&mut self) {
+        let mut n = 0;
+        let mut wrong = None;
+        for (i, t) in self.timeline.ahead().enumerate() {
+            let ids = t.skipped.iter().map(|s| s.0).chain([t.id]);
+            for id in ids {
+                n += 1;
+                if self.queue.peek(n) != Some(id) {
+                    wrong = wrong.or(Some(i));
+                }
+            }
+        }
+        if let Some(i) = wrong {
+            self.cancel_preload();
+            if self.cut.is_some() {
+                // Vạch cũ còn đó, mà vạch mới chỉ được đặt sau khi output ack.
+                self.seek(self.position());
+            } else if let (Some(cut), Some(slot)) = (self.timeline.cut(i), &self.out) {
+                slot.shared.set_stop_at(cut.mark);
+                self.cut = Some(cut);
+                self.discard_block();
+                self.tail = None;
+                self.source_eof = true;
+            }
+            return;
+        }
+        for (id, _) in &self.skipped {
+            n += 1;
+            if self.queue.peek(n) != Some(*id) {
+                return self.cancel_preload();
+            }
+        }
+        if self.preload.wanted().is_some() && self.preload.wanted() != self.next_to_join() {
+            self.preload.cancel();
+        }
+    }
+
+    fn cancel_preload(&mut self) {
+        self.preload.cancel();
+        self.skipped.clear();
+    }
+
+    /// Bỏ các bài đã nối. Mẫu của chúng còn trong ring: phải flush hoặc bỏ output ngay sau đó.
+    fn drop_ahead(&mut self) {
+        self.timeline.clear_ahead();
+        self.cut = None;
+        self.tail = None;
+    }
+
+    /// Mở sẵn bài kế khi bài đang đọc sắp hết.
+    fn preload_next(&mut self) {
+        if self.out.is_none() || self.pending.is_some() || self.skip.is_some() {
+            return;
+        }
+        let reading = self.timeline.reading().map(|t| &t.source);
+        let Some(info) = reading.or(self.source.as_ref()).map(|s| s.info()) else {
+            return;
+        };
+        let left = info
+            .total_frames
+            .map(|t| t.saturating_sub(self.timeline.reading_position()));
+        let near = left.is_none_or(|l| l <= u64::from(info.sample_rate) * PRELOAD_SECS);
+        if !near && !self.source_eof {
+            return;
+        }
+        if let Some(id) = self.next_to_join()
+            && let Some(path) = self.queue.path_of(id)
+        {
+            self.preload.request(id, path, self.open_dop_key());
+        }
+    }
+
+    /// Bài đang đọc đã hết: nối bài kế vào ring nếu được.
+    fn try_join(&mut self) -> Join {
+        // Bài đang nghe không ra frame nào (file rỗng, hoặc seek tới cuối): đi đường hết bài.
+        // Còn phần cuối thì chưa hẳn: bài DSD rất ngắn nằm trọn trong đó.
+        if self.timeline.len() == 0 && self.timeline.reading_frames() == 0 && self.tail.is_none() {
+            return Join::End;
+        }
+        // Các frame cuối của bài trước phải vào ring trọn một lần, trước mốc của bài kế.
+        let owed = self.tail.as_ref().map_or(0, DsdTail::frames);
+        if self.timeline.len() >= MAX_AHEAD || self.out.as_ref().is_none_or(|s| s.room() < owed) {
+            return Join::Wait;
+        }
+        // Không có gì để nối vẫn chờ ring sắp cạn mới báo eof: tới lúc đó người dùng còn có thể
+        // thêm bài hay đổi thứ tự, mà eof thì không gỡ được.
+        let low = self.out.as_ref().is_some_and(OutputSlot::running_low);
+        let nothing = if low { Join::End } else { Join::Wait };
+        let Some(id) = self.next_to_join() else {
+            return nothing;
+        };
+        if self.preload.wanted() != Some(id) {
+            self.preload_next();
+        }
+        let ready = match self.preload.ready() {
+            Some(Ok(l)) => Some(Ok((l.format, l.source.info().kind))),
+            Some(Err(msg)) => Some(Err(msg.clone())),
+            None => None,
+        };
+        match ready {
+            Some(Ok((format, kind))) => {
+                if self.out_key != Some(self.key_for(format)) || !self.fits_output(kind) {
+                    return nothing;
+                }
+                if let Some(path) = self.queue.path_of(id)
+                    && let Some(Ok(l)) = self.preload.take(id)
+                {
+                    match self.join(id, &path, l) {
+                        Ok(()) => return Join::Joined,
+                        // Mở được mà đọc hỏng ngay: như bài không mở được, thử bài sau nữa.
+                        Err(e) => self.skipped.push((id, e.to_string())),
+                    }
+                }
+            }
+            Some(Err(msg)) => {
+                self.preload.cancel();
+                self.skipped.push((id, msg));
+            }
+            None => {}
+        }
+        // Output chưa phát gì thì đang im lặng chờ dữ liệu: chờ thêm không làm đứt tiếng.
+        let patience = if self.played == 0 {
+            START_WAIT
+        } else {
+            JOIN_WAIT
+        };
+        let waited = self.ended_at.is_none_or(|t| t.elapsed() >= patience);
+        if waited { nothing } else { Join::Wait }
+    }
+
+    fn join(&mut self, id: ItemId, path: &Path, loaded: Loaded) -> Result<(), DecodeError> {
+        let Loaded { mut source, format } = loaded;
+        if let Some(tail) = &self.tail {
+            let end = source.start_after(tail)?;
+            if let Some(slot) = &mut self.out {
+                let pushed = push_frames(&mut slot.tx, &end, slot.channels);
+                let channels = usize::from(slot.channels.max(1));
+                self.timeline.add_pushed((pushed / channels) as u64);
+            }
+            self.tail = None;
+        }
+        self.timeline.join(Track {
+            id,
+            path: path.to_path_buf(),
+            format,
+            source,
+            skipped: std::mem::take(&mut self.skipped),
+            failed: None,
+        });
+        self.source_eof = false;
+        Ok(())
+    }
+
+    /// Bài đang đọc vừa hết hoặc hỏng.
+    fn reading_ended(&mut self, error: Option<String>) {
+        self.source_eof = true;
+        self.ended_at = Some(Instant::now());
+        self.discard_block();
+        let reading = self.timeline.reading_mut().map(|t| &mut t.source);
+        self.tail = reading.or(self.source.as_mut()).and_then(|s| s.take_tail());
+        // Bài DSD rất ngắn có thể nằm trọn trong phần cuối: nó không rỗng.
+        let short = self.tail.as_ref().is_some_and(DsdTail::has_own_frames);
+        if !short && let Some(t) = self.timeline.drop_empty() {
+            // Đã nối mà không ra frame nào. Phần cuối nó đang giữ hộ bài trước vẫn nằm ở `tail`.
+            self.skipped = t.skipped;
+            self.skipped
+                .push((t.id, error.unwrap_or_else(|| NO_SAMPLES.into())));
+            return;
+        }
+        let Some(msg) = error else {
+            return;
+        };
+        self.tail = None;
+        // Bài hỏng giữa chừng: phát nốt rồi sang bài theo đường hết bài.
+        match self.timeline.reading_mut() {
+            Some(t) => {
+                t.failed = Some(msg);
+                self.send_eof();
+            }
+            None => self.decode_error(msg),
+        }
+    }
+
+    fn send_eof(&mut self) {
+        if let Some(slot) = &self.out {
+            slot.shared.set_eof();
+            self.eof_sent = true;
+        }
+    }
+
+    /// Output đang mở bắt đầu đếm lại từ 0 (mới mở, hoặc vừa ack flush), từ vị trí `latched`.
+    fn restart_timeline(&mut self) {
+        self.timeline.restart(self.latched);
+        self.played = 0;
+        self.cut = None;
+        self.tail = None;
+    }
+
+    /// Hết bài: sang bài kế, hoặc dừng nếu hết hàng đợi.
+    fn track_ended(&mut self) {
+        let failure = match self.decode_failed.take() {
+            Some(m) => Some(m),
+            None if !self.heard => Some(NO_SAMPLES.into()),
+            None => None,
+        };
+        if self.failures == 0 {
+            self.notice = None;
+        }
+        if let Some(msg) = &failure {
+            if let Some(id) = self.queue.current() {
+                self.queue.mark_failed(id, true);
+            }
+            if let Some(path) = self.path.clone() {
+                self.note_failure(&path, msg);
+            }
+        }
+        let all_failed = failure.is_some() && self.failures >= self.queue.len();
+        // Bài lỗi thì không lặp lại chính nó, kể cả khi repeat một bài.
+        if !all_failed && self.queue.advance(failure.is_none()) {
+            self.try_load(Dir::Forward, PlayState::Playing);
+        } else {
+            self.apply(Event::Drained);
+        }
+    }
+
+    fn key_for(&self, format: FormatKey) -> FormatKey {
+        FormatKey {
+            dop_rate: format.dop_rate.filter(|r| self.wants_dop(Some(*r))),
+            ..format
         }
     }
 
@@ -289,23 +926,28 @@ impl Worker {
         }
         let total = self.source.as_ref().and_then(|s| s.info().total_frames);
         match &self.out {
-            Some(slot) => position::current_position(self.base, slot.shared.frames_played(), total),
+            Some(_) => position::current_position(self.timeline.position(self.played), 0, total),
             None => self.latched,
         }
     }
 
     fn release_output(&mut self) {
-        // Chốt vị trí TRƯỚC khi bỏ output, để phát tiếp đúng chỗ.
+        // Chốt vị trí TRƯỚC khi bỏ output, để phát tiếp đúng chỗ. Các bài đã nối thì nối lại sau.
+        self.settle();
         self.latched = self.position();
+        self.drop_ahead();
         self.pending = None;
         if let Some(slot) = self.out.take() {
+            let (underruns, late) = slot.counters();
             slot.out.stop();
-            self.underruns_before += slot.shared.underruns();
-            self.late_before += slot.shared.late_wakes();
+            self.underruns_before += underruns;
+            self.late_before += late;
             self.need_resync = self.source.is_some();
             self.discard_block();
         }
+        self.eof_sent = false;
         self.negotiated = None;
+        self.out_key = None;
         self.fallback = None;
     }
 
@@ -318,7 +960,7 @@ impl Worker {
             return;
         };
         let mut notes: Vec<String> = Vec::new();
-        let mut dop = self.wants_dop(&info);
+        let mut dop = self.wants_dop(info.dsd_rate);
         if dop != (info.kind == StreamKind::Dop)
             && let Err(e) = self.switch_source(dop)
         {
@@ -370,8 +1012,10 @@ impl Worker {
         match result {
             Ok(slot) => {
                 self.negotiated = Some(slot.out.negotiated().clone());
-                self.base = self.latched;
+                self.restart_timeline();
+                self.eof_sent = slot.shared.eof();
                 self.out = Some(slot);
+                self.out_key = self.track_format.map(|f| self.key_for(f));
                 self.fallback = (!notes.is_empty()).then(|| notes.join("  ·  "));
                 self.core.output_opened();
             }
@@ -380,8 +1024,8 @@ impl Worker {
         }
     }
 
-    fn wants_dop(&self, info: &StreamInfo) -> bool {
-        match (info.dsd_rate.and_then(dsd_multiple), self.config.dop_max) {
+    fn wants_dop(&self, dsd_rate: Option<u32>) -> bool {
+        match (dsd_rate.and_then(dsd_multiple), self.config.dop_max) {
             (Some((mult, _)), Some(max)) => mult <= max,
             _ => false,
         }
@@ -410,6 +1054,7 @@ impl Worker {
         self.latched =
             position::rescale(self.latched, old.info().sample_rate, new.info().sample_rate);
         self.source = Some(new);
+        self.fresh = true;
         self.discard_block();
         self.need_resync = true;
         Ok(())
@@ -421,12 +1066,8 @@ impl Worker {
         let Some(info) = self.source.as_ref().map(|s| s.info()) else {
             return Err(OutputError::other("chưa có nguồn"));
         };
-        let wire = match info.kind {
-            StreamKind::Pcm => WireFormat::Pcm,
-            StreamKind::Dop => WireFormat::Dop,
-            StreamKind::Dsd => {
-                return Err(OutputError::Unsupported("nguồn DSD thô".into()));
-            }
+        let Some(wire) = wire_for(info.kind) else {
+            return Err(OutputError::Unsupported("nguồn DSD thô".into()));
         };
         let shared = OutputShared::new();
         shared.set_volume(self.gain());
@@ -443,7 +1084,15 @@ impl Worker {
             channels: info.channels,
         };
         let out = (self.backends.open_output)(req, rx, shared.clone())?;
-        Ok(OutputSlot { out, tx, shared })
+        Ok(OutputSlot {
+            out,
+            tx,
+            shared,
+            sample_rate: info.sample_rate,
+            channels: info.channels,
+            underruns_mark: 0,
+            late_mark: 0,
+        })
     }
 
     /// Đưa nguồn về `frame`. Trả false nếu nguồn lỗi (đã báo DecodeFailed).
@@ -451,10 +1100,12 @@ impl Worker {
         let Some(src) = self.source.as_mut() else {
             return false;
         };
-        match src.seek(frame) {
+        let at_start = frame == 0 && self.fresh;
+        self.fresh = at_start;
+        match if at_start { Ok(0) } else { src.seek(frame) } {
             Ok(actual) => {
+                self.decode_failed = None;
                 self.latched = actual;
-                self.base = actual;
                 self.need_resync = false;
                 self.source_eof = false;
                 self.discard_block();
@@ -467,9 +1118,14 @@ impl Worker {
         }
     }
 
+    fn decode_error(&mut self, msg: String) {
+        self.decode_failed = Some(msg.clone());
+        self.apply(Event::DecodeFailed(msg));
+    }
+
     fn source_failed(&mut self, e: DecodeError) {
         self.need_resync = false;
-        self.apply(Event::DecodeFailed(e.to_string()));
+        self.decode_error(e.to_string());
         // Không có output để phát nốt và báo drained: dừng hẳn, giữ thông báo lỗi.
         if self.out.is_none() && self.core.state() != PlayState::Stopped {
             self.apply(Event::Stop);
@@ -477,6 +1133,8 @@ impl Worker {
     }
 
     fn seek(&mut self, frame: u64) {
+        self.drop_ahead();
+        self.source_eof = false;
         if let Some(p) = &mut self.pending {
             // Đang chờ ack của lần flush trước: chỉ đổi đích.
             p.target = frame;
@@ -487,6 +1145,7 @@ impl Worker {
                 // Xoá eof cũ TRƯỚC khi flush, để output không thấy eof mà bỏ qua chờ dữ liệu.
                 // Vẫn xoá thêm lần nữa sau khi ack.
                 slot.shared.clear_stream_flags();
+                self.eof_sent = false;
                 // Ngừng đẩy mẫu tới khi output ack.
                 let epoch = slot.shared.request_flush();
                 self.discard_block();
@@ -514,13 +1173,12 @@ impl Worker {
             if let Some(slot) = &self.out {
                 slot.shared.clear_stream_flags();
             }
-            self.resync_source(target);
-            if let Some(slot) = &self.out {
-                // frames_played đã về 0 lúc output ack.
-                self.base = self.latched;
-                if self.source_eof {
-                    slot.shared.set_eof();
-                }
+            self.eof_sent = false;
+            // frames_played đã về 0 lúc output ack. Nguồn lỗi thì giữ vị trí đích.
+            self.latched = target;
+            self.restart_timeline();
+            if self.resync_source(target) {
+                self.restart_timeline();
             }
         } else if slot.shared.finished() {
             // Để monitor_output xử lý (mất thiết bị/lỗi), vị trí chốt là đích seek.
@@ -536,16 +1194,27 @@ impl Worker {
     }
 
     fn monitor_output(&mut self) {
-        let Some(slot) = &self.out else { return };
-        let sh = &slot.shared;
-        if sh.finished() || sh.device_lost() || sh.failed() {
-            if sh.device_lost() {
-                self.apply(Event::OutputLost);
-            } else {
-                self.apply(Event::OutputFailed("luồng output đã dừng".into()));
-            }
-        } else if self.pending.is_none() && self.source_eof && sh.drained() {
-            self.apply(Event::Drained);
+        if self.lose_dead_output() {
+            return;
+        }
+        // Đọc drained TRƯỚC: khi nó bật thì frames_played đã là con số cuối.
+        let drained = self.out.as_ref().is_some_and(|s| s.shared.drained());
+        let held = self.out.as_ref().is_some_and(|s| s.shared.held_at_stop());
+        self.settle();
+        // Đang chờ ack thì các số của output còn thuộc về đoạn trước.
+        if self.out.is_none() || self.pending.is_some() {
+            return;
+        }
+        if self.timeline.heard(self.played) {
+            self.heard = true;
+            self.failures = 0;
+        }
+        let at_mark = held && self.cut.as_ref().is_some_and(|c| self.played == c.mark);
+        if (at_mark || self.eof_sent && drained)
+            && self.timeline.len() == 0
+            && self.core.state() == PlayState::Playing
+        {
+            self.track_ended();
         }
     }
 
@@ -557,43 +1226,72 @@ impl Worker {
 
     /// Đọc nguồn và đẩy vào ring. Trả true nếu còn việc ngay (không cần chờ).
     fn push(&mut self) -> bool {
-        if self.pending.is_some() || self.source_eof || self.out.is_none() || self.source.is_none()
+        if self.pending.is_some()
+            || self.cut.is_some()
+            || self.eof_sent
+            || self.out.is_none()
+            || self.source.is_none()
         {
+            return false;
+        }
+        // Output có thể được giữ qua nhiều bài: chốt chặn cuối để từ DoP không lọt vào đường PCM.
+        let reading = self.timeline.reading().map(|t| &t.source);
+        let kind = reading.or(self.source.as_ref()).map(|s| s.info().kind);
+        if !kind.is_some_and(|k| self.fits_output(k)) {
+            self.apply(Event::OutputFailed(
+                "dạng dữ liệu của bài không khớp đầu ra".into(),
+            ));
             return false;
         }
         for _ in 0..PUSH_BUDGET {
             if self.block_off >= self.block.len() {
-                let Some(src) = self.source.as_mut() else {
+                if self.eof_sent {
+                    return false;
+                }
+                if self.source_eof {
+                    match self.try_join() {
+                        Join::Joined => {}
+                        Join::Wait => return false,
+                        Join::End => {
+                            // Không có gì để nối: phần cuối bài được đệm im lặng.
+                            let Some(tail) = self.tail.take() else {
+                                self.send_eof();
+                                return false;
+                            };
+                            self.block = Block::Pcm(tail.padded().to_vec());
+                            self.block_off = 0;
+                            continue;
+                        }
+                    }
+                }
+                let reading = self.timeline.reading_mut().map(|t| &mut t.source);
+                let Some(src) = reading.or(self.source.as_mut()) else {
                     return false;
                 };
+                self.fresh = false;
                 match src.read(&mut self.block) {
-                    Ok(ReadStatus::Data) => self.block_off = 0,
-                    Ok(ReadStatus::EndOfStream) => {
-                        self.apply_end_of_stream();
-                        return false;
+                    Ok(ReadStatus::Data) if matches!(self.block, Block::Pcm(_)) => {
+                        self.block_off = 0;
                     }
-                    Err(e) => {
-                        self.apply(Event::DecodeFailed(e.to_string()));
-                        return false;
+                    Ok(ReadStatus::Data) => {
+                        self.reading_ended(Some("nguồn trả DSD cho đường PCM".into()));
                     }
+                    Ok(ReadStatus::EndOfStream) => self.reading_ended(None),
+                    Err(e) => self.reading_ended(Some(e.to_string())),
                 }
-                if !matches!(self.block, Block::Pcm(_)) {
-                    self.apply(Event::DecodeFailed("nguồn trả DSD cho đường PCM".into()));
-                    return false;
-                }
+                continue;
             }
-            let (Some(slot), Some(src)) = (self.out.as_mut(), self.source.as_ref()) else {
+            let Some(slot) = self.out.as_mut() else {
                 return false;
             };
+            let channels = slot.channels;
             let Block::Pcm(samples) = &self.block else {
                 return false;
             };
-            let pushed = push_frames(
-                &mut slot.tx,
-                &samples[self.block_off..],
-                src.info().channels,
-            );
+            let pushed = push_frames(&mut slot.tx, &samples[self.block_off..], channels);
             self.block_off += pushed;
+            self.timeline
+                .add_pushed((pushed / usize::from(channels.max(1))) as u64);
             if self.block_off < samples.len() {
                 // Ring đầy.
                 return false;
@@ -602,26 +1300,26 @@ impl Worker {
         true
     }
 
-    fn apply_end_of_stream(&mut self) {
-        // Đẩy mẫu cuối xong rồi mới đặt eof (Release trong set_eof).
-        self.source_eof = true;
-        if let Some(slot) = &self.out {
-            slot.shared.set_eof();
-        }
-    }
-
     fn publish(&mut self) {
         let pos = self.position();
-        let underruns =
-            self.underruns_before + self.out.as_ref().map_or(0, |s| s.shared.underruns());
-        let late_wakes = self.late_before + self.out.as_ref().map_or(0, |s| s.shared.late_wakes());
+        let (underruns, late_wakes) = self.out.as_ref().map_or((0, 0), OutputSlot::counters);
+        let underruns = self.underruns_before + underruns;
+        let late_wakes = self.late_before + late_wakes;
+        let state = self.state();
+        let queue = self.queue.version();
         let mut st = lock(&self.status);
         st.late_wakes = late_wakes;
         st.config = self.config;
         if st.fallback != self.fallback {
             st.fallback = self.fallback.clone();
         }
-        st.state = self.core.state();
+        st.state = state;
+        if st.queue.version != queue {
+            st.queue = Arc::new(self.queue.snapshot());
+        }
+        if st.notice != self.notice {
+            st.notice = self.notice.clone();
+        }
         st.position_frames = pos;
         st.underruns = underruns;
         st.volume = self.gain();

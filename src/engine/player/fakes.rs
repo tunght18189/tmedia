@@ -21,9 +21,13 @@ pub const CH: u16 = 2;
 pub const TOTAL: u64 = RATE as u64 * 60;
 /// Output giả lấy 480 frame (10 ms) mỗi ~1 ms: nhanh gấp ~10 lần thời gian thực.
 const FRAMES_PER_TICK: usize = 480;
+/// Nguồn "@k" bản PCM: mẫu trái là (k * TAG_STEP + frame) / 2^23, mẫu phải là mẫu trái / 2^k.
+/// Đọc ra được số bài kể cả khi đang ramp âm lượng.
+pub const TAG_STEP: u32 = 100_000;
 
 pub struct FakeSource {
     info: StreamInfo,
+    tag: Option<u32>,
     pos: u64,
     fail_at: Option<u64>,
     no_seek: bool,
@@ -53,9 +57,17 @@ impl Source for FakeSource {
                 StreamKind::Dop => 30_000.0,
                 _ => ((self.pos + i) % 1000) as f32 / 2000.0,
             };
-            for _ in 0..self.info.channels {
-                buf.push(v);
+            let mut frame = [v; CH as usize];
+            if let Some(tag) = self.tag {
+                let at = (self.pos + i) as u32;
+                frame = if self.info.kind == StreamKind::Dop {
+                    [(tag << 12 | at & 0xFFF) as f32; 2]
+                } else {
+                    let left = (tag * TAG_STEP + at % TAG_STEP) as f32 / (1 << 23) as f32;
+                    [left, left / (1 << tag) as f32]
+                };
             }
+            buf.extend(&frame[..usize::from(self.info.channels)]);
         }
         self.pos += n;
         Ok(ReadStatus::Data)
@@ -82,6 +94,18 @@ pub struct FakeCtl {
     pub exclusive_error: Mutex<Option<OutputError>>,
     /// Chế độ và dạng dữ liệu của từng lần mở, kể cả lần bị từ chối.
     pub modes: Mutex<Vec<(ShareMode, WireFormat)>>,
+    /// Output mở ra ở dạng ngược với yêu cầu (PCM thay DoP, DoP thay PCM), và báo đúng như thế.
+    pub swap_wire: AtomicBool,
+    /// Số mẫu nhiều nhất từng thấy trong ring.
+    pub received: AtomicUsize,
+    /// Ghi lại mọi thứ đã gửi ra thiết bị.
+    pub record: AtomicBool,
+    /// Nghỉ thêm chừng này mili giây giữa hai lần lấp, cho nguồn giải mã chậm.
+    pub extra_ms: AtomicUsize,
+    /// Lần đặt vạch kế tiếp tới muộn: output lấp bằng giá trị cũ cho tới khi vượt vạch.
+    pub miss_stop: AtomicBool,
+    pub pcm_out: Mutex<Vec<f32>>,
+    pub dop_out: Mutex<Vec<u32>>,
     pub alive: AtomicUsize,
     pub opened: AtomicUsize,
     pub stall: AtomicBool,
@@ -93,6 +117,8 @@ pub struct FakeCtl {
     pub gains: Mutex<Vec<(Option<String>, f32)>>,
     pub last_device: Mutex<Option<Option<String>>>,
     pub source_seeks: Arc<AtomicUsize>,
+    /// Mọi lần mở file, kể cả lần hỏng.
+    pub source_opens: Mutex<Vec<String>>,
 }
 
 struct FakeOutput {
@@ -121,7 +147,7 @@ impl Drop for FakeOutput {
 
 fn open_fake_output(
     ctl: &Arc<FakeCtl>,
-    req: OutputRequest,
+    mut req: OutputRequest,
     mut rx: rtrb::Consumer<f32>,
     shared: Arc<OutputShared>,
 ) -> Result<Box<dyn Output>, OutputError> {
@@ -144,8 +170,14 @@ fn open_fake_output(
     if ctl.refuse_open.load(Ordering::SeqCst) {
         return Err(OutputError::DeviceNotFound("giả".into()));
     }
-    ctl.opened.fetch_add(1, Ordering::SeqCst);
+    if ctl.swap_wire.load(Ordering::SeqCst) {
+        req.wire = match req.wire {
+            WireFormat::Pcm => WireFormat::Dop,
+            WireFormat::Dop => WireFormat::Pcm,
+        };
+    }
     ctl.alive.fetch_add(1, Ordering::SeqCst);
+    ctl.opened.fetch_add(1, Ordering::SeqCst);
     let stop = Arc::new(AtomicBool::new(false));
     let (c, s) = (ctl.clone(), stop.clone());
     let ch = req.channels;
@@ -176,21 +208,45 @@ fn open_fake_output(
                     g.push(now);
                 }
             }
+            c.received.fetch_max(rx.slots(), Ordering::SeqCst);
+            let mut missed = None;
+            if c.miss_stop.load(Ordering::SeqCst) {
+                missed = shared.take_stop_at();
+                if let Some(m) = missed.take_if(|m| shared.frames_played() > *m) {
+                    shared.set_stop_at(m);
+                    c.miss_stop.store(false, Ordering::SeqCst);
+                }
+            }
             if !c.stall.load(Ordering::SeqCst) {
                 match req.wire {
                     WireFormat::Pcm => {
                         fill(&mut st, &mut rx, &shared, &mut buf, 0);
+                        if c.record.load(Ordering::SeqCst)
+                            && let Ok(mut o) = c.pcm_out.lock()
+                        {
+                            o.extend(&buf);
+                        }
                         if buf.iter().any(|s| s.abs() > 1.0) {
                             c.overload.store(true, Ordering::SeqCst);
                         }
                     }
                     WireFormat::Dop => {
                         fill_dop(&mut dop, &mut rx, &shared, &mut words, 0);
+                        if c.record.load(Ordering::SeqCst)
+                            && let Ok(mut o) = c.dop_out.lock()
+                        {
+                            o.extend(&words);
+                        }
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(1));
+            if let Some(m) = missed {
+                shared.set_stop_at(m);
+            }
+            let extra = c.extra_ms.load(Ordering::SeqCst) as u64;
+            thread::sleep(Duration::from_millis(1 + extra));
         }
+        c.received.fetch_max(rx.slots(), Ordering::SeqCst);
         shared.mark_finished();
         c.alive.fetch_sub(1, Ordering::SeqCst);
     });
@@ -201,7 +257,8 @@ fn open_fake_output(
             mode: req.mode,
             wire: req.wire,
             sample_rate: req.sample_rate,
-            channels: req.channels,
+            // Như thiết bị thật: mono được nhân đôi thành 2 kênh.
+            channels: req.channels.max(2),
             layout: if req.mode == ShareMode::Exclusive {
                 SampleLayout::I32
             } else {
@@ -217,6 +274,8 @@ fn open_fake_output(
 
 /// Tên file quyết định nguồn giả: "missing" lỗi mở, "dsd" là DSD, "short" dài 0,05 s,
 /// "sacd" là file DSD64 họ 48k (PCM ở [`RATE`], DoP ở 4 lần [`RATE`]),
+/// "r44" chạy ở 44 100 Hz, "dead" mở được nhưng hỏng ngay từ đầu, "zero" dài 0 mẫu,
+/// "mid" dài 1,5 s, "mono" chỉ 1 kênh, "slow" mở mất 400 ms, "@k" ghi số bài k vào mẫu,
 /// "fail" hỏng ở giây thứ 1, "noseek" không seek được, còn lại dài [`TOTAL`].
 fn open_fake_source(
     ctl: &Arc<FakeCtl>,
@@ -224,14 +283,25 @@ fn open_fake_source(
     dop: bool,
 ) -> Result<Box<dyn Source>, DecodeError> {
     let name = path.to_string_lossy();
+    if let Ok(mut o) = ctl.source_opens.lock() {
+        o.push(name.to_string());
+    }
     if name.contains("missing") {
         return Err(DecodeError::Io(io::Error::new(
             io::ErrorKind::NotFound,
             "không có file",
         )));
     }
+    if name.contains("slow") {
+        thread::sleep(Duration::from_millis(400));
+    }
+    let tag = name.split('@').nth(1).and_then(|s| s[..1].parse().ok());
     let total = if name.contains("short") {
         u64::from(RATE) / 20
+    } else if name.contains("mid") {
+        u64::from(RATE) * 3 / 2
+    } else if name.contains("zero") {
+        0
     } else {
         TOTAL
     };
@@ -245,15 +315,24 @@ fn open_fake_source(
             } else {
                 StreamKind::Pcm
             },
-            sample_rate: RATE * scale,
-            channels: CH,
+            sample_rate: if name.contains("r44") {
+                44_100
+            } else {
+                RATE * scale
+            },
+            channels: if name.contains("mono") { 1 } else { CH },
             bits_per_sample: Some(24),
             total_frames: Some(total * u64::from(scale)),
             codec: "giả".into(),
             dsd_rate: name.contains("sacd").then_some(3_072_000),
         },
+        tag,
         pos: 0,
-        fail_at: name.contains("fail").then_some(u64::from(RATE)),
+        fail_at: if name.contains("dead") {
+            Some(0)
+        } else {
+            name.contains("fail").then_some(u64::from(RATE))
+        },
         no_seek: name.contains("noseek"),
         seeks: ctl.source_seeks.clone(),
     }))
@@ -262,8 +341,8 @@ fn open_fake_source(
 pub fn backends(ctl: &Arc<FakeCtl>) -> Backends {
     let (c1, c2, c3) = (ctl.clone(), ctl.clone(), ctl.clone());
     Backends {
-        open_source: Box::new(move |p| open_fake_source(&c1, p, false)),
-        open_dop_source: Box::new(move |p| open_fake_source(&c3, p, true)),
+        open_source: Arc::new(move |p| open_fake_source(&c1, p, false)),
+        open_dop_source: Arc::new(move |p| open_fake_source(&c3, p, true)),
         open_output: Box::new(move |req, rx, sh| open_fake_output(&c2, req, rx, sh)),
     }
 }

@@ -1,6 +1,6 @@
 # TMedia
 
-Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm hứng từ các tính năng của JRiver Media Center. Trọng tâm: DSD (.dsf, .dff) và PCM bit-perfect. Trả lời người dùng bằng tiếng Việt, ngắn gọn. Lộ trình: `docs/ROADMAP.md`.
+Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm hứng từ các tính năng của JRiver Media Center. Trọng tâm: DSD (.dsf, .dff) và PCM bit-perfect. Trả lời người dùng bằng tiếng Việt, ngắn gọn. Lộ trình: [docs/ROADMAP.md](docs/ROADMAP.md). Cách làm chi tiết: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Tech stack
 Đã có trong `Cargo.toml`: eframe 0.38, serde/serde_json, anyhow, symphonia 0.6.1, wasapi 0.28, rtrb 0.4, rfd 0.18, windows-sys (dev: tempfile). Các crate dưới đây thêm khi tới giai đoạn cần.
@@ -13,18 +13,10 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 - Thẻ nhạc: lofty 0.26 (PCM), tag ID3 của DSD chọn crate ở giai đoạn 5. Thư viện: rusqlite 0.44 (bundled)
 
 ## Cấu trúc
-- `src/engine/decode/`: `symphonia_source.rs`, `dsf.rs`, `dff.rs`, `dsd_io.rs` (phần chung); trả về chung trait `Source` (1 frame = 1 mẫu mỗi kênh; DSD: 1 bit mỗi kênh). `open()` luôn trả PCM. File cắt cụt là hết bài; lỗi đọc thật là `DecodeError::Io`
-- `src/engine/convert.rs`: đổi mẫu int <-> f32 (24 bit quay vòng chính xác)
-- `src/engine/dsd2pcm.rs`: `Dsd2PcmSource` bọc nguồn DSD, FIR một tầng, ra 88,2/96 kHz, không trễ, giữ mức gốc (không cộng 6 dB)
-- `src/engine/dop.rs`: `DopSource` gói 16 bit DSD mỗi kênh thành một số 0..=65535 trong `Block::Pcm` (`StreamKind::Dop`, frame theo tần số DoP); mở qua `decode::open_dop()`
-- `src/engine/dsd_tone.rs` (sin DSD nhỏ), `src/engine/dop_test.rs` (`play_tone`: phát sin qua DoP, dùng cho dop_check và nút "Thử DoP")
-- `src/engine/output/`: trait `Output` (dùng qua `Box<dyn Output>`), `OutputShared` (chỉ atomic), `fill.rs` (lấp buffer thuần: volume/ramp, pause, chờ dữ liệu 100 ms, underrun, eof/drained, flush/ack), `fill_dop.rs` (như fill nhưng cho DoP: marker liên tục, im lặng 0x69, 200 ms im lặng trước nhạc, 100 ms trước khi dừng), `encode.rs` (mẫu sang byte, thuần), `wasapi_out.rs` (Shared, Exclusive, DoP; sau này ASIO)
-- `src/engine/player/`: `core.rs` (máy trạng thái thuần), `worker.rs` (luồng decode), `position.rs` (tính vị trí/seek), `mod.rs` (`Player`, `Command`, `PlayerStatus`, `Backends` để test bằng bản giả); sau này hàng đợi, gapless
-- `src/library/`: quét thư mục, SQLite, playlist
-- `src/ui/`: giao diện egui, không chứa logic âm thanh; `draw_main` trả `UiAction`, app gửi lệnh sau khi vẽ. `about.rs`: hộp "Giới thiệu", nhúng LICENSE và THIRD-PARTY-LICENSES.txt bằng `include_str!`. `devices.rs`: liệt kê thiết bị ở luồng nền, đối chiếu ID rồi tên
-- `examples/decode_check.rs` (giải mã thử file), `examples/output_check.rs` (liệt kê thiết bị, phát sin thử kênh/pause/flush/drained, thêm `exclusive`), `examples/device_probe.rs` (hỏi định dạng Exclusive, không phát tiếng), `examples/dop_check.rs` (nghe thử DoP: sin nhỏ, chờ gõ xác nhận, rồi file thật)
-- `build.rs` + winresource (chỉ build-dependency): nhúng `assets/tmedia.ico` và thông tin file vào exe. `assets/tmedia-256.png`: icon cửa sổ
-- `src/app.rs` (vòng đời cửa sổ), `src/paths.rs` (portable/APPDATA/TEMP), `src/crash.rs`, `src/settings.rs`
+Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Đọc mục liên quan ở đó trước khi sửa engine, player hoặc hàng đợi; đổi cách làm thì cập nhật luôn file đó.
+- `src/engine/`: `decode/` (đọc file, trait `Source`), `dsd2pcm.rs`, `dop.rs`, `output/` (WASAPI, lấp buffer), `player/` (worker, hàng đợi, nối bài)
+- `src/library/`: quét file/thư mục ở luồng nền. `src/ui/`: giao diện egui, không chứa logic âm thanh, chỉ trả `UiAction`
+- `src/app.rs`, `src/paths.rs`, `src/crash.rs`, `src/settings.rs`; `examples/`: công cụ thử (nghe thử, sinh file thử)
 
 ## Lệnh
 - Kiểm nhanh: `cargo check -q 2>&1 | tail -40`
@@ -33,6 +25,7 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 
 - Khi thêm/nâng crate và trước mỗi bản phát hành, sinh lại giấy phép: `cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.txt` (cài: `cargo install cargo-about --locked --features cli`). Giấy phép lạ làm lệnh báo lỗi: xem xét rồi mới thêm vào `about.toml`
 - Không build cùng lúc với `cargo test`: test của player phụ thuộc thời gian, máy quá tải thì hỏng oan
+- Test ngẫu nhiên lấy seed theo giờ và in ra khi hỏng; chạy lại bằng `TMEDIA_SEED=<số>`.
 
 ## Quy tắc âm thanh (không được phá)
 - Ba luồng: UI -> (lệnh) -> decode -> (rtrb) -> output. Luồng output không cấp phát bộ nhớ, không khoá mutex, không đọc file, không ghi log.
@@ -46,6 +39,14 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 - Cấu hình đầu ra lưu riêng theo ID thiết bị, kèm tên để đối chiếu khi ID đổi (ví dụ cắm sang cổng USB khác): chế độ, DoP bật/tắt, mức DSD tối đa qua DoP.
 - Thiết bị mới: mặc định PCM, DoP tắt. Windows nhận định dạng không có nghĩa DAC hiểu DoP, nên người dùng phải nghe thử và xác nhận.
 - Tần số không được nhận thì chuyển sang PCM. Rút thiết bị khi đang phát thì tạm dừng, không tự chuyển sang thiết bị khác.
+
+### An toàn âm lượng và đầu ra (không được phá)
+- An toàn âm lượng (không được phá): gain gửi thiết bị chỉ lấy từ `Worker::gain()`: 1.0 khi `OutputConfig::locks_gain()` (DoP bật cho thiết bị đó, mọi bài, kể cả khi DoP bị từ chối phải phát PCM), còn lại là thanh trượt; thanh trượt khoá nhưng không bị ghi đè. Thiết bị và cấu hình luôn đổi cùng lúc qua `Command::SetOutput`. Cấu hình đổi, hoặc chuyển sang thiết bị bật DoP: trả thiết bị, giữ vị trí, `awaiting_play` = true, mọi bài mở sau không tự phát tới khi người dùng bấm Phát. Mở app với DoP đã bật cũng vậy.
+- `Settings.device_profiles`: hồ sơ theo ID, theo tên khi ID đổi (so tên qua `output::match_name`, bỏ số thứ tự Windows chèn khi đổi cổng USB: "(2- HiBy FC4)"; chỉ khi không trùng tên và ID cũ không còn cắm). DoP chỉ bật được ở mức đã xác nhận qua hộp "Thử DoP" (`ui/dop_dialog.rs`): sin sạch không xì VÀ đèn/màn hình DAC báo DSD; trả lời "Không đạt" thì thu hồi xác nhận từ mức đó.
+- DoP: thử 24 gói 3 byte, 24 trong 32, 32 bit. File luôn mở bản PCM trước; worker đổi sang nguồn DoP lúc mở output nếu `OutputConfig.dop_max` cho phép. Định dạng bị từ chối hoặc lỗi WASAPI khác thì phát PCM tại chỗ; bận/bị cấm/đã rút thì báo lỗi. `wire` luôn suy ra từ `StreamKind` của nguồn, không đặt riêng: từ DoP lọt vào đường PCM là tiếng ồn cực lớn.
+- Exclusive: thử 32 bit, 24 trong 32, 24 gói 3 byte, 16; chỉ `FormatRejected` (gồm E_INVALIDARG) mới sang Shared, bận/bị cấm/đã rút thì báo lỗi; bận thử lại 5 lần cách 100 ms; mono nhân đôi thành 2 kênh; "mặc định của Windows" luôn Shared. "bit-perfect" không tính các đoạn ramp 5 ms.
+- `push()` của worker kiểm tra loại nguồn khớp `wire` trước khi đẩy mẫu. Output đã chết thì không dùng lại mà tạm dừng như mất thiết bị.
+- Nhấp đúp/Enter/mở/thêm chỉ tự phát khi `TMediaApp::autoplay()` cho phép (thiết bị đã lưu đang cắm, không ở hộp "Thử DoP").
 
 ## Quy ước và cạm bẫy
 - Không `unwrap()` ở UI và engine; lỗi file hỏng thì bỏ qua bài, báo nhẹ, phát bài kế.
@@ -62,15 +63,11 @@ Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm h
 - `ci.yml` chạy fmt/check/test/clippy mỗi lần push; `build-windows.yml` chỉ chạy trên main và tag.
 
 ## Tiến độ bàn giao hiện tại
-- Tech stack: khung đã dựng (xem trên).
-- Đã hoàn thành: giai đoạn 0 (khung, CI, build Windows); giai đoạn 1 (phát PCM qua WASAPI Shared: play/pause/stop/seek/volume, chọn thiết bị, rút thiết bị thì tạm dừng, mở file qua dòng lệnh/hộp thoại/kéo thả). Đã nghe thử đạt trên HiBy FC4 (44.1/48/96 kHz, rút thiết bị); giai đoạn 2 (DSD sang PCM). Đã đo và nghe thử đạt ba file DSF DSD128 thật trên HiBy FC4; giai đoạn 3 (WASAPI Exclusive bit-perfect, DoP, cấu hình theo thiết bị, nút "Thử DoP"). Đã nghe thử và thử tay đạt trên HiBy FC4; DoP bằng DSD128 thật: 352800 Hz, 24 bit 3 byte, đèn chuyển trắng (DSD), underrun 0, trễ 0. Tất cả đã merge vào main.
-- Đã phát hành v0.1.0 ngày 2026-12-24 (tag `v0.1.0`, giấy phép MIT; đã cài và gỡ thử bộ cài đạt). Bản phát hành sau: nâng `version` rồi mới tạo ghi chú mới.
-- Chưa thử bằng file thật: DSD64, DSD256 trở lên, .dff, file nhiều kênh. Chưa thử: DoP với DSD64 và DSD256, DAC thứ hai (roadmap yêu cầu ít nhất 2 DAC).
-- Đang làm dở: chưa có. Kế tiếp: giai đoạn 4 (hàng đợi, gapless).
-- Khi TMedia giữ Exclusive, trình duyệt (vd. YouTube) mất tiếng và phải tải lại trang sau khi Dừng: hành vi của trình duyệt, không sửa.
-- Exclusive: thử 32 bit, 24 trong 32, 24 gói 3 byte, 16; chỉ `FormatRejected` (gồm E_INVALIDARG) mới sang Shared, bận/bị cấm/đã rút thì báo lỗi; bận thử lại 5 lần cách 100 ms; mono nhân đôi thành 2 kênh; "mặc định của Windows" luôn Shared. "bit-perfect" không tính các đoạn ramp 5 ms.
-- An toàn âm lượng (không được phá): gain gửi thiết bị chỉ lấy từ `Worker::gain()`: 1.0 khi `OutputConfig::locks_gain()` (DoP bật cho thiết bị đó, mọi bài, kể cả khi DoP bị từ chối phải phát PCM), còn lại là thanh trượt; thanh trượt khoá nhưng không bị ghi đè. Thiết bị và cấu hình luôn đổi cùng lúc qua `Command::SetOutput`. Cấu hình đổi, hoặc chuyển sang thiết bị bật DoP: trả thiết bị, giữ vị trí, `awaiting_play` = true, mọi bài mở sau không tự phát tới khi người dùng bấm Phát. Mở app với DoP đã bật cũng vậy.
-- `Settings.device_profiles`: hồ sơ theo ID, theo tên khi ID đổi (so tên qua `output::match_name`, bỏ số thứ tự Windows chèn khi đổi cổng USB: "(2- HiBy FC4)"; chỉ khi không trùng tên và ID cũ không còn cắm). DoP chỉ bật được ở mức đã xác nhận qua hộp "Thử DoP" (`ui/dop_dialog.rs`): sin sạch không xì VÀ đèn/màn hình DAC báo DSD; trả lời "Không đạt" thì thu hồi xác nhận từ mức đó.
-- DoP: thử 24 gói 3 byte, 24 trong 32, 32 bit. File luôn mở bản PCM trước; worker đổi sang nguồn DoP lúc mở output nếu `OutputConfig.dop_max` cho phép. Định dạng bị từ chối hoặc lỗi WASAPI khác thì phát PCM tại chỗ; bận/bị cấm/đã rút thì báo lỗi. `wire` luôn suy ra từ `StreamKind` của nguồn, không đặt riêng: từ DoP lọt vào đường PCM là tiếng ồn cực lớn.
-- Ghi chú cho giai đoạn sau: ring chở f32 (chính xác với nguồn <= 24 bit và DoP 24 bit); số underrun ở dòng định dạng là tạm thời.
+- Đã xong và nghe thử đạt trên HiBy FC4, đã merge vào main: giai đoạn 0 (khung, CI, build Windows), 1 (PCM qua WASAPI Shared), 2 (DSD sang PCM), 3 (Exclusive bit-perfect, DoP, cấu hình theo thiết bị), 4 (hàng đợi, giao diện hàng đợi, quét thư mục, gapless PCM, DoP và DSD sang PCM).
+- Đã nghe thử: PCM 44.1/48/96 kHz; file DSF DSD128 thật, cả sang PCM lẫn DoP (352800 Hz, 24 bit 3 byte, đèn DAC báo DSD, underrun 0, trễ 0).
+- DSD64 (gồm qua DoP) mới thử bằng file sin tự tạo (`examples/gapless_gen.rs`), CHƯA thử bằng file nhạc thật.
+- Chưa thử: DSD256 trở lên (cả file lẫn DoP), .dff, file nhiều kênh, DAC thứ hai (roadmap yêu cầu ít nhất 2 DAC).
+- Đã phát hành v0.1.0 ngày 2026-12-24 (tag `v0.1.0`, giấy phép MIT; đã cài và gỡ thử bộ cài đạt). Bản phát hành sau: nâng `version` rồi mới tạo ghi chú mới. Giai đoạn 4 chưa nằm trong bản phát hành nào; README vẫn mô tả v0.1.0, cập nhật khi phát hành.
+- Tiếp theo: giai đoạn 5 (thư viện), chưa bắt đầu.
+- Chỗ nối còn hở theo thiết kế: hai bài khác định dạng; sửa danh sách làm đổi bài kế đã nạp (khoảng 0,1 s).
 - Lỗi tồn đọng và hướng đã thử: chưa có.
