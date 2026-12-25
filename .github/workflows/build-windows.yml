@@ -8,7 +8,8 @@
 #   TMedia-pdb:
 #     TMedia.pdb            - ký hiệu gỡ lỗi để đọc crash.log, KHÔNG đưa vào Release
 # Phát hành: tạo .github/release-notes/v<version>.md (version trong Cargo.toml) rồi đẩy lên main,
-# workflow tự tạo tag + Release nếu tag chưa có.
+# workflow tự tạo tag + Release nếu tag chưa có. Chỉ main và tag v* được phát hành; chạy tay từ nhánh
+# khác (gh workflow run build-windows.yml --ref <nhánh>) thì chỉ build.
 name: Build Windows
 
 on:
@@ -94,7 +95,9 @@ jobs:
           if ($env:GITHUB_REF -like 'refs/tags/*') { $tag = $env:GITHUB_REF_NAME }
           $notes = ".github/release-notes/$tag.md"
           $exists = git ls-remote --tags origin "refs/tags/$tag"
-          $doit = (Test-Path $notes) -and ((-not $exists) -or ($env:GITHUB_REF -like 'refs/tags/*'))
+          # Chạy tay (workflow_dispatch) từ nhánh khác: chỉ build, không tạo tag hay Release.
+          $allowed = ($env:GITHUB_REF -ceq 'refs/heads/main') -or ($env:GITHUB_REF -clike 'refs/tags/v*')
+          $doit = $allowed -and (Test-Path $notes) -and ((-not $exists) -or ($env:GITHUB_REF -like 'refs/tags/*'))
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "notes=$notes" >> $env:GITHUB_OUTPUT
           "release=$($doit.ToString().ToLower())" >> $env:GITHUB_OUTPUT
