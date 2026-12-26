@@ -1269,24 +1269,44 @@ fn track_played_between_two_worker_ticks_resets_the_failure_count() {
     });
 }
 
+/// Kể từ lần mở file thứ `from`, player đã mở đúng các file `names`.
+fn opened_since(p: &Player, ctl: &FakeCtl, from: usize, names: &[&str]) {
+    let all = || ctl.source_opens.lock().expect("lock").clone();
+    wait_for(p, "mở file", |_| all().len() >= from + names.len());
+    assert_eq!(all()[from..], *names);
+}
+
 #[test]
 fn previous_skips_unopenable_files_backwards_then_turns_around() {
     with_timeout(20, || {
-        let (p, _ctl) = new_player();
+        let (p, ctl) = new_player();
+        let files = || ctl.source_opens.lock().expect("lock").len();
+        // Output đứng yên từ trước khi bấm Trước: nó chạy nhanh gấp 10 lần, máy chậm một chút là đã
+        // nghe quá 3 giây và Trước chỉ về đầu bài.
+        let freeze = |on| ctl.stall.store(on, Ordering::SeqCst);
         open_all(&p, &["a.flac", "missing-1", "missing-2", "b.flac"], true);
         playing(&p, "a.flac");
+        freeze(true);
         p.send(Command::Next);
-        playing(&p, "b.flac");
+        wait_for(&p, "bài b", |s| name_of(s) == "b.flac" && s.info.is_some());
+        let n = files();
         p.send(Command::Previous);
+        opened_since(&p, &ctl, n, &["missing-2", "missing-1", "a.flac"]);
+        freeze(false);
         playing(&p, "a.flac");
-        // Phía trước toàn file lỗi: quay lại bài đang nghe thay vì dừng.
+
+        // Phía trước toàn file lỗi: quay lại bài đang nghe thay vì dừng. Tên bài, trạng thái và
+        // thông báo lỗi đã y như vậy từ trước khi bấm Trước, nên phải nhìn các lần mở file.
         open_all(&p, &["missing-1", "b.flac"], true);
         playing(&p, "b.flac");
+        freeze(true);
+        let (n, before) = (files(), p.status().position_frames);
         p.send(Command::Seek(0.0));
         p.send(Command::Previous);
-        wait_for(&p, "quay lại", |s| {
-            s.notice.is_some() && name_of(s) == "b.flac" && s.state == PlayState::Playing
-        });
+        opened_since(&p, &ctl, n, &["missing-1", "b.flac"]);
+        freeze(false);
+        let s = track_past(&p, "b.flac", before + u64::from(RATE) / 10);
+        assert!(s.notice.is_some_and(|n| n.contains("missing-1")));
     });
 }
 
