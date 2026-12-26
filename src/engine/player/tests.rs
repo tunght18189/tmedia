@@ -370,7 +370,7 @@ fn open_errors_are_reported_softly() {
         assert_eq!(s.state, PlayState::Stopped);
         // Bài kế vẫn phát được.
         open(&p, "a.flac", true);
-        let s = playing_past(&p, 100);
+        let s = track_past(&p, "a.flac", 100);
         assert_eq!(s.error, None);
         assert_eq!(ctl.alive.load(Ordering::SeqCst), 1);
     });
@@ -533,7 +533,7 @@ fn random_commands() {
         });
         open(&p, "a.flac", true);
         p.send(Command::Play);
-        playing_past(&p, 100);
+        track_past(&p, "a.flac", 100);
         drop(p);
         assert_eq!(ctl.alive.load(Ordering::SeqCst), 0);
         assert!(
@@ -909,7 +909,7 @@ fn dop_device_is_at_full_gain_and_others_keep_slider_value() {
         // Kéo thanh trượt khi đang khoá: chỉ nhớ.
         p.send(Command::SetVolume(0.3));
         open(&p, "sacd.dsf", true);
-        assert_eq!(playing_past(&p, 100).volume, 1.0);
+        assert_eq!(track_past(&p, "sacd.dsf", 100).volume, 1.0);
 
         for dev in [Some("loa"), None] {
             p.send(set_dop(Some("dac"), Some(64)));
@@ -1037,7 +1037,7 @@ fn changing_exclusive_or_dop_stops_and_waits_for_play() {
             assert_eq!(p.status().state, PlayState::Stopped);
             assert_eq!(ctl.opened.load(Ordering::SeqCst), opened, "{cmd:?}");
             p.send(Command::Play);
-            assert!(!playing_past(&p, 1000).awaiting_play);
+            assert!(!track_past(&p, "a.flac", 1000).awaiting_play);
         }
     });
 }
@@ -1081,8 +1081,14 @@ fn name_of(s: &PlayerStatus) -> String {
 }
 
 fn playing(p: &Player, name: &str) -> PlayerStatus {
+    track_past(p, name, 0)
+}
+
+/// Như [`playing_past`] nhưng đúng bài `name`. Dùng sau khi đổi bài hay đổi danh sách: bài cũ còn
+/// đang phát tới khi player xử lý xong lệnh.
+fn track_past(p: &Player, name: &str, frames: u64) -> PlayerStatus {
     wait_for(p, name, |s| {
-        s.state == PlayState::Playing && name_of(s) == name && s.position_frames > 0
+        s.state == PlayState::Playing && name_of(s) == name && s.position_frames > frames
     })
 }
 
@@ -1191,6 +1197,7 @@ fn next_and_previous_keep_play_state() {
         p.send(Command::Previous);
         playing(&p, "b.flac");
         p.send(Command::Seek(10.0));
+        wait_for(&p, "seek", |s| s.position_secs() >= 10.0);
         p.send(Command::Previous);
         let s = wait_for(&p, "về đầu bài", |s| s.position_secs() < 3.0);
         assert_eq!(name_of(&s), "b.flac");
@@ -1613,7 +1620,7 @@ fn restoring_the_queue_does_not_touch_the_playing_track() {
             p.send(Command::Next);
             playing(&p, "b.flac");
             open_all(&p, &["x.flac", "y.flac"], true);
-            playing_past(&p, 2000);
+            track_past(&p, "x.flac", 2000);
             if paused {
                 p.send(Command::Pause);
                 settled(&p);

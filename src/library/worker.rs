@@ -1273,6 +1273,23 @@ mod tests {
             fs::write(&p, bytes).expect("ghi");
             p
         }
+        /// Đổi tên trong thư mục nhạc (hoặc đường dẫn đầy đủ). Chờ tạo bìa xong trước: Windows không
+        /// cho đổi tên thư mục khi còn file bên trong đang mở.
+        fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) {
+            self.covers();
+            let m = self.music();
+            fs::rename(m.join(from), m.join(to)).expect("đổi tên");
+        }
+        /// Xoá file hoặc cả thư mục trong thư mục nhạc, sau khi tạo bìa xong.
+        fn remove(&self, rel: impl AsRef<Path>) {
+            self.covers();
+            let p = self.music().join(rel);
+            if p.is_dir() {
+                fs::remove_dir_all(p).expect("xoá");
+            } else {
+                fs::remove_file(p).expect("xoá");
+            }
+        }
         fn add(&self) -> LibraryState {
             self.run(LibraryCmd::AddRoot(self.music()))
         }
@@ -1510,15 +1527,15 @@ mod tests {
     fn deleted_and_renamed_files_leave_when_certain() {
         for kind in [DriveKind::Local, DriveKind::Network] {
             let rig = Rig::new(kind);
-            let a = rig.put("A/1.mp3", &tagged("Một"));
+            rig.put("A/1.mp3", &tagged("Một"));
             rig.put("A/2.mp3", &tagged("Hai"));
             rig.put("B/3.mp3", &tagged("Ba"));
             rig.put("C/4.mp3", &tagged("Bốn"));
             rig.add();
-            fs::remove_file(&a).expect("xoá");
+            rig.remove("A/1.mp3");
             // Cả thư mục album biến mất, và một album đổi tên.
-            fs::remove_dir_all(rig.music().join("B")).expect("xoá");
-            fs::rename(rig.music().join("C"), rig.music().join("D")).expect("đổi tên");
+            rig.remove("B");
+            rig.rename("C", "D");
             let s = rig.run(LibraryCmd::Scan);
             assert_eq!(names(&s), marked(&[("2", false), ("4", false)]));
             assert!(s.notices[0].contains("đã gỡ 3 bài"), "{:?}", s.notices);
@@ -1545,8 +1562,8 @@ mod tests {
                 .collect();
             rig.opens();
             let m = rig.music();
-            fs::rename(m.join("Ca Khuc"), m.join("CA KHUC")).expect("đổi tên");
-            fs::rename(m.join("CA KHUC/01 a.mp3"), m.join("CA KHUC/01 A.mp3")).expect("đổi tên");
+            rig.rename("Ca Khuc", "CA KHUC");
+            rig.rename("CA KHUC/01 a.mp3", "CA KHUC/01 A.mp3");
             let s = rig.run(LibraryCmd::Scan);
             assert_eq!((titles(&s), rig.opens()), (vec!["Một", "Hai"], 0));
             let now: Vec<i64> = s.library.tracks.iter().map(|t| t.id).collect();
@@ -1559,7 +1576,7 @@ mod tests {
             assert!(s.notices.is_empty() && s.library.missing().is_empty());
 
             // Đổi tên kèm sửa nội dung: vẫn một bài, đọc lại thẻ.
-            fs::rename(m.join("CA KHUC/02 b.mp3"), m.join("CA KHUC/02 B.mp3")).expect("đổi tên");
+            rig.rename("CA KHUC/02 b.mp3", "CA KHUC/02 B.mp3");
             fs::write(m.join("CA KHUC/02 B.mp3"), tagged("Hai mới")).expect("ghi");
             let s = rig.run(LibraryCmd::Scan);
             assert_eq!((titles(&s), rig.opens()), (vec!["Một", "Hai mới"], 1));
@@ -1617,14 +1634,14 @@ mod tests {
         fs::write(other.join("2.mp3"), tagged("Hai")).expect("ghi");
         rig.run(LibraryCmd::AddRoot(other.clone()));
         let away = rig.tmp.path().join("cất");
-        fs::rename(rig.music(), &away).expect("đổi tên");
+        rig.rename(rig.music(), &away);
         assert!(!rig.run(LibraryCmd::Scan).library.roots[0].online);
         // Vẫn chưa có: báo, đếm một lần.
         let s = rig.run(LibraryCmd::Recheck(id));
         assert_eq!((s.rechecks, s.library.missing().len()), (1, 1));
         assert!(s.notices[0].contains("Giữ nguyên 1 bài"));
         // Có lại: chỉ gốc đó được quét.
-        fs::rename(&away, rig.music()).expect("đổi tên");
+        rig.rename(&away, rig.music());
         fs::write(other.join("3.mp3"), tagged("Ba")).expect("ghi");
         let s = rig.run(LibraryCmd::Recheck(id));
         assert_eq!((s.rechecks, titles(&s)), (2, vec!["Một", "Hai"]));
@@ -1638,11 +1655,11 @@ mod tests {
     #[test]
     fn missing_or_empty_root_removes_nothing_even_with_one_track() {
         let rig = Rig::new(DriveKind::Local);
-        let only = rig.put("A/1.mp3", &tagged("Một"));
+        rig.put("A/1.mp3", &tagged("Một"));
         rig.add();
-        fs::remove_file(&only).expect("xoá");
+        rig.remove("A/1.mp3");
         let empty = rig.run(LibraryCmd::Scan);
-        fs::remove_dir_all(rig.music()).expect("xoá");
+        rig.remove(rig.music());
         let gone = rig.run(LibraryCmd::Scan);
         for s in [&empty, &gone] {
             assert_eq!(names(s), marked(&[("1", true)]));
@@ -1669,10 +1686,10 @@ mod tests {
             (DriveKind::Local, DriveKind::Network, false, 2),
         ] {
             let rig = Rig::new(then);
-            let a = rig.put("1.mp3", &tagged("Một"));
+            rig.put("1.mp3", &tagged("Một"));
             rig.put("2.mp3", &tagged("Hai"));
             rig.add();
-            fs::remove_file(&a).expect("xoá");
+            rig.remove("1.mp3");
             rig.set_drive(now, uncertain);
             rig.serial.store(serial, Ordering::SeqCst);
             // Quét nhiều lần: lần đầu không được "học" ổ mới rồi gỡ ở lần sau.
@@ -1718,7 +1735,7 @@ mod tests {
         rig.add();
         let delete = |r: std::ops::Range<usize>| {
             for i in r {
-                fs::remove_file(rig.music().join(format!("{i:02}.mp3"))).expect("xoá");
+                rig.remove(format!("{i:02}.mp3"));
             }
         };
         // 20 bài: đúng mức, chưa cần hỏi. (Nửa thư mục cũng vậy.)
@@ -1757,7 +1774,7 @@ mod tests {
         }
         rig.add();
         for i in 0..30 {
-            fs::remove_file(rig.music().join(format!("{i:02}.mp3"))).expect("xoá");
+            rig.remove(format!("{i:02}.mp3"));
         }
         let s = rig.run(LibraryCmd::Scan);
         assert_eq!((s.library.tracks.len(), s.removals.len()), (30, 0));
@@ -1771,7 +1788,7 @@ mod tests {
         }
         rig.add();
         for i in [1, 2] {
-            fs::remove_file(rig.music().join(format!("{i}.mp3"))).expect("xoá");
+            rig.remove(format!("{i}.mp3"));
         }
         let s = rig.run(LibraryCmd::Scan);
         let id = |n: &str| track(&s, n).id;
@@ -1782,7 +1799,7 @@ mod tests {
             marked(&[("2", true), ("3", false), ("4", false)])
         );
         // Gốc không tới được: gỡ được mọi bài đang bị đánh dấu.
-        fs::remove_dir_all(rig.music()).expect("xoá");
+        rig.remove(rig.music());
         let s = rig.run(LibraryCmd::Scan);
         let s = rig.run(LibraryCmd::RemoveMissing(s.library.missing()));
         assert!(s.library.tracks.is_empty() && s.library.roots.len() == 1);
@@ -2148,12 +2165,12 @@ mod tests {
         let id = rig.add().library.roots[0].id;
         rig.covers();
         assert_eq!(rig.stored().len(), 3);
-        fs::remove_dir_all(rig.music().join("A")).expect("xoá");
+        rig.remove("A");
         rig.run_covers(LibraryCmd::Scan);
         assert_eq!(rig.stored().len(), 2);
         // Ổ rút: album chỉ mờ đi, bìa còn nguyên.
         let away = rig.tmp.path().join("cất");
-        fs::rename(rig.music(), &away).expect("đổi tên");
+        rig.rename(rig.music(), &away);
         let s = rig.run_covers(LibraryCmd::Scan);
         assert!(s.library.albums.iter().all(|a| a.gone));
         assert_eq!(rig.stored().len(), 2);
@@ -2197,9 +2214,9 @@ mod tests {
         rig.put("2.mp3", &tagged("Hai"));
         rig.add();
         rig.opens();
+        rig.remove("1.mp3");
         rig.lib = None;
         rig.put("3.mp3", &tagged("Ba"));
-        fs::remove_file(rig.music().join("1.mp3")).expect("xoá");
         rig.start(vec![]);
         // Chưa có lệnh thì hiện ngay dữ liệu đã lưu, chưa quét gì.
         assert_eq!(titles(&rig.handle().state()), ["Một", "Hai"]);
