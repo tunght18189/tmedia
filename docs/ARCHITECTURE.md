@@ -83,6 +83,33 @@ Lát 4, ảnh bìa (giới hạn trong kế hoạch: nguồn tối đa 20 MB và
 - [x] **11.** Test: `CD01` và `CD02` cùng tên album trong một gốc, không có album artist, thành một album hai đĩa.
 - [x] **12.** Cập nhật tài liệu và `THIRD-PARTY-LICENSES.txt`. Push `feat/thu-vien`, không push main, chưa merge.
 
+## Giai đoạn 6, yêu cầu đã duyệt
+Nhánh `feat/playlist`, 3 lát; xong mỗi lát thì push nhánh, dừng cho người dùng thử tay. Không push main, không merge. Ô đánh dấu là đã làm.
+
+Lát 1, nhớ phiên. Chia commit: test chờ lỏng; hàng đợi và player; lưu phiên và app:
+- [ ] **1.** Mở lại app: hiện đúng danh sách, bài, vị trí, trộn, lặp, nhưng TẠM DỪNG chờ bấm Phát. Không bao giờ tự phát. Giữ nguyên `awaiting_play`, `gain()` và mọi quy tắc an toàn âm lượng.
+- [ ] **2.** Khi khôi phục không mở file nhạc nào (bài trên đám mây sẽ bị tải về, NAS chưa nối sẽ bị treo). Chỉ mở khi bấm Phát, rồi tới đúng vị trí. File không còn thì báo nhẹ và giữ danh sách.
+- [ ] **3.** Lưu định kỳ và khi đóng app, để app bị tắt đột ngột vẫn còn phiên gần nhất. Ghi file tạm rồi đổi tên, không ghi ở luồng phát, không ghi liên tục khi không có gì đổi.
+- [ ] **4.** Mở app bằng một file nhạc thì phát file đó; danh sách của phiên cũ lấy lại được bằng nút "Khôi phục danh sách trước". Danh sách trước cũng được nhớ qua lần mở app sau. Khôi phục bằng nút thì bài từng bị ngắt phát lại từ đầu bài.
+- [ ] **5.** Bấm Phát mà bài cũ không mở được: đứng yên ở bài và vị trí đó, báo nhẹ; Phát để thử lại, Kế để bỏ qua.
+- [ ] **6.** Đang chờ bấm Phát mà xoá đúng bài đang chờ: bỏ vị trí, bài tới là bài đứng sau nó, phát từ đầu, vẫn tạm dừng. Dời bài, thêm bài, đổi trộn/lặp, đổi thiết bị hay bật DoP thì giữ nguyên bài và vị trí. Có test từng trường hợp.
+- [ ] **7.** Đóng app khi chưa bấm Phát lần nào: phiên lưu lại y như lúc mở, không mất vị trí. Mở rồi đóng nhiều lần liên tiếp cũng vậy.
+- [ ] **8.** Đặt đúng vị trí ngay ở mẫu đầu tiên: có test cho PCM, DoP và DSD sang PCM.
+- [ ] **9.** Hai cửa sổ TMedia: cửa sổ thứ hai phát bình thường, không đọc/ghi phiên, không ghi `settings.json` (file này nay được ghi thường xuyên hơn, có thể đè mất cấu hình DoP đã xác nhận), playlist chỉ xem, phát và xuất. Báo một dòng cho người dùng biết. Chuyển file sang cửa sổ đang mở: để giai đoạn 8.
+
+Lát 2, playlist:
+- [ ] **10.** Lưu tách khỏi `library.db`: dữ liệu thư viện hỏng, gỡ thư mục hay gỡ bài không được làm mất playlist hoặc bài trong playlist.
+- [ ] **11.** Sao lưu trước lần ghi đè đầu tiên của mỗi lần chạy app, giữ 3 bản mỗi playlist. Playlist đã xoá: `playlists/backup/` giữ 20 bản gần nhất, cũ hơn thì dọn. Chỉ xoá file do TMedia đặt tên, nằm ngay trong thư mục đó.
+- [ ] **12.** Tạo, đổi tên, nhân bản, xoá (hỏi lại, hoàn tác được trong phiên). Thêm bài hoặc album từ thư viện và từ danh sách đang phát; "Lưu danh sách đang phát thành playlist". Xoá bài, kéo đổi thứ tự.
+- [ ] **13.** Nhấp đúp một bài trong playlist: thay hàng đợi bằng cả playlist, phát từ bài đó. Dùng lại `Open { start }` và nút khôi phục hiện có. Bài không truy cập được hiện mờ, lọc trước khi tính `start`.
+- [ ] **14.** Cùng một bài được có mặt nhiều lần trong một playlist.
+
+Lát 3, M3U:
+- [ ] **15.** Nhập `.m3u` và `.m3u8`: đường dẫn tuyệt đối và tương đối, UTF-8 có/không BOM, file `.m3u` cũ không phải UTF-8, dòng `#EXTINF`, dấu `/` và `\`. Bỏ qua địa chỉ http và báo số dòng không tìm thấy file. Không mở file nhạc khi nhập.
+- [ ] **16.** Dòng không tìm thấy file vẫn giữ trong playlist, hiện mờ. Hỏi gốc ổ trước như phần kiểm tra playlist: ổ hoặc NAS không có thì coi cả nhóm là không tìm thấy, không chờ từng file.
+- [ ] **17.** Xuất `.m3u8` UTF-8, chọn đường dẫn tương đối hoặc tuyệt đối. Ghi đè file có sẵn thì hỏi. Chỉ ghi vào chỗ người dùng chọn trong hộp thoại.
+- [ ] **18.** Thả `.m3u`/`.m3u8` vào thẻ Đang phát: thêm vào cuối như file nhạc, danh sách trống thì phát luôn. "Mở file…" và dòng lệnh thì thay danh sách.
+
 ## Tình trạng thử
 - Đã nghe thử đạt trên HiBy FC4: PCM 44,1/48/96 kHz; DSF DSD128 thật, cả sang PCM lẫn DoP (352800 Hz, 24 bit 3 byte, đèn DAC báo DSD, underrun 0, trễ 0); nối bài PCM, DoP và DSD sang PCM. Bộ cài v0.1.0 đã cài và gỡ thử.
 - Thư viện: người dùng đã thử tay đạt cả 4 lát.
