@@ -359,7 +359,7 @@ impl LibraryView {
             can_play,
         };
         self.details(ui, &cx, actions);
-        self.covers.begin(ui.ctx());
+        self.covers.begin(ui.ctx(), s.version);
         self.content(ui, &cx, actions);
         self.covers.end(ui.ctx());
         self.folders(ui.ctx(), s, actions);

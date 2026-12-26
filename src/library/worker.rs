@@ -702,6 +702,22 @@ impl Worker {
             let dead: Vec<&String> = rows.keys().filter(|k| !alive.contains(*k)).collect();
             self.db.remove_covers(&dead)?;
             rows.retain(|k, _| alive.contains(k));
+            // File bìa đã mất: quên luôn, để tạo lại, hoặc để hiện lại nút lấy bìa ở thư mục
+            // "Không đọc thẻ".
+            let gone = |c: &CoverRow| {
+                let file = c.file.as_ref();
+                file.is_some_and(|f| covers::is_lost(&self.covers_dir, f))
+            };
+            let lost: HashSet<String> = rows
+                .iter()
+                .filter(|(_, c)| gone(c))
+                .map(|(k, _)| k.clone())
+                .collect();
+            if !lost.is_empty() {
+                self.db.remove_covers(&lost.iter().collect::<Vec<_>>())?;
+                rows.retain(|k, _| !lost.contains(k));
+                self.publish();
+            }
             let keep = rows.values().filter_map(|r| r.file.clone()).collect();
             covers::tidy(&self.covers_dir, &keep);
             let stored = covers::list(&self.covers_dir);
@@ -1164,7 +1180,7 @@ impl Worker {
 mod tests {
     use super::super::covers::testutil::picture;
     use super::super::model::{Cover, Track};
-    use super::super::tags::testutil::{dsf, id3, mp3, wav};
+    use super::super::tags::testutil::{dff, dsf, id3, mp3, wav};
     use super::*;
     use std::fs;
     use std::sync::atomic::AtomicUsize;
@@ -1880,8 +1896,11 @@ mod tests {
     fn png(color: [u8; 3]) -> Vec<u8> {
         picture(image::ImageFormat::Png, 400, 400, color)
     }
-    /// Thẻ ID3v2.3 có tên bài và các ảnh (loại ảnh, dữ liệu).
     fn with_art(title: &str, art: &[(u8, Vec<u8>)]) -> Vec<u8> {
+        mp3(&art_tag(title, art), 20)
+    }
+    /// Thẻ ID3v2.3 có tên bài và các ảnh (loại ảnh, dữ liệu).
+    fn art_tag(title: &str, art: &[(u8, Vec<u8>)]) -> Vec<u8> {
         let mut frames = Vec::new();
         let mut frame = |id: &[u8], body: Vec<u8>| {
             frames.extend(id);
@@ -1898,7 +1917,7 @@ mod tests {
         }
         let n = frames.len() as u32;
         let size = [21, 14, 7, 0].map(|s| (n >> s & 0x7F) as u8);
-        mp3(&[&b"ID3\x03\x00\x00"[..], &size, &frames].concat(), 20)
+        [&b"ID3\x03\x00\x00"[..], &size, &frames].concat()
     }
 
     #[test]
@@ -1945,6 +1964,70 @@ mod tests {
         let s = rig.run_covers(LibraryCmd::Scan);
         assert_eq!((got(&s).as_str(), rig.cover_reads()), ("đllđ-", 2));
         assert_ne!(rig.stored(), before, "tên mới, để không hiện nhầm ảnh cũ");
+    }
+
+    #[test]
+    fn covers_come_from_dsf_and_dff_tags() {
+        let rig = Rig::new(DriveKind::Local);
+        // Bìa trước (loại 3) đứng sau một ảnh khác, và thắng cover.jpg cạnh nhạc.
+        let tag = |c| art_tag("Có bìa", &[(4, png(BLUE)), (3, png(c))]);
+        rig.put("dsf/1.dsf", &dsf(&tag(RED)));
+        rig.put("dsf/cover.jpg", &png(BLUE));
+        rig.put("dff/1.dff", &dff(&tag(GREEN)));
+        rig.put("dff/cover.jpg", &png(BLUE));
+        // Ảnh nhúng hỏng: dùng file cạnh nhạc.
+        let bad = art_tag("Hỏng", &[(3, b"rac".to_vec())]);
+        rig.put("hong-dsf/1.dsf", &dsf(&bad));
+        rig.put("hong-dsf/cover.jpg", &png(GREEN));
+        rig.put("hong-dff/1.dff", &dff(&bad));
+        rig.put("hong-dff/cover.jpg", &png(RED));
+        rig.add();
+        let s = rig.covers();
+        let got = ["dsf", "dff", "hong-dsf", "hong-dff"].map(|d| cover_color(&rig, &s, d));
+        assert_eq!(got, ['đ', 'l', 'l', 'đ']);
+        assert!(s.library.tracks.iter().all(|t| t.state == TagState::Read));
+    }
+
+    #[test]
+    fn lost_cover_files_are_made_again() {
+        let rig = Rig::new(DriveKind::Local);
+        for d in ["A", "B"] {
+            rig.put(&format!("{d}/1.mp3"), &tagged("x"));
+            rig.put(&format!("{d}/cover.png"), &png(RED));
+        }
+        rig.add();
+        let s = rig.covers();
+        let name = |s: &LibraryState, i: usize| s.library.albums[i].cover.clone();
+        let before = (s.version, name(&s, 0), rig.stored());
+        let Cover::File(lost) = name(&s, 0) else {
+            panic!("chưa có bìa")
+        };
+        fs::remove_file(rig.tmp.path().join("covers").join(&lost)).expect("xoá");
+        rig.cover_reads();
+        let s = rig.run_covers(LibraryCmd::Scan);
+        // Tên cũ, nên giao diện nhận ra nhờ phiên bản mới. Album kia không phải làm lại.
+        assert_eq!((name(&s, 0), rig.stored()), (before.1, before.2));
+        assert!(s.version > before.0);
+        assert_eq!(rig.cover_reads(), 2);
+
+        // Mất cả thư mục covers.
+        fs::remove_dir_all(rig.tmp.path().join("covers")).expect("xoá");
+        rig.run_covers(LibraryCmd::Scan);
+        assert_eq!(rig.stored().len(), 2);
+
+        // "Không đọc thẻ": không mở file để làm lại, mà để người dùng bấm lấy bìa.
+        let root = s.library.roots[0].id;
+        rig.run_covers(LibraryCmd::SetNoTags(root, true));
+        fs::remove_file(rig.tmp.path().join("covers").join(&lost)).expect("xoá");
+        rig.cover_reads();
+        let s = rig.run_covers(LibraryCmd::Scan);
+        assert_eq!((name(&s, 0), rig.cover_reads()), (Cover::Unknown, 0));
+        assert!(matches!(name(&s, 1), Cover::File(_)));
+        let folder = s.library.tracks[s.library.albums[0].tracks[0]]
+            .folder
+            .clone();
+        let s = rig.run_covers(LibraryCmd::ReadAlbum { root, folder });
+        assert_eq!(name(&s, 0), Cover::File(lost));
     }
 
     #[test]

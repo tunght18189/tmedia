@@ -247,6 +247,11 @@ pub fn list(dir: &Path) -> HashSet<String> {
         .collect()
 }
 
+/// Chắc chắn không còn file này (khác với tạm thời không đọc được).
+pub fn is_lost(dir: &Path, name: &str) -> bool {
+    fs::symlink_metadata(dir.join(name)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
 pub fn store(dir: &Path, name: &str, jpeg: &[u8]) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     if !is_real_dir(dir) || !is_ours(name) {

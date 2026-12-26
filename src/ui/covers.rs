@@ -14,12 +14,21 @@ use crate::crash::quietly;
 /// Mỗi ảnh 320 x 320 RGBA là 400 KB, tổng khoảng 50 MB.
 pub const MAX_TEXTURES: usize = 128;
 
+struct Loaded {
+    name: String,
+    image: Option<ColorImage>,
+    /// Phiên bản thư viện lúc bắt đầu đọc.
+    version: u64,
+}
+
 #[derive(Default)]
 struct Work {
     /// Các ảnh khung hình gần nhất cần mà chưa có. Cuộn qua rồi thì ảnh cũ không còn trong đây.
     wanted: Vec<String>,
     loading: Option<String>,
-    loaded: Vec<(String, Option<ColorImage>)>,
+    loaded: Vec<Loaded>,
+    /// Phiên bản thư viện đang hiện.
+    version: u64,
     closed: bool,
 }
 
@@ -36,7 +45,8 @@ impl Shared {
 }
 
 struct Entry {
-    /// `None`: ảnh không đọc được, đừng thử lại mỗi khung hình.
+    /// `None`: ảnh không đọc được. Thử lại khi thư viện có phiên bản mới, không phải mỗi khung
+    /// hình: bìa tạo lại vẫn mang tên cũ.
     texture: Option<TextureHandle>,
     used: u64,
 }
@@ -49,6 +59,7 @@ pub struct Covers {
     entries: HashMap<String, Entry>,
     wanted: Vec<String>,
     frame: u64,
+    version: u64,
 }
 
 impl std::fmt::Debug for Covers {
@@ -71,11 +82,23 @@ impl Covers {
         c
     }
 
-    /// Đầu khung hình: nhận các ảnh vừa đọc xong.
-    pub fn begin(&mut self, ctx: &egui::Context) {
+    /// Đầu khung hình: nhận các ảnh vừa đọc xong. `version`: phiên bản của thư viện.
+    pub fn begin(&mut self, ctx: &egui::Context, version: u64) {
         self.frame += 1;
-        let loaded = std::mem::take(&mut self.shared.lock().loaded);
-        for (name, image) in loaded {
+        if self.version != version {
+            self.version = version;
+            self.entries.retain(|_, e| e.texture.is_some());
+        }
+        let mut work = self.shared.lock();
+        work.version = version;
+        let loaded = std::mem::take(&mut work.loaded);
+        drop(work);
+        for l in loaded {
+            // Đọc hỏng từ trước phiên bản này: file có thể vừa được tạo lại.
+            if l.image.is_none() && l.version != version {
+                continue;
+            }
+            let (name, image) = (l.name, l.image);
             let options = TextureOptions::LINEAR;
             let texture = image.map(|i| ctx.load_texture(&name, i, options));
             let used = self.frame;
@@ -113,7 +136,7 @@ impl Covers {
         }
         let mut work = self.shared.lock();
         wanted.retain(|n| {
-            work.loading.as_ref() != Some(n) && work.loaded.iter().all(|(done, _)| done != n)
+            work.loading.as_ref() != Some(n) && work.loaded.iter().all(|l| l.name != *n)
         });
         // Đọc từ cuối danh sách: đảo lại để ảnh trên cùng hiện trước.
         wanted.reverse();
@@ -136,11 +159,16 @@ impl Covers {
                     continue;
                 };
                 work.loading = Some(name.clone());
+                let version = work.version;
                 drop(work);
                 let image = fs::read(dir.join(&name)).ok().and_then(|b| decode(&b));
                 work = shared.lock();
                 work.loading = None;
-                work.loaded.push((name, image));
+                work.loaded.push(Loaded {
+                    name,
+                    image,
+                    version,
+                });
                 ctx.request_repaint();
             }
         };
@@ -171,7 +199,7 @@ mod tests {
     fn show(c: &mut Covers, ctx: &egui::Context, names: &[String]) -> Vec<bool> {
         let start = Instant::now();
         loop {
-            c.begin(ctx);
+            c.begin(ctx, c.version);
             let got: Vec<bool> = names.iter().map(|n| c.get(n).is_some()).collect();
             c.end(ctx);
             if names.iter().all(|n| c.entries.contains_key(n)) {
@@ -196,7 +224,7 @@ mod tests {
             show(&mut c, &ctx, page);
             assert!(c.count() <= MAX_TEXTURES + 50, "{}", c.count());
         }
-        c.begin(&ctx);
+        c.begin(&ctx, 0);
         c.end(&ctx);
         assert_eq!(c.count(), MAX_TEXTURES);
         assert!(!c.entries.contains_key(&names[0]));
@@ -212,8 +240,50 @@ mod tests {
         let mut c = Covers::new(tmp.path().into());
         let names = ["rac.jpg".to_string(), "khong-co.jpg".to_string()];
         assert_eq!(show(&mut c, &ctx, &names), [false, false]);
-        c.begin(&ctx);
-        assert!(c.get("rac.jpg").is_none());
-        assert!(c.wanted.is_empty());
+        for _ in 0..3 {
+            c.begin(&ctx, 0);
+            assert!(c.get("rac.jpg").is_none());
+            assert!(c.wanted.is_empty());
+            c.end(&ctx);
+        }
+    }
+
+    #[test]
+    fn unreadable_pictures_are_tried_again_when_the_library_changes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let good = picture(image::ImageFormat::Jpeg, 8, 8, [9, 9, 9]);
+        fs::write(tmp.path().join("tot.jpg"), &good).expect("ghi");
+        let ctx = egui::Context::default();
+        let mut c = Covers::new(tmp.path().into());
+        let names = ["tot.jpg".to_string(), "mat.jpg".to_string()];
+        assert_eq!(show(&mut c, &ctx, &names), [true, false]);
+        let kept = c.get("tot.jpg").map(TextureHandle::id);
+
+        // File được tạo lại với tên cũ: chờ phiên bản mới mới đọc lại.
+        fs::write(tmp.path().join("mat.jpg"), &good).expect("ghi");
+        assert_eq!(show(&mut c, &ctx, &names), [true, false]);
+        c.begin(&ctx, 1);
+        assert!(!c.entries.contains_key("mat.jpg"));
+        assert_eq!(c.get("tot.jpg").map(TextureHandle::id), kept);
+        c.end(&ctx);
+        assert_eq!(show(&mut c, &ctx, &names), [true, true]);
+    }
+
+    /// Bắt đầu đọc trước khi file được tạo lại, xong sau khi đã có phiên bản mới.
+    #[test]
+    fn a_failure_from_an_older_version_is_not_remembered() {
+        let ctx = egui::Context::default();
+        let mut c = Covers::default();
+        let mut fail = |now: u64, started: u64| {
+            c.shared.lock().loaded.push(Loaded {
+                name: "a.jpg".into(),
+                image: None,
+                version: started,
+            });
+            c.begin(&ctx, now);
+            c.entries.contains_key("a.jpg")
+        };
+        assert!(!fail(2, 1));
+        assert!(fail(2, 2));
     }
 }
