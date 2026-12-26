@@ -75,6 +75,7 @@ fn open(p: &Player, name: &str, autoplay: bool) {
 
 pub(super) fn open_all(p: &Player, names: &[&str], autoplay: bool) {
     p.send(Command::Open {
+        start: None,
         paths: names.iter().map(Into::into).collect(),
         autoplay,
     });
@@ -369,7 +370,7 @@ fn open_errors_are_reported_softly() {
         assert_eq!(s.state, PlayState::Stopped);
         // Bài kế vẫn phát được.
         open(&p, "a.flac", true);
-        let s = playing_past(&p, 100);
+        let s = track_past(&p, "a.flac", 100);
         assert_eq!(s.error, None);
         assert_eq!(ctl.alive.load(Ordering::SeqCst), 1);
     });
@@ -451,7 +452,11 @@ fn random_commands() {
             "sacd-short.dsf",
             "dead.flac",
             "zero.wav",
+            "slow.flac",
+            "slow-sacd.dsf",
+            "slow-missing",
         ];
+        ctl.slow_ms.store(60, Ordering::SeqCst);
         for _ in 0..200 {
             let ids: Vec<ItemId> = p.status().queue.items.iter().map(|x| x.id).collect();
             let mut some = |n: u64| -> Vec<ItemId> {
@@ -466,8 +471,10 @@ fn random_commands() {
                     .collect()
             };
             let paths = files(4);
-            let cmd = match rnd(20) {
+            let cmd = match rnd(21) {
+                20 => Command::RestoreQueue,
                 0 => Command::Open {
+                    start: [None, Some(2)][rnd(2) as usize],
                     paths,
                     autoplay: rnd(2) == 0,
                 },
@@ -526,7 +533,7 @@ fn random_commands() {
         });
         open(&p, "a.flac", true);
         p.send(Command::Play);
-        playing_past(&p, 100);
+        track_past(&p, "a.flac", 100);
         drop(p);
         assert_eq!(ctl.alive.load(Ordering::SeqCst), 0);
         assert!(
@@ -902,7 +909,7 @@ fn dop_device_is_at_full_gain_and_others_keep_slider_value() {
         // Kéo thanh trượt khi đang khoá: chỉ nhớ.
         p.send(Command::SetVolume(0.3));
         open(&p, "sacd.dsf", true);
-        assert_eq!(playing_past(&p, 100).volume, 1.0);
+        assert_eq!(track_past(&p, "sacd.dsf", 100).volume, 1.0);
 
         for dev in [Some("loa"), None] {
             p.send(set_dop(Some("dac"), Some(64)));
@@ -967,6 +974,7 @@ fn full_gain_never_leaks_under_random_switching() {
                 3 => set_dop(None, Some(64)),
                 4 => Command::SetVolume(rnd(99) as f32 / 100.0),
                 5 => Command::Open {
+                    start: None,
                     paths: vec![
                         ["a.flac", "sacd.dsf"][rnd(2) as usize].into(),
                         "short.flac".into(),
@@ -1029,7 +1037,7 @@ fn changing_exclusive_or_dop_stops_and_waits_for_play() {
             assert_eq!(p.status().state, PlayState::Stopped);
             assert_eq!(ctl.opened.load(Ordering::SeqCst), opened, "{cmd:?}");
             p.send(Command::Play);
-            assert!(!playing_past(&p, 1000).awaiting_play);
+            assert!(!track_past(&p, "a.flac", 1000).awaiting_play);
         }
     });
 }
@@ -1073,8 +1081,14 @@ fn name_of(s: &PlayerStatus) -> String {
 }
 
 fn playing(p: &Player, name: &str) -> PlayerStatus {
+    track_past(p, name, 0)
+}
+
+/// Như [`playing_past`] nhưng đúng bài `name`. Dùng sau khi đổi bài hay đổi danh sách: bài cũ còn
+/// đang phát tới khi player xử lý xong lệnh.
+fn track_past(p: &Player, name: &str, frames: u64) -> PlayerStatus {
     wait_for(p, name, |s| {
-        s.state == PlayState::Playing && name_of(s) == name && s.position_frames > 0
+        s.state == PlayState::Playing && name_of(s) == name && s.position_frames > frames
     })
 }
 
@@ -1183,6 +1197,7 @@ fn next_and_previous_keep_play_state() {
         p.send(Command::Previous);
         playing(&p, "b.flac");
         p.send(Command::Seek(10.0));
+        wait_for(&p, "seek", |s| s.position_secs() >= 10.0);
         p.send(Command::Previous);
         let s = wait_for(&p, "về đầu bài", |s| s.position_secs() < 3.0);
         assert_eq!(name_of(&s), "b.flac");
@@ -1316,6 +1331,7 @@ fn stop_interrupts_a_long_run_of_bad_files() {
     with_timeout(30, || {
         let (p, ctl) = new_player();
         p.send(Command::Open {
+            start: None,
             paths: (0..50_000).map(|i| format!("missing-{i}").into()).collect(),
             autoplay: true,
         });
@@ -1561,6 +1577,76 @@ fn mismatched_output_gets_no_samples_and_pauses() {
             assert_ne!(s.negotiated.map(|n| n.wire), Some(wire));
             assert!(ctl.received.load(Ordering::SeqCst) > 0);
             assert!(!ctl.overload.load(Ordering::SeqCst));
+        }
+    });
+}
+
+#[test]
+fn open_at_a_given_track_respects_shuffle_and_waiting_for_play() {
+    with_timeout(20, || {
+        let (p, _) = new_player();
+        p.send(Command::SetShuffle(true));
+        let open_at = |start| Command::Open {
+            paths: ["a.flac", "b.flac", "c.flac", "d.flac"]
+                .map(Into::into)
+                .into(),
+            start: Some(start),
+            autoplay: true,
+        };
+        for (i, name) in ["a.flac", "b.flac", "c.flac", "d.flac"].iter().enumerate() {
+            p.send(open_at(i));
+            playing(&p, name);
+        }
+        // DoP bật: nạp đúng bài nhưng chờ người dùng bấm Phát, và gain khoá ở 1.0.
+        p.send(Command::SetVolume(0.2));
+        p.send(set_dop(Some("dac"), Some(64)));
+        p.send(open_at(1));
+        let s = wait_for(&p, "đã nạp b", |s| {
+            s.awaiting_play && name_of(s) == "b.flac"
+        });
+        assert_eq!(s.state, PlayState::Stopped);
+        p.send(Command::Play);
+        assert_eq!(playing(&p, "b.flac").volume, 1.0);
+    });
+}
+
+#[test]
+fn restoring_the_queue_does_not_touch_the_playing_track() {
+    with_timeout(20, || {
+        for paused in [false, true] {
+            let (p, ctl) = new_player();
+            open_all(&p, &["a.flac", "b.flac", "c.flac"], true);
+            playing(&p, "a.flac");
+            p.send(Command::Next);
+            playing(&p, "b.flac");
+            open_all(&p, &["x.flac", "y.flac"], true);
+            track_past(&p, "x.flac", 2000);
+            if paused {
+                p.send(Command::Pause);
+                settled(&p);
+            }
+            let before = p.status();
+            assert!(before.queue.can_restore);
+            let opened = ctl.opened.load(Ordering::SeqCst);
+            p.send(Command::RestoreQueue);
+            let s = wait_for(&p, "danh sách cũ", |s| s.queue.items.len() == 3);
+            assert_eq!((name_of(&s).as_str(), s.state), ("x.flac", before.state));
+            assert_eq!(s.queue.current, None);
+            assert!(!s.queue.can_restore && !s.awaiting_play);
+            assert!(
+                s.position_frames >= before.position_frames,
+                "không nhảy về đầu"
+            );
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(
+                ctl.opened.load(Ordering::SeqCst),
+                opened,
+                "không mở lại output"
+            );
+            // Bài tới là bài từng bị ngắt.
+            p.send(Command::Next);
+            let s = wait_for(&p, "bài b", |s| name_of(s) == "b.flac");
+            assert_eq!(s.state, before.state);
         }
     });
 }

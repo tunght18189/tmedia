@@ -1,8 +1,9 @@
-//! Mở sẵn bài kế ở luồng phụ, để ổ đĩa chậm không làm hở chỗ nối.
+//! Mở file ở luồng phụ, để ổ đĩa chậm không chặn luồng phát và không làm hở chỗ nối.
 
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use super::{Backends, ItemId, OpenSourceFn};
 use crate::engine::decode::{DecodeError, Source, StreamKind};
@@ -54,82 +55,100 @@ pub(super) fn load(
     Ok(Loaded { source, format })
 }
 
+/// Một lần mở file ở luồng riêng: ổ mạng treo thì chỉ kẹt luồng đó, không ai phải chờ nó khi
+/// đóng app. Bỏ `Job` thì kết quả tới muộn bị vứt ở chính luồng ấy.
+pub(super) struct Job<T> {
+    rx: mpsc::Receiver<Result<T, String>>,
+    done: Option<Result<T, String>>,
+}
+
+impl<T: Send + 'static> Job<T> {
+    pub fn spawn(open: impl FnOnce() -> Result<T, DecodeError> + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel();
+        // Không tạo được luồng, hoặc bộ giải mã panic: `tx` mất, `poll` trả lỗi, bài bị bỏ qua.
+        let _ = thread::Builder::new()
+            .name("tmedia-open-file".into())
+            .spawn(move || {
+                let _ = tx.send(open().map_err(|e| e.to_string()));
+            });
+        Self { rx, done: None }
+    }
+
+    /// Kết quả nếu đã xong, chờ tối đa `wait`.
+    pub fn poll(&mut self, wait: Duration) -> Option<&Result<T, String>> {
+        if self.done.is_none() {
+            self.done = match self.rx.recv_timeout(wait) {
+                Ok(r) => Some(r),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Some(Err("luồng mở file đã dừng bất ngờ".into()))
+                }
+            };
+        }
+        self.done.as_ref()
+    }
+
+    pub fn take(&mut self) -> Option<Result<T, String>> {
+        self.poll(Duration::ZERO)?;
+        self.done.take()
+    }
+}
+
 type Outcome = Result<Loaded, String>;
 
-/// Nhiều nhất một bài được mở sẵn. Mỗi yêu cầu một luồng: ổ mạng treo thì chỉ kẹt luồng đó, và
-/// không ai phải chờ nó khi đóng app.
+/// Nhiều nhất một bài được mở: bài kế mở sẵn, hoặc bài người dùng vừa chọn.
 pub(super) struct Preload {
     open: Arc<OpenSourceFn>,
     open_dop: Arc<OpenSourceFn>,
-    tx: mpsc::Sender<(u64, Outcome)>,
-    rx: mpsc::Receiver<(u64, Outcome)>,
-    /// Số hiệu yêu cầu mới nhất; kết quả mang số khác là của yêu cầu đã bỏ.
-    ticket: u64,
-    wanted: Option<ItemId>,
-    done: Option<Outcome>,
+    job: Option<(ItemId, Job<Loaded>)>,
 }
 
 impl Preload {
     pub fn new(b: &Backends) -> Self {
-        let (tx, rx) = mpsc::channel();
         Self {
             open: b.open_source.clone(),
             open_dop: b.open_dop_source.clone(),
-            tx,
-            rx,
-            ticket: 0,
-            wanted: None,
-            done: None,
+            job: None,
         }
     }
 
     /// Bài đang mở hoặc đã mở xong.
     pub fn wanted(&self) -> Option<ItemId> {
-        self.wanted
+        self.job.as_ref().map(|j| j.0)
     }
 
-    /// Mở sẵn `id`. Đang mở hoặc đã mở đúng bài đó thì không làm gì.
+    /// Mở `id`. Đang mở hoặc đã mở đúng bài đó thì không làm gì.
     pub fn request(&mut self, id: ItemId, path: Arc<Path>, dop: Option<FormatKey>) {
-        if self.wanted == Some(id) {
+        if self.wanted() == Some(id) {
             return;
         }
-        self.cancel();
-        self.wanted = Some(id);
         let (open, open_dop) = (self.open.clone(), self.open_dop.clone());
-        let (tx, ticket) = (self.tx.clone(), self.ticket);
-        let spawned = thread::Builder::new()
-            .name("tmedia-preload".into())
-            .spawn(move || {
-                let r = load(&*open, &*open_dop, &path, dop).map_err(|e| e.to_string());
-                let _ = tx.send((ticket, r));
-            });
-        // Không tạo được luồng: bài kế sẽ được mở lúc tới lượt, chỉ hở một chút.
-        drop(spawned);
+        let job = Job::spawn(move || load(&*open, &*open_dop, &path, dop));
+        self.job = Some((id, job));
     }
 
     pub fn cancel(&mut self) {
-        self.ticket += 1;
-        self.wanted = None;
-        self.done = None;
+        self.job = None;
     }
 
     /// Kết quả của bài đang chờ, nếu đã xong.
     pub fn ready(&mut self) -> Option<&Outcome> {
-        while let Ok((ticket, r)) = self.rx.try_recv() {
-            if ticket == self.ticket {
-                self.done = Some(r);
-            }
-        }
-        self.done.as_ref()
+        self.wait(Duration::ZERO)
+    }
+
+    pub fn wait(&mut self, limit: Duration) -> Option<&Outcome> {
+        self.job.as_mut()?.1.poll(limit)
     }
 
     /// Lấy kết quả nếu nó là của `id` và đã xong. Lấy rồi thì yêu cầu đó coi như hết.
     pub fn take(&mut self, id: ItemId) -> Option<Outcome> {
-        if self.wanted != Some(id) || self.ready().is_none() {
+        if self.wanted() != Some(id) {
             return None;
         }
-        let r = self.done.take();
-        self.cancel();
+        let r = self.job.as_mut()?.1.take();
+        if r.is_some() {
+            self.job = None;
+        }
         r
     }
 }
@@ -137,7 +156,7 @@ impl Preload {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use super::*;
     use crate::engine::player::Queue;

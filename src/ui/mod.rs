@@ -1,6 +1,7 @@
 //! Giao diện egui. Chỉ vẽ và trả về [`UiAction`]; app gửi lệnh vào player sau khi vẽ xong.
 //! Không chứa logic âm thanh, không gọi engine trong lúc vẽ.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -12,14 +13,21 @@ use crate::engine::player::{Command, ItemId, PlayState, PlayerStatus, Repeat};
 use crate::settings::{DOP_LEVELS, DeviceProfile};
 
 pub mod about;
+pub mod covers;
 pub mod devices;
 pub mod dop_dialog;
+pub mod library_view;
 pub mod queue_view;
 
+use crate::library::worker::{LibraryCmd, LibraryState};
+use library_view::LibraryView;
 use queue_view::QueueView;
 
 const KEY_HINT: &str =
     "Space: phát/tạm dừng · Enter: phát bài đang chọn · Delete: xoá khỏi danh sách";
+
+const OPENING: &str = "Đang mở…";
+const RESTORE: &str = "Khôi phục danh sách trước";
 
 /// Màu cảnh báo.
 const WARN: egui::Color32 = egui::Color32::from_rgb(230, 160, 60);
@@ -38,6 +46,19 @@ pub enum UiAction {
         add: bool,
     },
     CancelScan,
+    Library(LibraryCmd),
+    /// Thay danh sách phát bằng các bài này; `start`: bài phát trước tiên.
+    PlayFromLibrary {
+        paths: Vec<PathBuf>,
+        start: Option<usize>,
+    },
+    AddFromLibrary(Vec<PathBuf>),
+    /// Đổi giữa danh sách chữ và lưới bìa.
+    LibraryAsList(bool),
+    /// Huỷ lần quét thư viện hoặc tạo ảnh bìa đang chạy.
+    CancelLibrary,
+    /// Mở hộp chọn thư mục để thêm vào thư viện.
+    PickLibraryFolder,
     /// Phát đích danh một bài trong danh sách.
     Jump(ItemId),
     RefreshDevices,
@@ -211,6 +232,14 @@ pub fn hold_notice(s: &PlayerStatus) -> Option<&'static str> {
     }
 }
 
+/// Màn hình đang xem.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Playing,
+    Library,
+}
+
 /// Trạng thái riêng của giao diện giữa các khung hình.
 #[derive(Debug)]
 pub struct UiState {
@@ -218,6 +247,8 @@ pub struct UiState {
     /// Vị trí thanh âm lượng 0..=1.
     pub volume: f32,
     pub queue: QueueView,
+    pub library: LibraryView,
+    pub tab: Tab,
 }
 
 impl UiState {
@@ -226,6 +257,8 @@ impl UiState {
             seek: SeekBar::default(),
             volume: volume.clamp(0.0, 1.0),
             queue: QueueView::default(),
+            library: LibraryView::default(),
+            tab: Tab::default(),
         }
     }
 }
@@ -248,6 +281,9 @@ pub struct UiView<'a> {
     pub scan_notice: Option<&'a str>,
     /// Có hộp thoại của app đang mở: danh sách không nhận phím.
     pub dialog_open: bool,
+    pub library: &'a LibraryState,
+    /// Phát được từ thư viện: đã có danh sách thiết bị và không đang thử DoP.
+    pub library_can_play: bool,
 }
 
 /// Màn hình chính.
@@ -265,13 +301,22 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
                     actions.push(UiAction::About);
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let text = egui::RichText::new(KEY_HINT).weak();
+                    let text = egui::RichText::new(match state.tab {
+                        Tab::Playing => KEY_HINT,
+                        Tab::Library => "Space: phát/tạm dừng",
+                    })
+                    .weak();
                     ui.add(egui::Label::new(text).truncate());
                 });
             });
         });
     egui::CentralPanel::default().show(ui, |ui| {
         let s = view.status;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut state.tab, Tab::Playing, "Đang phát");
+            ui.selectable_value(&mut state.tab, Tab::Library, "Thư viện");
+        });
+        ui.separator();
         ui.heading(
             s.path
                 .as_ref()
@@ -282,6 +327,12 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         );
         if let Some(p) = &s.path {
             ui.weak(p.display().to_string());
+        }
+        if s.opening {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(OPENING);
+            });
         }
         ui.add_space(6.0);
 
@@ -311,7 +362,8 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         ui.add_space(6.0);
 
         // Nút điều khiển.
-        let has_track = s.info.is_some();
+        // Đang mở thì vẫn dừng hay đổi bài được.
+        let has_track = s.info.is_some() || s.opening;
         let has_items = !s.queue.items.is_empty();
         let can_play = (has_track || has_items) && view.device_missing.is_none();
         ui.horizontal_wrapped(|ui| {
@@ -345,6 +397,13 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
                 .clicked()
             {
                 actions.push(UiAction::Player(Command::SetRepeat(next)));
+            }
+            if s.queue.can_restore {
+                ui.separator();
+                let hint = "Lấy lại danh sách vừa bị thay. Bài đang nghe vẫn phát nốt.";
+                if ui.button(RESTORE).on_hover_text(hint).clicked() {
+                    actions.push(UiAction::Player(Command::RestoreQueue));
+                }
             }
         });
         ui.add_space(6.0);
@@ -396,6 +455,14 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
                 actions.push(UiAction::Volume(vol));
             }
         });
+
+        if state.tab == Tab::Library {
+            ui.separator();
+            state
+                .library
+                .draw(ui, view.library, view.library_can_play, &mut actions);
+            return;
+        }
 
         // Thiết bị.
         ui.horizontal(|ui| {
@@ -555,7 +622,11 @@ mod tests {
     use crate::engine::output::{NegotiatedFormat, SampleLayout, WireFormat};
 
     fn view_of(status: &PlayerStatus) -> UiView<'_> {
+        static LIBRARY: std::sync::LazyLock<LibraryState> =
+            std::sync::LazyLock::new(LibraryState::default);
         UiView {
+            library: &LIBRARY,
+            library_can_play: true,
             status,
             devices: &[],
             devices_loading: false,
@@ -717,6 +788,82 @@ mod tests {
                 "phải hiện phiên bản app"
             );
             assert_eq!(state.volume, 0.3, "khoá không đổi giá trị thanh trượt");
+        }
+    }
+
+    /// Lời nhắc vặn nhỏ âm lượng phải thấy được ở mọi thẻ.
+    #[test]
+    fn hold_notice_is_shown_on_every_tab() {
+        let ctx = egui::Context::default();
+        let status = PlayerStatus {
+            awaiting_play: true,
+            ..Default::default()
+        };
+        let notice = hold_notice(&status).expect("có lời nhắc");
+        for tab in [Tab::Playing, Tab::Library] {
+            let mut state = UiState::new(0.3);
+            state.tab = tab;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert_eq!(draw_main(ui, &mut state, &view_of(&status)), []);
+            });
+            out.textures_delta.clear();
+            let seen = out
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == notice));
+            assert!(seen, "{tab:?}");
+        }
+    }
+
+    #[test]
+    fn restore_button_shows_on_every_tab_only_when_possible() {
+        let ctx = egui::Context::default();
+        for (tab, can_restore) in [
+            (Tab::Playing, true),
+            (Tab::Library, true),
+            (Tab::Playing, false),
+            (Tab::Library, false),
+        ] {
+            let mut status = PlayerStatus::default();
+            std::sync::Arc::make_mut(&mut status.queue).can_restore = can_restore;
+            let mut state = UiState::new(0.3);
+            state.tab = tab;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                draw_main(ui, &mut state, &view_of(&status));
+            });
+            out.textures_delta.clear();
+            let seen = out
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == RESTORE));
+            assert_eq!(seen, can_restore, "{tab:?}");
+        }
+    }
+
+    #[test]
+    fn opening_a_slow_file_is_shown_on_every_tab() {
+        let ctx = egui::Context::default();
+        for (tab, opening) in [
+            (Tab::Playing, true),
+            (Tab::Library, true),
+            (Tab::Playing, false),
+        ] {
+            let status = PlayerStatus {
+                opening,
+                path: Some("a.dsf".into()),
+                ..Default::default()
+            };
+            let mut state = UiState::new(0.3);
+            state.tab = tab;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                draw_main(ui, &mut state, &view_of(&status));
+            });
+            out.textures_delta.clear();
+            let seen = out
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == OPENING));
+            assert_eq!(seen, opening, "{tab:?}");
         }
     }
 

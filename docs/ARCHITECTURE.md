@@ -1,6 +1,6 @@
 # Kiến trúc TMedia
 
-Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 4), chuyển từ `CLAUDE.md` sang. Quy tắc bắt buộc về âm thanh, an toàn âm lượng, push và phát hành nằm ở [CLAUDE.md](../CLAUDE.md); chỗ nào khác nhau thì theo CLAUDE.md. Đọc mục liên quan trước khi sửa mã phần đó.
+Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5), chuyển từ `CLAUDE.md` sang. Quy tắc bắt buộc về âm thanh, an toàn âm lượng, push và phát hành nằm ở [CLAUDE.md](../CLAUDE.md); chỗ nào khác nhau thì theo CLAUDE.md. Đọc mục liên quan trước khi sửa mã phần đó.
 
 ## Bản đồ mã nguồn
 - `src/engine/decode/`: `symphonia_source.rs`, `dsf.rs`, `dff.rs`, `dsd_io.rs` (phần chung); trả về chung trait `Source` (1 frame = 1 mẫu mỗi kênh; DSD: 1 bit mỗi kênh). `open()` luôn trả PCM. File cắt cụt là hết bài; lỗi đọc thật là `DecodeError::Io`
@@ -9,9 +9,9 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 4), chu
 - `src/engine/dop.rs`: `DopSource` gói 16 bit DSD mỗi kênh thành một số 0..=65535 trong `Block::Pcm` (`StreamKind::Dop`, frame theo tần số DoP); mở qua `decode::open_dop()`. `src/engine/decode/dsd_join.rs`: nối dòng bit giữa hai bài. `Source::take_tail()` trả phần cuối bài (DoP: bit lẻ; DSD sang PCM: các frame có cửa sổ lọc tràn qua cuối bài); `start_after()` của bài sau hoàn tất các frame đó bằng bit của nó và trả lại, tính cho BÀI TRƯỚC. Player mở qua `decode::open_joinable()`; `decode::open()` tự đệm im lặng cuối bài
 - `src/engine/dsd_tone.rs` (sin DSD nhỏ), `src/engine/dop_test.rs` (`play_tone`: phát sin qua DoP, dùng cho dop_check và nút "Thử DoP")
 - `src/engine/output/`: trait `Output` (dùng qua `Box<dyn Output>`), `OutputShared` (chỉ atomic), `fill.rs` (lấp buffer thuần: volume/ramp, pause, chờ dữ liệu 100 ms, underrun, eof/drained, flush/ack), `fill_dop.rs` (như fill nhưng cho DoP: marker liên tục, im lặng 0x69, 200 ms im lặng trước nhạc, 100 ms trước khi dừng), `encode.rs` (mẫu sang byte, thuần), `wasapi_out.rs` (Shared, Exclusive, DoP; sau này ASIO)
-- `src/engine/player/`: `core.rs` (máy trạng thái thuần), `queue.rs` (hàng đợi thuần: repeat, shuffle, bài kế/trước; UI trỏ bài bằng `ItemId`, không bằng chỉ số), `worker.rs` (luồng decode, chuyển bài), `position.rs` (tính vị trí/seek), `mod.rs` (`Player`, `Command`, `PlayerStatus`, `Backends` để test bằng bản giả), `timeline.rs` (thuần: bài đang nghe, các bài đã nằm trong ring, mốc theo `frames_played`), `preload.rs` (mở sẵn bài kế ở luồng phụ); test nối bài ở `gapless_tests.rs`
-- `src/library/`: `scan.rs` (đổi file/thư mục thành danh sách file nhạc ở luồng nền: lọc theo đuôi, sắp tự nhiên, không đi vào symlink/junction, huỷ được; mọi đường mở file trong app đều qua `TMediaApp::scan`); sau này SQLite, playlist
-- `src/ui/`: giao diện egui, không chứa logic âm thanh; `draw_main` trả `UiAction`, app gửi lệnh sau khi vẽ. `about.rs`: hộp "Giới thiệu", nhúng LICENSE và THIRD-PARTY-LICENSES.txt bằng `include_str!`. `queue_view.rs`: danh sách đang phát, là MỘT widget duy nhất (dòng tính từ toạ độ chuột, chỉ vẽ dòng đang thấy), chọn theo `ItemId`; phím chỉ nhận khi danh sách có focus và không có hộp thoại. `devices.rs`: liệt kê thiết bị ở luồng nền, đối chiếu ID rồi tên
+- `src/engine/player/`: `core.rs` (máy trạng thái thuần), `queue.rs` (hàng đợi thuần: repeat, shuffle, bài kế/trước; UI trỏ bài bằng `ItemId`, không bằng chỉ số), `worker.rs` (luồng decode, chuyển bài), `position.rs` (tính vị trí/seek), `mod.rs` (`Player`, `Command`, `PlayerStatus`, `Backends` để test bằng bản giả), `timeline.rs` (thuần: bài đang nghe, các bài đã nằm trong ring, mốc theo `frames_played`), `preload.rs` (mở file ở luồng phụ: bài kế và bài vừa chọn); test nối bài ở `gapless_tests.rs`, test ổ chậm ở `opening_tests.rs`
+- `src/library/`: `scan.rs` (đổi file/thư mục thành danh sách file nhạc ở luồng nền cho HÀNG ĐỢI: lọc theo đuôi, sắp tự nhiên, không đi vào symlink/junction, huỷ được; mọi đường mở file để phát đều qua `TMediaApp::scan`). Phần thư viện: `worker.rs` (luồng `tmedia-library`), `db.rs` (SQLite), `walk.rs` (duyệt thư mục gốc, không mở file), `tags.rs` (đọc thẻ bằng lofty), `names.rs` (đoán từ tên file, thuần), `model.rs` (bản chụp cho UI, gom album, danh sách để phát; thuần), `fold.rs` (bỏ dấu, tìm; thuần), `drive.rs` (nhận ổ thật/mạng/ảo), `covers.rs` (chọn nguồn ảnh bìa, tạo ảnh thu nhỏ, dọn `covers/`). Xem mục Thư viện
+- `src/ui/`: giao diện egui, không chứa logic âm thanh; `draw_main` trả `UiAction`, app gửi lệnh sau khi vẽ. `about.rs`: hộp "Giới thiệu", nhúng LICENSE và THIRD-PARTY-LICENSES.txt bằng `include_str!`. `queue_view.rs`: danh sách đang phát, là MỘT widget duy nhất (dòng tính từ toạ độ chuột, chỉ vẽ dòng đang thấy), chọn theo `ItemId`; phím chỉ nhận khi danh sách có focus và không có hộp thoại. `library_view.rs`: thẻ Thư viện. `covers.rs`: luồng `tmedia-covers` nạp ảnh bìa đang thấy, giữ tối đa 128 texture. `devices.rs`: liệt kê thiết bị ở luồng nền, đối chiếu ID rồi tên
 - `examples/decode_check.rs` (giải mã thử file), `examples/output_check.rs` (liệt kê thiết bị, phát sin thử kênh/pause/flush/drained, thêm `exclusive`), `examples/device_probe.rs` (hỏi định dạng Exclusive, không phát tiếng), `examples/dop_check.rs` (nghe thử DoP: sin nhỏ, chờ gõ xác nhận, rồi file thật)
 - `src/engine/gapless_files.rs` và `examples/gapless_gen.rs`: tạo cặp file sin -30 dBFS cắt đôi (WAV, DSF lẻ bit) để thử nối bài; không phát tiếng, không ghi đè. `examples/gapless_check.rs`: phát các cặp đó (Shared, hoặc thêm `dop`), có hỏi xác nhận trước khi phát
 - `build.rs` + winresource (chỉ build-dependency): nhúng `assets/tmedia.ico` và thông tin file vào exe. `assets/tmedia-256.png`: icon cửa sổ
@@ -19,11 +19,77 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 4), chu
 
 ## Hàng đợi
 - Hàng đợi: bài cùng `FormatKey` (tần số, số kênh, tốc độ DSD nếu muốn DoP) giữ nguyên output, chỉ flush; output đã chết thì không dùng lại mà tạm dừng như mất thiết bị. `push()` kiểm tra loại nguồn khớp `wire` trước khi đẩy. File lỗi: mỗi vòng lặp thử một file, theo hướng đang đi, tối đa một vòng hàng đợi. Xoá bài đang phát thì phát nốt; Kế/Trước giữ trạng thái; kéo thả là thêm vào cuối. Nhấp đúp/Enter/mở/thêm chỉ tự phát khi `TMediaApp::autoplay()` cho phép (thiết bị đã lưu đang cắm, không ở hộp "Thử DoP"). Repeat và shuffle chưa lưu qua lần chạy (giai đoạn 6).
+- `Command::Open { start }`: có `start` thì phát đúng bài đó kể cả khi đang trộn; `None` thì như mở thường. `Queue` nhớ MỘT danh sách vừa bị thay (chỉ trong bộ nhớ) cho `Command::RestoreQueue`; thêm, xoá, đổi chỗ, xoá hết thì bỏ bản cũ. Khôi phục không ngắt bài đang nghe (phát nốt rồi phát lại từ đầu bài từng bị ngắt), không đụng output, `gain()` hay `awaiting_play`; bài kế đã vào ring được gỡ bằng `stop_at`.
+- Mở file luôn ở luồng phụ (`preload::Job`), kể cả lúc đổi PCM/DoP trước khi mở output (`Worker::switching`). Worker chờ tại chỗ tối đa `OPEN_GRACE` (30 ms) cho ổ nhanh; quá thì vào `opening`: ngắt tiếng bài cũ, giữ output ở trạng thái tạm dừng (DoP vẫn phát 0x69 kèm marker, không tính underrun), `PlayerStatus::opening` = true. Dừng thì bỏ lần mở; Phát/Tạm dừng chỉ đổi trạng thái sẽ vào khi mở xong; bài bị xoá khỏi hàng đợi thì sang bài sau. Bài kế đang mở sẵn mà tới lượt thì chờ tiếp lần đó. `Job` bị bỏ thì kết quả tới muộn bị vứt. Đọc và seek trong bài vẫn ở luồng decode.
 
 ## Nối bài (gapless)
 - Nối bài: `source`/`path` của Worker là bài ĐANG NGHE, các bài sau nằm trong `timeline`; `settle()` đọc `frames_played` đúng một lần rồi mới suy ra bài, hàng đợi và vị trí. Eof đã gửi thì không gỡ nếu chưa flush, nên chỉ gửi khi không còn gì để nối và ring còn dưới 200 ms.
 - Vạch `stop_at` (danh sách bị sửa khi bài cũ đã vào ring): luồng output tự gỡ khi xử lý flush, trước khi ack; decode không gỡ trước `request_flush` và chỉ đặt vạch mới sau ack; worker kiểm tra đã vượt vạch ở mọi vòng tới khi flush; chỉ coi là đã dừng ở vạch khi output báo `held_at_stop()` (số frame bằng vạch thì chưa đủ, một lần lấp có thể đang chạy với vạch cũ); chờ ở vạch không tính underrun (fill và fill_dop).
 - DSD sang PCM chỉ nối bit khi cùng tốc độ DSD và số kênh; không thì mỗi bài kết thúc bằng im lặng DSD, đủ mọi mẫu cuối. Một bài phát riêng phải ra đúng từng bit như `reference()` trong test của `dsd2pcm.rs`.
+
+## Thư viện
+- Luồng `tmedia-library` giữ kết nối SQLite duy nhất. UI chỉ gửi `LibraryCmd` và chép `LibraryState` (phần lớn là `Arc`). Đóng app không chờ luồng này vì ổ mạng có thể treo; mỗi lô ghi là một transaction nên dừng lúc nào cũng được.
+- `library.db` chỉ lưu dữ kiện đọc từ file; tên đoán từ file, album, thứ tự tính ở `model.rs`. Schema: thêm mục vào `MIGRATIONS`, không sửa mục đã phát hành. Sửa cách đọc thẻ thì tăng `READER_VERSION` để đọc lại.
+- File dữ liệu hỏng: đổi tên thành `library.db.hong-<giờ>` (nhật ký đi trước), tạo mới, dựng lại từ `Settings.library_folders`. Đang bị khoá hoặc do bản mới hơn tạo thì không đụng tới, chỉ tắt thư viện.
+- Quét: duyệt thư mục, ghi danh sách (bài hiện ngay theo tên file), rồi đọc thẻ bài mới/đổi (kích thước, ngày sửa). Lỗi đọc đĩa thì để lần sau thử lại; file hỏng thì ghi nhận và không đọc lại tới khi file đổi. Gốc mất hoặc trống trơn: đánh dấu cả gốc và báo.
+- Bài vắng mặt (`judge_missing`): chỉ gỡ khi mọi thư mục phía trên đọc trọn, hỏi đích danh file cũng "không tìm thấy", rồi SAU đó hỏi lại ổ vẫn đúng loại và số sê-ri đã lưu. Còn nghi ngờ thì đánh dấu. File không thấy khi duyệt mà vẫn mở được (thư mục cha nay là junction) thì giữ. Trên 20 bài và quá nửa gốc: `LibraryState::removals`, giao diện hỏi. `RemoveMissing` nhận đích danh ID đã hiện trong câu hỏi và kiểm lại từng file.
+- Tự quét khi mở app (`StartupScan`): 2 giây sau khung hình đầu, khi đã có danh sách thiết bị và không có bài nào đang mở. Một lần mỗi lần mở app, ở luồng thư viện mức nền. Dữ liệu đã lưu hiện ngay, không chờ quét.
+- Gộp gốc (`Db::merge_roots`): thêm thư mục chứa các gốc đã có thì hỏi trước (`LibraryState::merges`). Bài giữ nguyên ID và thẻ, chỉ đổi gốc và thêm tiền tố đường dẫn, trong một transaction. Số sê-ri chỉ được mang theo khi mọi gốc cũ cùng số.
+- Tên file so không kể hoa thường (`match_case`) TRƯỚC khi xét bài vắng mặt: chỉ khác hoa/thường thì đổi đường dẫn, giữ thẻ; hai dòng trỏ một file thì gộp. Ổ có phân biệt hoa thường và có cả hai file thì không đoán.
+- Số sê-ri đã lưu không bao giờ bị thay, và chỉ học số mới khi mọi bài đều đang nằm trên ổ đó. Nếu không, lần quét sau sẽ tưởng ổ khác là "đúng ổ cũ" rồi gỡ sạch. Đổi hẳn sang ổ mới thì người dùng bấm "Gỡ các bài không truy cập được", hoặc gỡ thư mục rồi thêm lại.
+- File đám mây: cờ `OFFLINE`/`RECALL_ON_*` là chưa tải về, không mở. `REPARSE_POINT` không có nghĩa gì: file OneDrive đã tải vẫn mang cờ này.
+- Ổ ảo: Google Drive không báo file nào chưa tải, nên phải nhận ra cả ổ. `IOCTL_STORAGE_GET_DEVICE_NUMBER` lỗi (pCloud), HOẶC thành công nhưng kiểu thiết bị không phải đĩa (Google Drive trả 8). Ổ mạng phải nói SMB hoặc NFS. Không chắc thì coi là ổ ảo: bật sẵn "Không đọc thẻ", không lưu số sê-ri. Kiểm lại mỗi lần quét.
+- "Không đọc thẻ": khi quét không mở file nào. Chỉ `ReadAlbum` (người dùng bấm, có ghi dung lượng) hoặc tắt ô đó sau khi xác nhận mới đọc.
+- Hỏi loại ổ lỗi tạm thời (`DriveInfo.uncertain`): giữ loại đã biết, lần quét đó không mở file nào và báo. Không ghi đè loại ổ bằng kết quả không chắc.
+- Đọc thẻ: panic của lofty được bắt và không ghi `crash.log` (`crash::quietly`, chỉ luồng đó). Mỗi khung thẻ tối đa `MAX_TAG_BYTES`, nên thẻ khai kích thước khổng lồ không chiếm bộ nhớ.
+- Gom album (`group_albums`): gốc + thư mục album (đã bỏ CD1/Đĩa 1) + tên album + album artist, so không kể hoa thường nhưng CÓ kể dấu. Thiếu album artist mà cả album chỉ có một thì theo đó; không ai có thì suy từ nghệ sĩ từng bài, chỉ khi MỌI bài đều có (thẻ hoặc tên file): giống nhau thì lấy; khác nhau thì lấy phần đầu chung dài nhất khi cắt ở "&", "feat."… (`shared_lead`), không có là "Nhiều nghệ sĩ"; còn bài chưa rõ thì "Không rõ nghệ sĩ". Bài không có thẻ album theo album duy nhất trong thư mục. Mục Nghệ sĩ xếp theo album artist.
+- Phát từ thư viện: `Library::playable` bỏ bài không truy cập được TRƯỚC rồi mới tính `start`; nhấp đúp luôn phát cả album, kể cả ở kết quả tìm. Cú nhấp đầu phải trúng đúng bài đó: nhấp đúp để mở album không được phát bài hay bấm nút vừa hiện ra dưới con trỏ (`pressed`). App khoá nút khi chưa có danh sách thiết bị hoặc đang thử DoP; "thêm" đi qua `TMediaApp::scan` để giữ thứ tự.
+- Ảnh bìa (`library/covers.rs`): sau mỗi lần quét, `plan` lập danh sách nguồn từ các bài và các file ảnh thấy khi duyệt thư mục (không mở file). Luồng thư viện chỉ làm một bìa khi không có lệnh nào chờ, ở mức nền; `LibraryState::covers` tách khỏi `progress` nên các nút khác không bị khoá. Bảng `covers` nhớ `sig` (đường dẫn, kích thước, ngày sửa của mọi nguồn): không đổi thì không mở gì. Lỗi đọc đĩa không được ghi là "không có bìa". File bìa đã mất thì xoá dòng trong bảng để lần quét sau tạo lại (gốc "Không đọc thẻ": hiện lại nút lấy bìa).
+- Bìa và file đám mây: gốc "Không đọc thẻ" không có kế hoạch nào khi quét, bật ô đó thì bỏ các bìa đang chờ. Có nguồn chưa tải về (`Plan.partial`) thì giữ bìa đang có. Chỉ `ReadAlbum` mới được tải file (`recall`).
+- `Album::key` theo đường dẫn, không theo ID gốc, nên bìa sống qua gộp gốc. Tên file bìa đổi theo nội dung nguồn, giao diện không bao giờ hiện nhầm ảnh cũ. Tạo lại từ cùng nguồn thì tên giữ nguyên, nên giao diện thử lại ảnh từng đọc hỏng mỗi khi `LibraryState::version` đổi, không phải mỗi khung hình.
+- Dọn `covers/` (`tidy`): chỉ xoá file thường nằm ngay trong đó và tên đúng 32 chữ số hex `.jpg`/`.tmp`. `covers` là symlink hay junction thì không ghi, không xoá gì.
+- Lưới (`tiles`): ô to dần theo cửa sổ để số ô nhìn thấy không quá 110, luôn ít hơn số texture được giữ. Ảnh cần nạp được thay mới mỗi khung hình nên cuộn nhanh không dồn việc.
+- Đo ngày 2026-12-26, bản release, 500 album giả (5.000 bài, ảnh nguồn 1400 px, ổ trong máy): tạo bìa 13,8 giây (khoảng 28 ms mỗi ảnh), `covers/` 21 MB; bộ nhớ riêng đỉnh 347 MB khi cuộn hết, so với 317 MB khi thư viện trống; khung hình dài nhất khi cuộn 22 ms, bằng lúc đứng yên. Exe: 18.189.312 byte trước giai đoạn 5, 23.028.224 byte sau.
+- Thử trên máy khác: `cargo run --example library_ls -- --drive "H:\"` hoặc `-- "D:\Nhac"` (không mở file nào).
+
+## Giai đoạn 5, yêu cầu đã duyệt
+Đã xong cả 4 lát và thử tay đạt.
+
+Lát 3, mỗi mục một commit:
+- [x] **A. Chủ album khi không bài nào có album artist:** nghệ sĩ ĐẦU TIÊN của mọi bài giống nhau thì dùng người đó ("Dan Nguyen", "Dan Nguyen & Cat Lynh", "Dan Nguyen feat. X" cùng nghệ sĩ đầu tiên). Chỉ để suy ra chủ album: không tách tên ca sĩ của từng bài, không ảnh hưởng tên có sẵn dấu & như "Simon & Garfunkel". Một bài khác nghệ sĩ đầu tiên thì vẫn "Nhiều nghệ sĩ".
+- [x] **B. Mở bài ở luồng phụ, không mở trong luồng phát:** khi chờ hiện "Đang mở…"; Dừng, Kế, chọn bài khác có tác dụng ngay. Kết quả mở muộn của bài đã bỏ thì bị loại, không được phát. Bài kế đang được mở sẵn thì chờ tiếp lần mở đó, không mở lại. Giữ nguyên gapless, bỏ qua file lỗi, `awaiting_play`, `gain()` và chốt kiểm tra `wire`. Test bằng nguồn giả mở chậm vài giây, cả PCM và DoP.
+- [x] **C. Bài vắng mặt,** xét từ trên xuống, dòng đầu khớp thì dùng ("thư mục cấp trên" là thư mục gần nhất còn tồn tại, không vượt ra ngoài gốc):
+  1. Gốc không còn, hoặc không còn file nhạc nào trong khi thư viện đang có bài ở đó: không gỡ, đánh dấu cả gốc và báo kèm đường dẫn.
+  2. Gốc không đọc được, có lỗi đọc trên đường đi, hoặc số sê-ri ổ khác/không lấy được: chỉ đánh dấu.
+  3. Thư mục cấp trên đọc trọn vẹn, đúng ổ cũ, không còn mục đó: gỡ khỏi thư viện.
+  4. Một lần quét sẽ gỡ trên 20 bài và quá nửa gốc: không gỡ, hỏi người dùng.
+  - Ổ ảo KHÔNG BAO GIỜ tự gỡ, chỉ đánh dấu. Quét bị huỷ thì không xét.
+  - Nút "Gỡ các bài không truy cập được", hỏi lại và ghi rõ số bài.
+- [x] **D. Tự quét khi mở app,** sau khi cửa sổ đã hiện; không làm chậm việc mở app và phát nhạc.
+
+Sửa trước lát 4 (một commit, có test):
+- [x] **1. Đổi chữ hoa/thường** của file hoặc thư mục là CÙNG một file (Windows không phân biệt): cập nhật đường dẫn, giữ thẻ đã đọc, không tạo bài thứ hai.
+- [x] **2. Nhấp đúp bài bị đánh dấu do cả thư mục gốc không truy cập được:** báo "Đang kiểm tra lại ổ…" và tự quét lại đúng gốc đó một lần. Không tự phát khi ổ trở lại.
+
+Lát 4, ảnh bìa (giới hạn trong kế hoạch: nguồn tối đa 20 MB và 8000 px mỗi cạnh, lưu JPEG 320 px trong `covers/`, UI nạp ở luồng riêng, tối đa 128 texture):
+- [x] **3.** File chưa tải về và thư mục "Không đọc thẻ": không mở file nào để lấy bìa, kể cả `cover.jpg`. Người dùng bấm "Đọc thẻ album này" thì được lấy bìa của album đó.
+- [x] **4.** Thứ tự: ảnh nhúng, rồi `cover`, `folder`, `front` (`.jpg`/`.jpeg`/`.png`), không phân biệt hoa thường. Ảnh hỏng thì thử ảnh kế tiếp.
+- [x] **5.** Tạo ảnh thu nhỏ ở luồng nền, huỷ được, không làm chậm việc hiện danh sách bài hay phát nhạc. Lưới dùng được ngay với ô trống có tên album.
+- [x] **6.** Dọn ảnh trong `covers/` của album không còn. KHÔNG BAO GIỜ xoá gì ngoài `covers/`.
+- [x] **7.** Giữ kiểu xem danh sách chữ, có nút đổi qua lại và nhớ lựa chọn.
+- [x] **8.** Đo và báo: bộ nhớ khi cuộn hết 500 album, thời gian tạo bìa, kích thước exe trước và sau giai đoạn 5.
+- [x] **9.** Rê chuột vào album hiện đường dẫn thư mục. Có album trùng tên và nghệ sĩ thì hiện mờ tên ổ và thư mục ngay trên dòng/ô đó. Album có mọi bài không truy cập được thì hiện mờ.
+- [x] **10.** Thêm thư mục chứa các gốc đã có (đã có `Music\CD01`, `Music\CD02`, nay thêm `Music`): hỏi "Gộp vào thư mục này?" thay vì từ chối. Đồng ý thì chuyển bài cũ sang gốc mới, giữ thẻ, không tạo bài trùng. Một gốc cũ bật "Không đọc thẻ" thì gốc mới cũng bật.
+- [x] **11.** Test: `CD01` và `CD02` cùng tên album trong một gốc, không có album artist, thành một album hai đĩa.
+- [x] **12.** Cập nhật tài liệu và `THIRD-PARTY-LICENSES.txt`. Push `feat/thu-vien`, không push main, chưa merge.
+
+## Tình trạng thử
+- Đã nghe thử đạt trên HiBy FC4: PCM 44,1/48/96 kHz; DSF DSD128 thật, cả sang PCM lẫn DoP (352800 Hz, 24 bit 3 byte, đèn DAC báo DSD, underrun 0, trễ 0); nối bài PCM, DoP và DSD sang PCM. Bộ cài v0.1.0 đã cài và gỡ thử.
+- Thư viện: người dùng đã thử tay đạt cả 4 lát.
+- DSD64, kể cả qua DoP: mới thử bằng file sin tự tạo (`examples/gapless_gen.rs`), CHƯA thử bằng nhạc thật.
+- .dff: CHƯA thử bằng file thật, kể cả thẻ và ảnh nhúng; test chỉ dùng file tự tạo.
+- Thư viện, CHƯA thử: thư mục trên NAS (nhận loại ổ, tốc độ quét, NAS treo, underrun khi vừa quét vừa phát từ NAS); rút ổ khi đang quét (test chỉ giả lập gốc biến mất và lỗi đọc).
+- Đầu ra, CHƯA thử: DSD256 trở lên (cả file lẫn DoP), file nhiều kênh, DAC thứ hai (roadmap yêu cầu ít nhất 2 DAC).
 
 ## Ghi chú khác
 - Ring chở f32 (chính xác với nguồn <= 24 bit và DoP 24 bit); số underrun ở dòng định dạng là tạm thời.

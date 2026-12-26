@@ -20,14 +20,14 @@ const SHORT: usize = RATE as usize / 20;
 
 /// Một đoạn liền tiếng của một bài.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Run {
+pub(super) struct Run {
     tag: u32,
     frames: usize,
     /// Có im lặng ngay trước đoạn này.
     gap: bool,
 }
 
-fn player(dop: bool) -> (Player, Arc<FakeCtl>) {
+pub(super) fn player(dop: bool) -> (Player, Arc<FakeCtl>) {
     let ctl = Arc::new(FakeCtl::default());
     ctl.record.store(true, Ordering::SeqCst);
     let p = Player::new(fakes::backends(&ctl), 1.0, None, OutputConfig::default());
@@ -44,7 +44,7 @@ fn len(dop: bool, frames: usize) -> usize {
 }
 
 /// Các đoạn đã nghe. Trong một đoạn, frame phải liền nhau (trừ lúc đang ramp thì không đọc được).
-fn heard(ctl: &FakeCtl, dop: bool) -> Vec<Run> {
+pub(super) fn heard(ctl: &FakeCtl, dop: bool) -> Vec<Run> {
     // (bài, số frame nếu đọc được, chu kỳ của số frame); `None` là im lặng.
     let frames: Vec<Option<(u32, Option<u32>, u32)>> = if dop {
         let out = ctl.dop_out.lock().expect("lock");
@@ -107,7 +107,7 @@ fn run_count(ctl: &FakeCtl, dop: bool) -> usize {
     heard(ctl, dop).len()
 }
 
-fn tags(runs: &[Run]) -> Vec<u32> {
+pub(super) fn tags(runs: &[Run]) -> Vec<u32> {
     runs.iter().map(|r| r.tag).collect()
 }
 
@@ -294,6 +294,33 @@ fn editing_after_preload_plays_the_new_order_only() {
                     assert!(runs[1..].iter().all(|r| !r.gap), "{what}: {runs:?}");
                 }
             }
+        }
+    });
+}
+
+/// Khôi phục khi bài kế của danh sách mới đã nằm trong ring: không được nghe thấy nó.
+#[test]
+fn restoring_after_preload_plays_out_then_goes_back() {
+    with_timeout(30, || {
+        for dop in [false, true] {
+            let (p, ctl) = player(dop);
+            let [a, b, c, d, e] = ["short@1", "short@2", "short@3", "mid@4", "short@5"].map(|n| {
+                if dop {
+                    format!("sacd-{n}")
+                } else {
+                    n.to_string()
+                }
+            });
+            open_all(&p, &[&a, &b, &c], false);
+            wait_for(&p, "danh sách đầu", |s| s.queue.items.len() == 3);
+            open_frozen(&p, &ctl, dop, &[&d, &e], MID + SHORT);
+            p.send(Command::RestoreQueue);
+            wait_for(&p, "danh sách cũ", |s| s.queue.items.len() == 3);
+            thaw(&ctl);
+            finished(&p);
+            let runs = heard(&ctl, dop);
+            assert_eq!(tags(&runs), [4, 1, 2, 3], "dop: {dop}");
+            assert!(runs[0].frames >= len(dop, MID) - len(dop, RATE as usize / 100));
         }
     });
 }
@@ -651,6 +678,7 @@ fn open_buffered(p: &Player, ctl: &FakeCtl, files: &[&PathBuf], dop: bool) {
     }
     ctl.stall.store(true, Ordering::SeqCst);
     p.send(Command::Open {
+        start: None,
         paths: files.iter().map(|p| p.to_path_buf()).collect(),
         autoplay: true,
     });
@@ -860,6 +888,7 @@ fn removed_dsd_neighbour_only_touches_the_filter_overlap() {
         let (p, ctl) = real_player(5);
         ctl.stall.store(true, Ordering::SeqCst);
         p.send(Command::Open {
+            start: None,
             paths: files.clone(),
             autoplay: true,
         });

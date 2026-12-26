@@ -33,6 +33,10 @@ impl AppPaths {
     pub fn settings_file(&self) -> PathBuf {
         self.data_dir.join("settings.json")
     }
+
+    pub fn library_file(&self) -> PathBuf {
+        self.data_dir.join("library.db")
+    }
 }
 
 pub fn exe_is_portable(exe: &Path) -> bool {

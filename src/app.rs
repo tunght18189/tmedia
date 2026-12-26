@@ -6,18 +6,21 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use crate::engine::dop_test::play_tone;
 use crate::engine::output::{self, DeviceInfo};
 use crate::engine::player::{Backends, Command, OutputConfig, PlayState, Player, PlayerError};
+use crate::library::covers;
 use crate::library::scan::{AUDIO_EXTS, Found, Origin, Scan};
-use crate::settings::{DeviceProfile, Settings};
+use crate::library::worker::{Access, LibraryCmd, LibraryHandle, LibraryState};
+use crate::settings::{DeviceProfile, LibraryFolder, Settings};
 use crate::ui::about::{self, About};
 use crate::ui::devices::{DeviceLoader, DeviceSel, resolve};
 use crate::ui::dop_dialog::{self, DopDialogAction, DopTest};
+use crate::ui::library_view::LibraryView;
 use crate::ui::{UiAction, UiState, UiView, slider_to_gain};
 
 /// Icon cửa sổ và thanh tác vụ (icon của file exe do `build.rs` nhúng).
@@ -28,6 +31,29 @@ const MIN_SIZE: [f32; 2] = [560.0, 520.0];
 
 /// Độ dài sin của hộp "Thử DoP".
 const TONE_SECS: f64 = 4.0;
+
+/// Chờ chừng này sau khung hình đầu tiên rồi mới tự quét thư viện.
+const STARTUP_SCAN_DELAY: Duration = Duration::from_secs(2);
+
+/// Hẹn giờ cho lần tự quét khi mở app: chỉ một lần, sau khi cửa sổ đã hiện và không tranh ổ đĩa
+/// với việc mở bài đầu tiên.
+#[derive(Debug, Default)]
+struct StartupScan {
+    shown: Option<Instant>,
+    done: bool,
+}
+
+impl StartupScan {
+    /// Gọi sau mỗi khung hình. `quiet`: không còn việc gì của lúc mở app.
+    fn due(&mut self, now: Instant, quiet: bool) -> bool {
+        let shown = *self.shown.get_or_insert(now);
+        if self.done || !quiet || now.duration_since(shown) < STARTUP_SCAN_DELAY {
+            return false;
+        }
+        self.done = true;
+        true
+    }
+}
 
 /// Sin đang phát ở luồng riêng. Bỏ đi thì dừng sin và chờ thiết bị được trả.
 struct ToneJob {
@@ -58,9 +84,19 @@ impl Drop for ToneJob {
     }
 }
 
+/// Dùng những gì chọn được vào việc gì.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickFor {
+    /// Thay danh sách đang phát.
+    Open,
+    /// Thêm vào cuối danh sách đang phát.
+    Add,
+    Library,
+}
+
 /// Hộp thoại chọn file hoặc thư mục đang mở ở luồng riêng.
 struct Picker {
-    add: bool,
+    target: PickFor,
     rx: mpsc::Receiver<Option<Vec<PathBuf>>>,
 }
 
@@ -87,10 +123,19 @@ pub struct TMediaApp {
     /// Hộp "Giới thiệu" đang mở.
     about: Option<About>,
     tone: Option<ToneJob>,
+    library: LibraryHandle,
+    /// Phiên bản thư viện đã đối chiếu với cài đặt.
+    library_seen: u64,
+    startup_scan: StartupScan,
 }
 
 impl TMediaApp {
-    fn new(settings: Settings, settings_path: PathBuf, initial_files: Vec<PathBuf>) -> Self {
+    fn new(
+        settings: Settings,
+        settings_path: PathBuf,
+        library_path: PathBuf,
+        initial_files: Vec<PathBuf>,
+    ) -> Self {
         let device_id = settings.output_device_id.clone();
         let config = device_id
             .as_deref()
@@ -103,8 +148,19 @@ impl TMediaApp {
         );
         let mut loader = DeviceLoader::default();
         loader.refresh();
+        let covers_dir = covers::dir_beside(&library_path);
+        let library = LibraryHandle::spawn(
+            library_path,
+            settings.library_folders.clone(),
+            Access::real(),
+        );
+        let mut ui = UiState::new(settings.volume);
+        ui.library = LibraryView::new(covers_dir, settings.library_as_list);
         let mut app = Self {
-            ui: UiState::new(settings.volume),
+            library,
+            library_seen: 0,
+            startup_scan: StartupScan::default(),
+            ui,
             settings,
             settings_path,
             player,
@@ -219,7 +275,12 @@ impl TMediaApp {
         self.device_missing.is_none() && self.dop_test.is_none()
     }
 
-    /// Mọi đường mở file đều qua đây. Mở mới (không phải thêm) thì bỏ các lần quét cũ.
+    /// Chưa biết thiết bị thì chưa gửi bài nào; đang thử DoP thì thiết bị phải trống.
+    fn library_can_play(&self) -> bool {
+        self.devices_ready && self.dop_test.is_none()
+    }
+
+    /// Mọi đường mở file từ đĩa đều qua đây. Mở mới (không phải thêm) thì bỏ các lần quét cũ.
     fn scan(&mut self, inputs: Vec<PathBuf>, add: bool, origin: Origin) {
         self.scan_notice = None;
         if !add {
@@ -249,12 +310,37 @@ impl TMediaApp {
             self.player.send(if add {
                 Command::Enqueue { paths, autoplay }
             } else {
-                Command::Open { paths, autoplay }
+                Command::Open {
+                    paths,
+                    start: None,
+                    autoplay,
+                }
             });
         }
     }
 
-    fn pick(&mut self, folder: bool, add: bool) {
+    /// Giữ bản sao danh sách thư mục trong cài đặt, để dựng lại khi `library.db` hỏng.
+    fn sync_library_folders(&mut self, s: &LibraryState) {
+        if !s.ready || s.version == self.library_seen {
+            return;
+        }
+        self.library_seen = s.version;
+        let folders: Vec<LibraryFolder> = s
+            .library
+            .roots
+            .iter()
+            .map(|r| LibraryFolder {
+                path: r.path.clone(),
+                no_tags: r.no_tags,
+            })
+            .collect();
+        if folders != self.settings.library_folders {
+            self.settings.library_folders = folders;
+            self.save_settings();
+        }
+    }
+
+    fn pick(&mut self, folder: bool, target: PickFor) {
         if self.dialog.is_some() {
             return;
         }
@@ -262,11 +348,12 @@ impl TMediaApp {
         let spawned = thread::Builder::new()
             .name("tmedia-open-dialog".into())
             .spawn(move || {
-                let d = rfd::FileDialog::new().set_title(match (folder, add) {
-                    (false, false) => "Mở file nhạc",
-                    (false, true) => "Thêm file nhạc",
-                    (true, false) => "Mở thư mục nhạc",
-                    (true, true) => "Thêm thư mục nhạc",
+                let d = rfd::FileDialog::new().set_title(match (folder, target) {
+                    (_, PickFor::Library) => "Thêm thư mục vào thư viện",
+                    (false, PickFor::Open) => "Mở file nhạc",
+                    (false, PickFor::Add) => "Thêm file nhạc",
+                    (true, PickFor::Open) => "Mở thư mục nhạc",
+                    (true, PickFor::Add) => "Thêm thư mục nhạc",
                 });
                 let _ = tx.send(if folder {
                     d.pick_folders()
@@ -277,7 +364,7 @@ impl TMediaApp {
                 });
             });
         if spawned.is_ok() {
-            self.dialog = Some(Picker { add, rx });
+            self.dialog = Some(Picker { target, rx });
         }
     }
 
@@ -327,7 +414,35 @@ impl TMediaApp {
         match action {
             UiAction::About => self.about = Some(About::default()),
             UiAction::Player(cmd) => self.player.send(cmd),
-            UiAction::Pick { folder, add } => self.pick(folder, add),
+            UiAction::Pick { folder, add } => {
+                self.pick(folder, if add { PickFor::Add } else { PickFor::Open });
+            }
+            UiAction::PickLibraryFolder => self.pick(true, PickFor::Library),
+            UiAction::Library(cmd) => self.library.send(cmd),
+            UiAction::PlayFromLibrary { paths, start } => {
+                if self.library_can_play() {
+                    // Lần mở thư mục đang chờ không được ghi đè lựa chọn mới hơn này.
+                    self.scans.clear();
+                    self.scan_notice = None;
+                    let autoplay = self.autoplay();
+                    self.player.send(Command::Open {
+                        paths,
+                        start,
+                        autoplay,
+                    });
+                }
+            }
+            UiAction::AddFromLibrary(paths) => {
+                if self.library_can_play() {
+                    // Đi cùng đường với các lần thêm khác để giữ đúng thứ tự người dùng bấm.
+                    self.scan(paths, true, Origin::CommandLine);
+                }
+            }
+            UiAction::LibraryAsList(on) => {
+                self.settings.library_as_list = on;
+                self.save_settings();
+            }
+            UiAction::CancelLibrary => self.library.cancel(),
             UiAction::CancelScan => self.scans.clear(),
             UiAction::Jump(id) => self.player.send(Command::Jump {
                 id,
@@ -381,6 +496,7 @@ impl eframe::App for TMediaApp {
             && self.autoplay()
             && self.about.is_none()
             && !self.ui.queue.is_asking()
+            && !self.ui.library.is_asking()
         {
             self.player.send(Command::TogglePause);
         }
@@ -399,10 +515,15 @@ impl eframe::App for TMediaApp {
         if let Some(d) = &self.dialog {
             match d.rx.try_recv() {
                 Ok(picked) => {
-                    let add = d.add;
+                    let target = d.target;
                     self.dialog = None;
-                    if let Some(paths) = picked {
-                        self.scan(paths, add, Origin::Dialog);
+                    let paths = picked.unwrap_or_default();
+                    if target == PickFor::Library {
+                        for p in paths {
+                            self.library.send(LibraryCmd::AddRoot(p));
+                        }
+                    } else if !paths.is_empty() {
+                        self.scan(paths, target == PickFor::Add, Origin::Dialog);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -423,6 +544,8 @@ impl eframe::App for TMediaApp {
             self.on_devices(r);
         }
         self.poll_scans();
+        let library = self.library.state();
+        self.sync_library_folders(&library);
 
         let view = UiView {
             status: &status,
@@ -436,6 +559,8 @@ impl eframe::App for TMediaApp {
                 .then(|| self.scans.iter().map(|(_, s)| s.count()).sum()),
             scan_notice: self.scan_notice.as_deref(),
             dialog_open: self.dop_test.is_some() || self.about.is_some(),
+            library: &library,
+            library_can_play: self.library_can_play(),
         };
         let actions = crate::ui::draw_main(ui, &mut self.ui, &view);
         for a in actions {
@@ -448,11 +573,19 @@ impl eframe::App for TMediaApp {
             self.about = None;
         }
 
+        let quiet = self.devices_ready && self.scans.is_empty() && !status.opening;
+        if self.startup_scan.due(Instant::now(), quiet) {
+            self.library.send(LibraryCmd::StartupScan);
+        }
+
         let busy = status.state == PlayState::Playing
             || self.loader.is_loading()
+            || status.opening
             || self.dialog.is_some()
             || self.dop_test.is_some()
-            || !self.scans.is_empty();
+            || !self.scans.is_empty()
+            || library.progress.is_some()
+            || library.covers.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 250 }));
     }
 }
@@ -507,6 +640,7 @@ fn setup_fonts(ctx: &egui::Context) {
 pub fn run(
     settings: Settings,
     settings_path: PathBuf,
+    library_path: PathBuf,
     initial_files: Vec<PathBuf>,
 ) -> anyhow::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
@@ -534,6 +668,7 @@ pub fn run(
             Ok(Box::new(TMediaApp::new(
                 settings,
                 settings_path,
+                library_path,
                 initial_files,
             )))
         }),
@@ -549,6 +684,16 @@ mod tests {
     fn window_icon_decodes() {
         let icon = eframe::icon_data::from_png_bytes(WINDOW_ICON).expect("icon PNG hợp lệ");
         assert_eq!((icon.width, icon.height), (256, 256));
+    }
+
+    #[test]
+    fn startup_scan_waits_for_the_window_and_the_first_track() {
+        let (t, mut s) = (Instant::now(), StartupScan::default());
+        assert!(!s.due(t, true), "khung hình đầu tiên");
+        assert!(!s.due(t + STARTUP_SCAN_DELAY / 2, true));
+        assert!(!s.due(t + STARTUP_SCAN_DELAY, false), "đang mở bài");
+        assert!(s.due(t + STARTUP_SCAN_DELAY * 2, true));
+        assert!(!s.due(t + STARTUP_SCAN_DELAY * 3, true), "chỉ một lần");
     }
 
     #[test]

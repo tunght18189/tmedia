@@ -3,19 +3,17 @@
 Trình phát nhạc hi-res và quản lý thư viện cho Windows, lấy cảm hứng từ các tính năng của JRiver Media Center. Trọng tâm: DSD (.dsf, .dff) và PCM bit-perfect. Trả lời người dùng bằng tiếng Việt, ngắn gọn. Lộ trình: [docs/ROADMAP.md](docs/ROADMAP.md). Cách làm chi tiết: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Tech stack
-Đã có trong `Cargo.toml`: eframe 0.38, serde/serde_json, anyhow, symphonia 0.6.1, wasapi 0.28, rtrb 0.4, rfd 0.18, windows-sys (dev: tempfile). Các crate dưới đây thêm khi tới giai đoạn cần.
-- Rust 2024, MSVC. Giao diện: eframe/egui 0.38 (cần Rust >= 1.95). `impl App` dùng `fn ui(&mut self, ui, frame)`, không còn `update`
-- Giải mã PCM: symphonia 0.6 (FLAC, MP3, AAC, ALAC, WAV, OGG; bật thêm id3v1/id3v2 để mở MP3 có thẻ). Symphonia KHÔNG đọc DSD.
-- DSD: bộ đọc DSF/DFF tự viết (không dùng dsd-reader: không seek được, header lỗi thì coi là DSD thô). Chưa hỗ trợ DST và .dsd thô
-- Đầu ra: wasapi 0.28 (Shared và Exclusive). ASIO để sau.
-- Resample: rubato 5. Hàng đợi luồng âm thanh: rtrb 0.4 (`push_partial_slice`/`pop_partial_slice`; luôn đẩy/lấy frame trọn vẹn)
-- windows-sys (chỉ `cfg(windows)`, feature Win32_System_Threading): MMCSS "Pro Audio" cho luồng output; gọi lỗi vẫn phát
-- Thẻ nhạc: lofty 0.26 (PCM), tag ID3 của DSD chọn crate ở giai đoạn 5. Thư viện: rusqlite 0.44 (bundled)
+Phiên bản crate: xem `Cargo.toml`. Crate mới chỉ thêm khi tới giai đoạn cần.
+- Rust 2024, MSVC, Rust >= 1.95. Giao diện: eframe/egui 0.38, `impl App` dùng `fn ui(&mut self, ui, frame)`, không còn `update`
+- Giải mã PCM: symphonia (bật cả id3v1/id3v2 để mở MP3 có thẻ). Symphonia KHÔNG đọc DSD: bộ đọc DSF/DFF tự viết, không dùng dsd-reader. Chưa hỗ trợ DST và .dsd thô
+- Đầu ra: wasapi (Shared, Exclusive); ASIO để sau. Hàng đợi luồng âm thanh: rtrb, luôn đẩy/lấy frame trọn vẹn. Resample sau này: rubato 5
+- windows-sys chỉ trong `cfg(windows)`. MMCSS "Pro Audio" cho luồng output: gọi lỗi vẫn phát
+- Thư viện: lofty (chỉ đọc thẻ), rusqlite (bundled), unicode-normalization, image (chỉ jpeg, png, webp)
 
 ## Cấu trúc
 Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Đọc mục liên quan ở đó trước khi sửa engine, player hoặc hàng đợi; đổi cách làm thì cập nhật luôn file đó.
 - `src/engine/`: `decode/` (đọc file, trait `Source`), `dsd2pcm.rs`, `dop.rs`, `output/` (WASAPI, lấp buffer), `player/` (worker, hàng đợi, nối bài)
-- `src/library/`: quét file/thư mục ở luồng nền. `src/ui/`: giao diện egui, không chứa logic âm thanh, chỉ trả `UiAction`
+- `src/library/`: quét file/thư mục ở luồng nền, thư viện SQLite, đọc thẻ, ảnh bìa. `src/ui/`: giao diện egui, không chứa logic âm thanh, chỉ trả `UiAction`
 - `src/app.rs`, `src/paths.rs`, `src/crash.rs`, `src/settings.rs`; `examples/`: công cụ thử (nghe thử, sinh file thử)
 
 ## Lệnh
@@ -54,6 +52,7 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - Không gọi engine trực tiếp trong code vẽ egui: gửi lệnh qua hàng đợi (tránh E0499).
 - `clipboard_shortcuts: false` làm mất Ctrl+C/X/V trong mọi ô nhập.
 - `settings.json` dùng `#[serde(default)]`. SQLite có số phiên bản schema và migration.
+- Quét thư viện không được làm tải file đám mây: file chưa tải về và thư mục "Không đọc thẻ" thì không mở file nào, kể cả ảnh bìa. Không xoá gì ngoài `covers/`.
 - Dữ liệu: `TMedia-data` cạnh exe (portable) hoặc `%APPDATA%\TMedia` (bản cài).
 - Không dùng tên, logo, icon hay skin của JRiver.
 
@@ -64,12 +63,8 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - Trước khi merge vào main: chạy `gh workflow run build-windows.yml --ref <nhánh>` và chờ xanh (nó chạy test bản release, CI chỉ chạy bản debug).
 - Merge và push main là hai lệnh riêng. Chỉ push sau khi merge thành công và đã xem `git log origin/main..main` đúng những commit dự định.
 
-## Tiến độ bàn giao hiện tại
-- Đã xong và nghe thử đạt trên HiBy FC4, đã merge vào main: giai đoạn 0 (khung, CI, build Windows), 1 (PCM qua WASAPI Shared), 2 (DSD sang PCM), 3 (Exclusive bit-perfect, DoP, cấu hình theo thiết bị), 4 (hàng đợi, giao diện hàng đợi, quét thư mục, gapless PCM, DoP và DSD sang PCM).
-- Đã nghe thử: PCM 44.1/48/96 kHz; file DSF DSD128 thật, cả sang PCM lẫn DoP (352800 Hz, 24 bit 3 byte, đèn DAC báo DSD, underrun 0, trễ 0).
-- DSD64 (gồm qua DoP) mới thử bằng file sin tự tạo (`examples/gapless_gen.rs`), CHƯA thử bằng file nhạc thật.
-- Chưa thử: DSD256 trở lên (cả file lẫn DoP), .dff, file nhiều kênh, DAC thứ hai (roadmap yêu cầu ít nhất 2 DAC).
-- Đã phát hành v0.1.0 ngày 2026-12-24 (tag `v0.1.0`, giấy phép MIT; đã cài và gỡ thử bộ cài đạt). Bản phát hành sau: nâng `version` rồi mới tạo ghi chú mới. Giai đoạn 4 chưa nằm trong bản phát hành nào; README vẫn mô tả v0.1.0, cập nhật khi phát hành.
-- Tiếp theo: giai đoạn 5 (thư viện), chưa bắt đầu.
-- Chỗ nối còn hở theo thiết kế: hai bài khác định dạng; sửa danh sách làm đổi bài kế đã nạp (khoảng 0,1 s).
-- Lỗi tồn đọng và hướng đã thử: chưa có.
+## Tiến độ
+- Xong giai đoạn 0 đến 5, đã thử tay đạt trên HiBy FC4. Kế tiếp: giai đoạn 6 (playlist, nhớ phiên), chưa bắt đầu.
+- Đã phát hành v0.1.0 ngày 2026-12-24 (tag `v0.1.0`, giấy phép MIT). Giai đoạn 4 và 5 chưa nằm trong bản phát hành nào; README vẫn mô tả v0.1.0, cập nhật khi phát hành.
+- CHƯA thử: DSD64 bằng nhạc thật (mới có file sin tự tạo), .dff thật, DSD256 trở lên, file nhiều kênh, DAC thứ hai, thư viện trên NAS, rút ổ khi đang quét. Chi tiết: `docs/ARCHITECTURE.md`, mục "Tình trạng thử".
+- Hở khi nối bài theo thiết kế: hai bài khác định dạng; sửa danh sách làm đổi bài kế đã nạp (khoảng 0,1 s).
