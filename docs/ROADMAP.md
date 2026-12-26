@@ -16,8 +16,10 @@ Giai đoạn 3 còn chưa thử: DoP với DSD256, DAC thứ hai (mới thử Hi
 | Giai đoạn | Việc | Xong khi |
 |---|---|---|
 | ✅ 4. Hàng đợi | Playing Now, kéo thả file/thư mục, shuffle, repeat, gapless | Album live chuyển bài không hở tiếng |
-| 5. Thư viện | Quét thư mục nền, SQLite, ảnh bìa, xem theo Artist/Album/Genre, tìm kiếm | Quét lại lần hai nhanh; giao diện không đơ khi quét |
+| ✅ 5. Thư viện | Quét thư mục nền, SQLite, ảnh bìa, xem theo Artist/Album/Genre, tìm kiếm | Quét lại lần hai nhanh; giao diện không đơ khi quét |
 | 6. Playlist | Playlist thường, M3U, nhớ phiên | Mở lại app đúng bài, đúng vị trí |
+
+Giai đoạn 5 còn chưa thử: thư mục trên NAS, rút ổ khi đang quét, file .dff thật, DSD64 bằng nhạc thật.
 
 ## v0.3 - Gần với JRiver
 | Giai đoạn | Việc |

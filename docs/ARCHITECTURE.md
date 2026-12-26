@@ -1,6 +1,6 @@
 # Kiến trúc TMedia
 
-Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 4), chuyển từ `CLAUDE.md` sang. Quy tắc bắt buộc về âm thanh, an toàn âm lượng, push và phát hành nằm ở [CLAUDE.md](../CLAUDE.md); chỗ nào khác nhau thì theo CLAUDE.md. Đọc mục liên quan trước khi sửa mã phần đó.
+Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5), chuyển từ `CLAUDE.md` sang. Quy tắc bắt buộc về âm thanh, an toàn âm lượng, push và phát hành nằm ở [CLAUDE.md](../CLAUDE.md); chỗ nào khác nhau thì theo CLAUDE.md. Đọc mục liên quan trước khi sửa mã phần đó.
 
 ## Bản đồ mã nguồn
 - `src/engine/decode/`: `symphonia_source.rs`, `dsf.rs`, `dff.rs`, `dsd_io.rs` (phần chung); trả về chung trait `Source` (1 frame = 1 mẫu mỗi kênh; DSD: 1 bit mỗi kênh). `open()` luôn trả PCM. File cắt cụt là hết bài; lỗi đọc thật là `DecodeError::Io`
@@ -44,16 +44,16 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 4), chu
 - Đọc thẻ: panic của lofty được bắt và không ghi `crash.log` (`crash::quietly`, chỉ luồng đó). Mỗi khung thẻ tối đa `MAX_TAG_BYTES`, nên thẻ khai kích thước khổng lồ không chiếm bộ nhớ.
 - Gom album (`group_albums`): gốc + thư mục album (đã bỏ CD1/Đĩa 1) + tên album + album artist, so không kể hoa thường nhưng CÓ kể dấu. Thiếu album artist mà cả album chỉ có một thì theo đó; không ai có thì suy từ nghệ sĩ từng bài, chỉ khi MỌI bài đều có (thẻ hoặc tên file): giống nhau thì lấy; khác nhau thì lấy phần đầu chung dài nhất khi cắt ở "&", "feat."… (`shared_lead`), không có là "Nhiều nghệ sĩ"; còn bài chưa rõ thì "Không rõ nghệ sĩ". Bài không có thẻ album theo album duy nhất trong thư mục. Mục Nghệ sĩ xếp theo album artist.
 - Phát từ thư viện: `Library::playable` bỏ bài không truy cập được TRƯỚC rồi mới tính `start`; nhấp đúp luôn phát cả album, kể cả ở kết quả tìm. Cú nhấp đầu phải trúng đúng bài đó: nhấp đúp để mở album không được phát bài hay bấm nút vừa hiện ra dưới con trỏ (`pressed`). App khoá nút khi chưa có danh sách thiết bị hoặc đang thử DoP; "thêm" đi qua `TMediaApp::scan` để giữ thứ tự.
-- Ảnh bìa (`library/covers.rs`): sau mỗi lần quét, `plan` lập danh sách nguồn từ các bài và các file ảnh thấy khi duyệt thư mục (không mở file). Luồng thư viện chỉ làm một bìa khi không có lệnh nào chờ, ở mức nền; `LibraryState::covers` tách khỏi `progress` nên các nút khác không bị khoá. Bảng `covers` nhớ `sig` (đường dẫn, kích thước, ngày sửa của mọi nguồn): không đổi thì không mở gì. Lỗi đọc đĩa không được ghi là "không có bìa".
+- Ảnh bìa (`library/covers.rs`): sau mỗi lần quét, `plan` lập danh sách nguồn từ các bài và các file ảnh thấy khi duyệt thư mục (không mở file). Luồng thư viện chỉ làm một bìa khi không có lệnh nào chờ, ở mức nền; `LibraryState::covers` tách khỏi `progress` nên các nút khác không bị khoá. Bảng `covers` nhớ `sig` (đường dẫn, kích thước, ngày sửa của mọi nguồn): không đổi thì không mở gì. Lỗi đọc đĩa không được ghi là "không có bìa". File bìa đã mất thì xoá dòng trong bảng để lần quét sau tạo lại (gốc "Không đọc thẻ": hiện lại nút lấy bìa).
 - Bìa và file đám mây: gốc "Không đọc thẻ" không có kế hoạch nào khi quét, bật ô đó thì bỏ các bìa đang chờ. Có nguồn chưa tải về (`Plan.partial`) thì giữ bìa đang có. Chỉ `ReadAlbum` mới được tải file (`recall`).
-- `Album::key` theo đường dẫn, không theo ID gốc, nên bìa sống qua gộp gốc. Tên file bìa đổi theo nội dung nguồn, giao diện không bao giờ hiện nhầm ảnh cũ.
+- `Album::key` theo đường dẫn, không theo ID gốc, nên bìa sống qua gộp gốc. Tên file bìa đổi theo nội dung nguồn, giao diện không bao giờ hiện nhầm ảnh cũ. Tạo lại từ cùng nguồn thì tên giữ nguyên, nên giao diện thử lại ảnh từng đọc hỏng mỗi khi `LibraryState::version` đổi, không phải mỗi khung hình.
 - Dọn `covers/` (`tidy`): chỉ xoá file thường nằm ngay trong đó và tên đúng 32 chữ số hex `.jpg`/`.tmp`. `covers` là symlink hay junction thì không ghi, không xoá gì.
 - Lưới (`tiles`): ô to dần theo cửa sổ để số ô nhìn thấy không quá 110, luôn ít hơn số texture được giữ. Ảnh cần nạp được thay mới mỗi khung hình nên cuộn nhanh không dồn việc.
 - Đo ngày 2026-12-26, bản release, 500 album giả (5.000 bài, ảnh nguồn 1400 px, ổ trong máy): tạo bìa 13,8 giây (khoảng 28 ms mỗi ảnh), `covers/` 21 MB; bộ nhớ riêng đỉnh 347 MB khi cuộn hết, so với 317 MB khi thư viện trống; khung hình dài nhất khi cuộn 22 ms, bằng lúc đứng yên. Exe: 18.189.312 byte trước giai đoạn 5, 23.028.224 byte sau.
 - Thử trên máy khác: `cargo run --example library_ls -- --drive "H:\"` hoặc `-- "D:\Nhac"` (không mở file nào).
 
-## Giai đoạn 5, yêu cầu còn lại
-Người dùng đã duyệt; đánh dấu [x] khi xong. Lát 1, 2 và 3 đã thử tay đạt; lát 4 chờ thử tay.
+## Giai đoạn 5, yêu cầu đã duyệt
+Đã xong cả 4 lát và thử tay đạt.
 
 Lát 3, mỗi mục một commit:
 - [x] **A. Chủ album khi không bài nào có album artist:** nghệ sĩ ĐẦU TIÊN của mọi bài giống nhau thì dùng người đó ("Dan Nguyen", "Dan Nguyen & Cat Lynh", "Dan Nguyen feat. X" cùng nghệ sĩ đầu tiên). Chỉ để suy ra chủ album: không tách tên ca sĩ của từng bài, không ảnh hưởng tên có sẵn dấu & như "Simon & Garfunkel". Một bài khác nghệ sĩ đầu tiên thì vẫn "Nhiều nghệ sĩ".
@@ -82,6 +82,14 @@ Lát 4, ảnh bìa (giới hạn trong kế hoạch: nguồn tối đa 20 MB và
 - [x] **10.** Thêm thư mục chứa các gốc đã có (đã có `Music\CD01`, `Music\CD02`, nay thêm `Music`): hỏi "Gộp vào thư mục này?" thay vì từ chối. Đồng ý thì chuyển bài cũ sang gốc mới, giữ thẻ, không tạo bài trùng. Một gốc cũ bật "Không đọc thẻ" thì gốc mới cũng bật.
 - [x] **11.** Test: `CD01` và `CD02` cùng tên album trong một gốc, không có album artist, thành một album hai đĩa.
 - [x] **12.** Cập nhật tài liệu và `THIRD-PARTY-LICENSES.txt`. Push `feat/thu-vien`, không push main, chưa merge.
+
+## Tình trạng thử
+- Đã nghe thử đạt trên HiBy FC4: PCM 44,1/48/96 kHz; DSF DSD128 thật, cả sang PCM lẫn DoP (352800 Hz, 24 bit 3 byte, đèn DAC báo DSD, underrun 0, trễ 0); nối bài PCM, DoP và DSD sang PCM. Bộ cài v0.1.0 đã cài và gỡ thử.
+- Thư viện: người dùng đã thử tay đạt cả 4 lát.
+- DSD64, kể cả qua DoP: mới thử bằng file sin tự tạo (`examples/gapless_gen.rs`), CHƯA thử bằng nhạc thật.
+- .dff: CHƯA thử bằng file thật, kể cả thẻ và ảnh nhúng; test chỉ dùng file tự tạo.
+- Thư viện, CHƯA thử: thư mục trên NAS (nhận loại ổ, tốc độ quét, NAS treo, underrun khi vừa quét vừa phát từ NAS); rút ổ khi đang quét (test chỉ giả lập gốc biến mất và lỗi đọc).
+- Đầu ra, CHƯA thử: DSD256 trở lên (cả file lẫn DoP), file nhiều kênh, DAC thứ hai (roadmap yêu cầu ít nhất 2 DAC).
 
 ## Ghi chú khác
 - Ring chở f32 (chính xác với nguồn <= 24 bit và DoP 24 bit); số underrun ở dòng định dạng là tạm thời.
