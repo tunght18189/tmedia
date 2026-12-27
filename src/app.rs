@@ -1635,6 +1635,51 @@ mod tests {
         exit(third);
     }
 
+    /// Nâng cấp: file do chính mã v0.1.0 ghi ra (`Settings::save` ở tag `v0.1.0`).
+    #[test]
+    fn upgrading_from_0_1_0_keeps_device_volume_and_dop() {
+        const OLD: &str = include_str!("fixtures/settings-v0.1.0.json");
+        let id = "{0.0.0.00000000}.{6f1c2a34-5b6d-4e7f-8a9b-0c1d2e3f4a5b}";
+        let other = "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}";
+        let check = |s: &Settings, id: &str, name: &str| {
+            assert_eq!((s.window_width, s.window_height), (1280.0, 720.5));
+            assert_eq!(s.volume, 0.35);
+            assert_eq!(s.output_device_id.as_deref(), Some(id));
+            assert_eq!(s.output_device_name.as_deref(), Some(name));
+            let dac = s.profile(id);
+            assert!(dac.exclusive && dac.dop && dac.dop_allowed());
+            assert_eq!((dac.dop_max, dac.dop_confirmed), (128, 128));
+            let second = s.profile(other);
+            assert!(second.exclusive && !second.dop && !second.dop_allowed());
+            assert_eq!(s.device_profiles.len(), 2);
+            assert!(s.library_folders.is_empty() && !s.library_as_list);
+        };
+        // Cắm nguyên chỗ cũ, rồi cắm sang cổng USB khác: Windows đổi cả ID lẫn số thứ tự.
+        for (id, name) in [(id, "Loa (2- DAC thử)"), ("cổng khác", "Loa (3- DAC thử)")] {
+            let desk = Desk::new();
+            fs::write(desk.paths().settings_file(), OLD).expect("ghi");
+            let mut app = desk.launch(&[]);
+            assert_eq!(app.not_saving, None);
+            app.on_devices(Ok(vec![DeviceInfo {
+                id: id.into(),
+                name: name.into(),
+                is_default: false,
+            }]));
+            assert_eq!(app.device_missing, None);
+            check(&app.settings, id, name);
+            let s = run_until(&mut app, |s| {
+                s.restored && s.device_id.as_deref() == Some(id)
+            });
+            // DoP đã bật từ bản cũ: khoá âm lượng và không tự phát.
+            assert!(s.awaiting_play);
+            assert_eq!(s.volume, 1.0);
+            assert_eq!(app.profile().config().dop_max, Some(128));
+            exit(app);
+            check(&desk.settings(), id, name);
+            assert!(!desk.paths().data_dir.join("settings.json.bak").exists());
+        }
+    }
+
     #[test]
     fn volume_is_saved_once_the_slider_rests() {
         let desk = Desk::new();
