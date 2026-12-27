@@ -5,5 +5,7 @@ pub mod crash;
 pub mod engine;
 pub mod library;
 pub mod paths;
+pub mod session;
 pub mod settings;
+pub mod store;
 pub mod ui;

@@ -304,6 +304,12 @@ impl Player {
     pub fn status(&self) -> PlayerStatus {
         lock(&self.status).clone()
     }
+
+    /// Như [`Self::status`], để đưa cho luồng khác.
+    pub fn status_reader(&self) -> impl Fn() -> PlayerStatus + Send + use<> {
+        let status = self.status.clone();
+        move || lock(&status).clone()
+    }
 }
 
 impl Drop for Player {
@@ -326,11 +332,11 @@ mod session_tests;
 #[cfg(test)]
 mod tests;
 
-/// Số ngẫu nhiên có seed, cho test của các module khác trong engine.
+/// Số ngẫu nhiên có seed, cho test của các module khác.
 #[cfg(test)]
-pub(in crate::engine) mod testing {
-    pub(in crate::engine) use super::queue::Rng;
-    pub(in crate::engine) use super::tests::random_seed;
+pub(crate) mod testing {
+    pub(crate) use super::queue::Rng;
+    pub(crate) use super::tests::random_seed;
 }
 
 #[cfg(test)]

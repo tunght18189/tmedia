@@ -731,6 +731,20 @@ mod tests {
         assert!(texts.iter().any(|x| x.0 == "album"), "hiện thư mục cha");
     }
 
+    /// Mở lại app: danh sách hiện ra khi bài nghe dở đã được chọn sẵn ở giữa.
+    #[test]
+    fn a_restored_list_opens_at_the_waiting_track() {
+        let mut b = Bench::new(0);
+        b.q = snapshot(10_000);
+        b.q.current = Some(b.q.items[5_000].id);
+        for _ in 0..30 {
+            b.frame(vec![]);
+        }
+        let y = b.pos(5_000).y;
+        assert!((100.0..300.0).contains(&y), "{y}");
+        assert!(b.selected().is_empty(), "chỉ cuộn tới, không chọn hộ");
+    }
+
     #[test]
     fn keyboard_works_only_with_focus() {
         let mut b = Bench::new(30);

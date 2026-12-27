@@ -9,7 +9,7 @@ use eframe::egui;
 use crate::engine::decode::{StreamInfo, StreamKind, dsd_multiple};
 use crate::engine::output::{DeviceInfo, ShareMode};
 use crate::engine::player::position::{format_time, fraction_of};
-use crate::engine::player::{Command, ItemId, PlayState, PlayerStatus, Repeat};
+use crate::engine::player::{Command, ItemId, PlayState, PlayerStatus, Repeat, Spot};
 use crate::settings::{DOP_LEVELS, DeviceProfile};
 
 pub mod about;
@@ -277,8 +277,10 @@ pub struct UiView<'a> {
     pub profile: DeviceProfile,
     /// Đang quét thư mục: số file đã thấy.
     pub scanning: Option<usize>,
-    /// Báo nhẹ về lần quét vừa xong.
-    pub scan_notice: Option<&'a str>,
+    /// Báo nhẹ về lần quét vừa xong hoặc về phiên trước.
+    pub notice: Option<&'a str>,
+    /// Vì sao cài đặt hoặc phiên không được lưu (cửa sổ thứ hai, đĩa đầy...).
+    pub not_saving: Option<&'a str>,
     /// Có hộp thoại của app đang mở: danh sách không nhận phím.
     pub dialog_open: bool,
     pub library: &'a LibraryState,
@@ -353,7 +355,7 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         if let Some(n) = &s.notice {
             ui.colored_label(warn, n);
         }
-        if let Some(n) = view.scan_notice {
+        for n in [view.notice, view.not_saving].into_iter().flatten() {
             ui.colored_label(warn, n);
         }
         if let Some(t) = hold_notice(s) {
@@ -362,8 +364,8 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         ui.add_space(6.0);
 
         // Nút điều khiển.
-        // Đang mở thì vẫn dừng hay đổi bài được.
-        let has_track = s.info.is_some() || s.opening;
+        // Đang mở thì vẫn dừng hay đổi bài được; bài của phiên trước thì chưa mở file.
+        let has_track = s.info.is_some() || s.opening || s.resume.is_some();
         let has_items = !s.queue.items.is_empty();
         let can_play = (has_track || has_items) && view.device_missing.is_none();
         ui.horizontal_wrapped(|ui| {
@@ -409,10 +411,10 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         ui.add_space(6.0);
 
         // Thanh seek.
-        let total = s.info.as_ref().and_then(|i| i.total_frames);
-        let dur = s.duration_secs().unwrap_or(0.0);
+        let spot = s.spot().unwrap_or(Spot::START);
+        let dur = spot.total_secs().unwrap_or(0.0);
         let now = Instant::now();
-        let mut v = state.seek.shown(fraction_of(s.position_frames, total), now);
+        let mut v = state.seek.shown(fraction_of(spot.frame, spot.total), now);
         ui.horizontal(|ui| {
             ui.spacing_mut().slider_width = (ui.available_width() - 130.0).max(100.0);
             let resp = ui.add_enabled(
@@ -429,7 +431,7 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
             let shown_secs = if state.seek.is_dragging() {
                 v * dur
             } else {
-                s.position_secs()
+                spot.secs()
             };
             ui.label(format!("{} / {}", format_time(shown_secs), format_time(dur)));
         });
@@ -635,9 +637,21 @@ mod tests {
             selected_id: None,
             profile: DeviceProfile::default(),
             scanning: None,
-            scan_notice: None,
+            notice: None,
+            not_saving: None,
             dialog_open: false,
         }
+    }
+
+    /// Mọi dòng chữ trên màn hình chính, kèm chỗ của nó.
+    fn texts(out: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        let text = |s: &egui::epaint::ClippedShape| match &s.shape {
+            egui::Shape::Text(t) => {
+                Some((t.galley.text().to_string(), t.pos + t.galley.size() / 2.0))
+            }
+            _ => None,
+        };
+        out.shapes.iter().filter_map(text).collect()
     }
 
     #[test]
@@ -813,6 +827,95 @@ mod tests {
                 .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == notice));
             assert!(seen, "{tab:?}");
         }
+    }
+
+    /// Cửa sổ thứ hai không lưu cài đặt và phiên: người dùng phải biết dù đang xem thẻ nào.
+    #[test]
+    fn not_saving_is_shown_on_every_tab() {
+        let ctx = egui::Context::default();
+        let status = PlayerStatus::default();
+        for tab in [Tab::Playing, Tab::Library] {
+            let mut state = UiState::new(0.3);
+            state.tab = tab;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let view = UiView {
+                    notice: Some("phiên trước bị hỏng"),
+                    not_saving: Some("cửa sổ khác đang mở"),
+                    ..view_of(&status)
+                };
+                assert_eq!(draw_main(ui, &mut state, &view), []);
+            });
+            out.textures_delta.clear();
+            let seen = texts(&out);
+            for want in ["phiên trước bị hỏng", "cửa sổ khác đang mở"] {
+                assert!(seen.iter().any(|(t, _)| t == want), "{tab:?}: {want}");
+            }
+        }
+    }
+
+    /// Vừa mở lại app, chưa mở file nào: thấy tên bài và chỗ đang nghe dở, bấm Phát được, tua
+    /// được.
+    #[test]
+    fn a_track_of_the_last_session_shows_where_it_will_continue() {
+        let ctx = egui::Context::default();
+        let status = PlayerStatus {
+            path: Some("D:/Nhạc/Diễm xưa.dsf".into()),
+            state: PlayState::Paused,
+            resume: Some(Spot {
+                frame: 83 * 88_200,
+                rate: 88_200,
+                total: Some(296 * 88_200),
+            }),
+            ..Default::default()
+        };
+        let mut state = UiState::new(0.3);
+        let mut frame = |events| {
+            let size = egui::vec2(900.0, 600.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(input, |ui| {
+                actions.extend(draw_main(ui, &mut state, &view_of(&status)));
+            });
+            out.textures_delta.clear();
+            (actions, texts(&out))
+        };
+        frame(vec![]);
+        let seen = frame(vec![]).1;
+        let find = |want: &str| {
+            let found = seen.iter().find(|(t, _)| t == want);
+            found
+                .unwrap_or_else(|| panic!("thiếu {want:?}: {seen:?}"))
+                .1
+        };
+        find("Diễm xưa.dsf");
+        let time = find("1:23 / 4:56");
+        let mut click = |pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            let mut actions = frame(vec![button(true)]).0;
+            actions.extend(frame(vec![button(false)]).0);
+            actions
+        };
+        assert_eq!(
+            click(find("Phát")),
+            [UiAction::Player(Command::TogglePause)]
+        );
+        assert_eq!(click(find("Trước")), [UiAction::Player(Command::Previous)]);
+        // Thanh thời gian nằm ngay bên trái dòng giờ.
+        let actions = click(egui::pos2(300.0, time.y));
+        assert!(
+            matches!(actions[..], [UiAction::Player(Command::Seek(secs))] if secs > 0.0),
+            "{actions:?}"
+        );
     }
 
     #[test]

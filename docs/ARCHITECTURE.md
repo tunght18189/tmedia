@@ -1,6 +1,6 @@
 # Kiến trúc TMedia
 
-Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5), chuyển từ `CLAUDE.md` sang. Quy tắc bắt buộc về âm thanh, an toàn âm lượng, push và phát hành nằm ở [CLAUDE.md](../CLAUDE.md); chỗ nào khác nhau thì theo CLAUDE.md. Đọc mục liên quan trước khi sửa mã phần đó.
+Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5, lát 1 của giai đoạn 6), chuyển từ `CLAUDE.md` sang. Quy tắc bắt buộc về âm thanh, an toàn âm lượng, push và phát hành nằm ở [CLAUDE.md](../CLAUDE.md); chỗ nào khác nhau thì theo CLAUDE.md. Đọc mục liên quan trước khi sửa mã phần đó.
 
 ## Bản đồ mã nguồn
 - `src/engine/decode/`: `symphonia_source.rs`, `dsf.rs`, `dff.rs`, `dsd_io.rs` (phần chung); trả về chung trait `Source` (1 frame = 1 mẫu mỗi kênh; DSD: 1 bit mỗi kênh). `open()` luôn trả PCM. File cắt cụt là hết bài; lỗi đọc thật là `DecodeError::Io`
@@ -15,16 +15,27 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5), chu
 - `examples/decode_check.rs` (giải mã thử file), `examples/output_check.rs` (liệt kê thiết bị, phát sin thử kênh/pause/flush/drained, thêm `exclusive`), `examples/device_probe.rs` (hỏi định dạng Exclusive, không phát tiếng), `examples/dop_check.rs` (nghe thử DoP: sin nhỏ, chờ gõ xác nhận, rồi file thật)
 - `src/engine/gapless_files.rs` và `examples/gapless_gen.rs`: tạo cặp file sin -30 dBFS cắt đôi (WAV, DSF lẻ bit) để thử nối bài; không phát tiếng, không ghi đè. `examples/gapless_check.rs`: phát các cặp đó (Shared, hoặc thêm `dop`), có hỏi xác nhận trước khi phát
 - `build.rs` + winresource (chỉ build-dependency): nhúng `assets/tmedia.ico` và thông tin file vào exe. `assets/tmedia-256.png`: icon cửa sổ
-- `src/app.rs` (vòng đời cửa sổ), `src/paths.rs` (portable/APPDATA/TEMP), `src/crash.rs`, `src/settings.rs`
+- `src/app.rs` (vòng đời cửa sổ), `src/session.rs` (lưu và đọc phiên), `src/store.rs` (ghi file nguyên vẹn, khoá cửa sổ), `src/paths.rs` (portable/APPDATA/TEMP), `src/crash.rs`, `src/settings.rs`
 
 ## Hàng đợi
 - Hàng đợi: bài cùng `FormatKey` (tần số, số kênh, tốc độ DSD nếu muốn DoP) giữ nguyên output, chỉ flush; output đã chết thì không dùng lại mà tạm dừng như mất thiết bị. `push()` kiểm tra loại nguồn khớp `wire` trước khi đẩy. File lỗi: mỗi vòng lặp thử một file, theo hướng đang đi, tối đa một vòng hàng đợi. Xoá bài đang phát thì phát nốt; Kế/Trước giữ trạng thái; kéo thả là thêm vào cuối. Nhấp đúp/Enter/mở/thêm chỉ tự phát khi `TMediaApp::autoplay()` cho phép (thiết bị đã lưu đang cắm, không ở hộp "Thử DoP").
-- `Command::Open { start }`: có `start` thì phát đúng bài đó kể cả khi đang trộn; `None` thì như mở thường. `Queue` nhớ MỘT danh sách vừa bị thay (chỉ trong bộ nhớ) cho `Command::RestoreQueue`; thêm, xoá, đổi chỗ, xoá hết thì bỏ bản cũ. Khôi phục không ngắt bài đang nghe (phát nốt rồi phát lại từ đầu bài từng bị ngắt), không đụng output, `gain()` hay `awaiting_play`; bài kế đã vào ring được gỡ bằng `stop_at`.
+- `Command::Open { start }`: có `start` thì phát đúng bài đó kể cả khi đang trộn; `None` thì như mở thường. `Queue` nhớ MỘT danh sách vừa bị thay (được lưu cùng phiên) cho `Command::RestoreQueue`; thêm, xoá, đổi chỗ, xoá hết thì bỏ bản cũ. Khôi phục không ngắt bài đang nghe (phát nốt rồi phát lại từ đầu bài từng bị ngắt), không đụng output, `gain()` hay `awaiting_play`; bài kế đã vào ring được gỡ bằng `stop_at`.
 - Mở file luôn ở luồng phụ (`preload::Job`), kể cả lúc đổi PCM/DoP trước khi mở output (`Worker::switching`). Worker chờ tại chỗ tối đa `OPEN_GRACE` (30 ms) cho ổ nhanh; quá thì vào `opening`: ngắt tiếng bài cũ, giữ output ở trạng thái tạm dừng (DoP vẫn phát 0x69 kèm marker, không tính underrun), `PlayerStatus::opening` = true. Dừng thì bỏ lần mở; Phát/Tạm dừng chỉ đổi trạng thái sẽ vào khi mở xong; bài bị xoá khỏi hàng đợi thì sang bài sau. Bài kế đang mở sẵn mà tới lượt thì chờ tiếp lần đó. `Job` bị bỏ thì kết quả tới muộn bị vứt. Đọc và seek trong bài vẫn ở luồng decode.
 - Phiên trước (`Command::RestoreSession`, app gửi một lần lúc khởi động, trước mọi lệnh mở bài): worker chỉ đặt hàng đợi và `resume` (bài hiện tại, chỗ đang nghe, trạng thái Tạm dừng). Không mở file, không mở output, không hỏi đĩa; `PlayerCore` vẫn `Stopped`, `awaiting_play` theo luật cũ. Bấm Phát mới mở file ở luồng phụ; `start_at` đặt `latched` và `need_resync` TRƯỚC `Event::Opened`, nên nguồn được tua trước khi output mở và mẫu đầu tiên ra thiết bị đã đúng chỗ.
 - Còn `resume` thì mọi thao tác không phải Phát đều không mở file: Kế/Trước chỉ chọn bài (từ đầu bài, giữ Tạm dừng), tua chỉ đổi số, Dừng thì về đầu bài. Bài đang chờ bị xoá thì bài đứng sau nó chờ thay (`follow_resume`, chạy sau MỌI lệnh); không còn bài nào phía sau thì Phát bắt đầu lại từ đầu danh sách. Nhấp đúp và mở danh sách khác thì bỏ `resume`, phát từ đầu bài.
 - Mở hỏng khi còn `resume` thì đứng yên, không sang bài kế: ổ mạng chưa nối mà cứ nhảy bài thì cả danh sách lần lượt lỗi và mất chỗ đang nghe. `resume` chỉ bị bỏ khi file đã mở được.
 - `Spot` là vị trí đếm bằng frame kèm tần số, không phải giây. Lưu khi phát DoP mà mở lại phát PCM (hay ngược lại) thì đổi theo tần số, lệch không quá một frame của bản PCM. File nay ngắn hơn chỗ đã lưu thì phát từ đầu. `PlayerStatus::spot()` dùng được cả khi bài chưa mở; `restored` = false thì hàng đợi trống chưa có nghĩa gì.
+
+## Lưu phiên và cài đặt
+- Hai file trong thư mục dữ liệu. `session.json`: danh sách, thứ tự trộn, lặp, danh sách trước, bài và chỗ đang nghe; 10.000 bài khoảng 0,9 MB (đường dẫn dài chừng 60 ký tự) nên chỉ ghi khi danh sách đổi. `session-pos.json`: chỉ bài và chỗ đang nghe, dưới 100 byte, ghi khi đang phát. Mỗi lần ghi `session.json` thì số `list` tăng; file vị trí mang số khác là của danh sách khác, bỏ qua. Đo bản release với 10.000 bài và danh sách trước cũng 10.000 bài: đọc lúc mở app 15 đến 19 ms, ghi cả phiên khoảng 20 ms, ghi vị trí 4 ms.
+- Luồng `tmedia-session` (`session::Saver`) mỗi giây chép `PlayerStatus` một lần. Không làm trong `ui()`: eframe không gọi `ui()` khi cửa sổ thu nhỏ. `Keeper` (thuần) quyết định ghi gì, lúc nào: danh sách đổi thì ghi sau 2 giây (cả loạt sửa một lần ghi); đang phát đều thì ghi vị trí mỗi 10 giây; tua, đổi bài, tạm dừng thì ghi ở nhịp kế; không đổi thì không ghi. Ghi lỗi thì báo và 10 giây sau thử lại. Đóng app: ghi lần cuối, chờ tối đa 2 giây.
+- `Keeper` bắt đầu bằng nội dung vừa đọc, coi như đã ghi, nên mở rồi đóng app thì file còn nguyên từng byte. Trước khi `PlayerStatus::restored` thì không ghi gì. Vị trí chỉ được lưu khi hàng đợi có bài hiện tại: bài đang phát mà đã bị xoá khỏi danh sách thì vị trí của nó không thuộc về bài nào. Thứ tự các vòng trộn đã qua không được lưu.
+- File hỏng: đổi tên thành `session.json.bak`, báo nhẹ, bắt đầu phiên mới. File do bản TMedia mới hơn ghi, hoặc có đó mà không đọc được: không đụng tới, lần chạy này không lưu phiên. Đổi định dạng thì tăng `VERSION` và giữ test đọc file của bản cũ.
+- `store::write_atomic` là đường ghi duy nhất cho file JSON của app: file tạm cạnh đó, `sync_all`, đổi tên; bị chương trình khác giữ thì thử lại trong 0,1 giây. `SavedPath` lưu đường dẫn không phải Unicode bằng mã UTF-16.
+- Cửa sổ thứ hai: `store::claim` khoá `tmedia.lock` (app sập thì Windows tự nhả). Không giành được khoá thì `Startup` không có đường dẫn `settings.json` và không có phiên, nên không ghi được hai thứ đó; dòng báo `not_saving` hiện ở mọi thẻ. Thư viện vẫn dùng chung như trước, SQLite tự khoá. Chờ khoá tối đa 0,5 giây, vì cửa sổ cũ có thể đang đóng dở. `TMediaApp::close` ghi cài đặt, ghi phiên rồi nhả khoá TRƯỚC khi chờ player dừng.
+- `settings.json` được ghi lúc đổi cài đặt, lúc đóng app (`on_exit`, chạy cả khi đang thu nhỏ) và 2 giây sau khi thanh âm lượng đứng yên (`logic()`, cũng chạy khi thu nhỏ), để app bị tắt ngang thì lần sau không quay về mức to hơn. Không đọc được file (khác với chưa có, khác với JSON hỏng) thì chạy bằng mặc định và không ghi đè: trong đó có mức DoP đã xác nhận.
+- App gửi `RestoreSession` khi đã có danh sách thiết bị, trước mọi lần quét đang chờ. File trên dòng lệnh vì vậy thay danh sách cũ và để lại nút khôi phục; nó luôn phát từ file đầu tiên, kể cả khi đang trộn. "Thử DoP" khi bài của phiên trước chưa phát thì không gửi `Stop` (`device_free`), vì lệnh đó làm mất chỗ nghe dở.
+- Giới hạn: Windows tắt máy không báo cho app (winit 0.30), và mất điện, thì mất tối đa khoảng 10 giây vị trí.
 
 ## Nối bài (gapless)
 - Nối bài: `source`/`path` của Worker là bài ĐANG NGHE, các bài sau nằm trong `timeline`; `settle()` đọc `frames_played` đúng một lần rồi mới suy ra bài, hàng đợi và vị trí. Eof đã gửi thì không gỡ nếu chưa flush, nên chỉ gửi khi không còn gì để nối và ring còn dưới 200 ms.
@@ -91,17 +102,18 @@ Lát 4, ảnh bìa (giới hạn trong kế hoạch: nguồn tối đa 20 MB và
 Nhánh `feat/playlist`, 3 lát; xong mỗi lát thì push nhánh, dừng cho người dùng thử tay. Không push main, không merge. Ô đánh dấu là đã làm.
 
 Lát 1, nhớ phiên. Chia commit: test chờ lỏng; hàng đợi và player; lưu phiên và app:
-- [ ] **1.** Mở lại app: hiện đúng danh sách, bài, vị trí, trộn, lặp, nhưng TẠM DỪNG chờ bấm Phát. Không bao giờ tự phát. Giữ nguyên `awaiting_play`, `gain()` và mọi quy tắc an toàn âm lượng.
-- [ ] **2.** Khi khôi phục không mở file nhạc nào (bài trên đám mây sẽ bị tải về, NAS chưa nối sẽ bị treo). Chỉ mở khi bấm Phát, rồi tới đúng vị trí. File không còn thì báo nhẹ và giữ danh sách.
-- [ ] **3.** Lưu định kỳ và khi đóng app, để app bị tắt đột ngột vẫn còn phiên gần nhất. Ghi file tạm rồi đổi tên, không ghi ở luồng phát, không ghi liên tục khi không có gì đổi.
-- [ ] **4.** Mở app bằng một file nhạc thì phát file đó; danh sách của phiên cũ lấy lại được bằng nút "Khôi phục danh sách trước". Danh sách trước cũng được nhớ qua lần mở app sau. Khôi phục bằng nút thì bài từng bị ngắt phát lại từ đầu bài.
-- [ ] **5.** Bấm Phát mà bài cũ không mở được: đứng yên ở bài và vị trí đó, báo nhẹ; Phát để thử lại, Kế để bỏ qua.
-- [ ] **6.** Đang chờ bấm Phát mà xoá đúng bài đang chờ: bỏ vị trí, bài tới là bài đứng sau nó, phát từ đầu, vẫn tạm dừng. Dời bài, thêm bài, đổi trộn/lặp, đổi thiết bị hay bật DoP thì giữ nguyên bài và vị trí. Có test từng trường hợp.
-- [ ] **7.** Đóng app khi chưa bấm Phát lần nào: phiên lưu lại y như lúc mở, không mất vị trí. Mở rồi đóng nhiều lần liên tiếp cũng vậy.
-- [ ] **8.** Đặt đúng vị trí ngay ở mẫu đầu tiên: có test cho PCM, DoP và DSD sang PCM.
-- [ ] **9.** Hai cửa sổ TMedia: cửa sổ thứ hai phát bình thường, không đọc/ghi phiên, không ghi `settings.json` (file này nay được ghi thường xuyên hơn, có thể đè mất cấu hình DoP đã xác nhận), playlist chỉ xem, phát và xuất. Báo một dòng cho người dùng biết. Chuyển file sang cửa sổ đang mở: để giai đoạn 8.
+- [x] **1.** Mở lại app: hiện đúng danh sách, bài, vị trí, trộn, lặp, nhưng TẠM DỪNG chờ bấm Phát. Không bao giờ tự phát. Giữ nguyên `awaiting_play`, `gain()` và mọi quy tắc an toàn âm lượng.
+- [x] **2.** Khi khôi phục không mở file nhạc nào (bài trên đám mây sẽ bị tải về, NAS chưa nối sẽ bị treo). Chỉ mở khi bấm Phát, rồi tới đúng vị trí. File không còn thì báo nhẹ và giữ danh sách.
+- [x] **3.** Lưu định kỳ và khi đóng app, để app bị tắt đột ngột vẫn còn phiên gần nhất. Ghi file tạm rồi đổi tên, không ghi ở luồng phát, không ghi liên tục khi không có gì đổi.
+- [x] **4.** Mở app bằng một file nhạc thì phát file đó; danh sách của phiên cũ lấy lại được bằng nút "Khôi phục danh sách trước". Danh sách trước cũng được nhớ qua lần mở app sau. Khôi phục bằng nút thì bài từng bị ngắt phát lại từ đầu bài.
+- [x] **5.** Bấm Phát mà bài cũ không mở được: đứng yên ở bài và vị trí đó, báo nhẹ; Phát để thử lại, Kế để bỏ qua.
+- [x] **6.** Đang chờ bấm Phát mà xoá đúng bài đang chờ: bỏ vị trí, bài tới là bài đứng sau nó, phát từ đầu, vẫn tạm dừng. Dời bài, thêm bài, đổi trộn/lặp, đổi thiết bị hay bật DoP thì giữ nguyên bài và vị trí. Có test từng trường hợp.
+- [x] **7.** Đóng app khi chưa bấm Phát lần nào: phiên lưu lại y như lúc mở, không mất vị trí. Mở rồi đóng nhiều lần liên tiếp cũng vậy.
+- [x] **8.** Đặt đúng vị trí ngay ở mẫu đầu tiên: có test cho PCM, DoP và DSD sang PCM.
+- [x] **9.** Hai cửa sổ TMedia: cửa sổ thứ hai phát bình thường, không đọc/ghi phiên, không ghi `settings.json` (file này nay được ghi thường xuyên hơn, có thể đè mất cấu hình DoP đã xác nhận). Báo một dòng cho người dùng biết. Chuyển file sang cửa sổ đang mở: để giai đoạn 8.
 
 Lát 2, playlist:
+- [ ] **9b.** Cửa sổ thứ hai: playlist chỉ xem, phát và xuất.
 - [ ] **10.** Lưu tách khỏi `library.db`: dữ liệu thư viện hỏng, gỡ thư mục hay gỡ bài không được làm mất playlist hoặc bài trong playlist.
 - [ ] **11.** Sao lưu trước lần ghi đè đầu tiên của mỗi lần chạy app, giữ 3 bản mỗi playlist. Playlist đã xoá: `playlists/backup/` giữ 20 bản gần nhất, cũ hơn thì dọn. Chỉ xoá file do TMedia đặt tên, nằm ngay trong thư mục đó.
 - [ ] **12.** Tạo, đổi tên, nhân bản, xoá (hỏi lại, hoàn tác được trong phiên). Thêm bài hoặc album từ thư viện và từ danh sách đang phát; "Lưu danh sách đang phát thành playlist". Xoá bài, kéo đổi thứ tự.
@@ -117,6 +129,7 @@ Lát 3, M3U:
 ## Tình trạng thử
 - Đã nghe thử đạt trên HiBy FC4: PCM 44,1/48/96 kHz; DSF DSD128 thật, cả sang PCM lẫn DoP (352800 Hz, 24 bit 3 byte, đèn DAC báo DSD, underrun 0, trễ 0); nối bài PCM, DoP và DSD sang PCM. Bộ cài v0.1.0 đã cài và gỡ thử.
 - Thư viện: người dùng đã thử tay đạt cả 4 lát.
+- Nhớ phiên: đã chạy bản release ở chế độ Shared với file im lặng, âm lượng 0: tắt ngang khi thu nhỏ, mở rồi đóng nhiều lần, bấm Phát tới đúng chỗ, mất file rồi có lại, mở bằng một file, hai cửa sổ, lưu âm lượng khi thu nhỏ. Người dùng CHƯA thử tay. CHƯA thử: nghe thật sau khi mở lại app (PCM, DoP, DSD sang PCM; mới có test đọc mẫu ra output giả), bài trên đám mây, NAS thật chưa nối, Windows tắt máy khi đang phát.
 - DSD64, kể cả qua DoP: mới thử bằng file sin tự tạo (`examples/gapless_gen.rs`), CHƯA thử bằng nhạc thật.
 - .dff: CHƯA thử bằng file thật, kể cả thẻ và ảnh nhúng; test chỉ dùng file tự tạo.
 - Thư viện, CHƯA thử: thư mục trên NAS (nhận loại ổ, tốc độ quét, NAS treo, underrun khi vừa quét vừa phát từ NAS); rút ổ khi đang quét (test chỉ giả lập gốc biến mất và lỗi đọc).

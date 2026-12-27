@@ -13,6 +13,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use crate::session;
+
 pub const APP_NAME: &str = "TMedia";
 pub const PORTABLE_DIR: &str = "TMedia-data";
 
@@ -36,6 +38,18 @@ impl AppPaths {
 
     pub fn library_file(&self) -> PathBuf {
         self.data_dir.join("library.db")
+    }
+
+    pub fn session_files(&self) -> session::Files {
+        session::Files {
+            session: self.data_dir.join("session.json"),
+            place: self.data_dir.join("session-pos.json"),
+        }
+    }
+
+    /// Cửa sổ nào khoá được file này thì được ghi cài đặt và phiên.
+    pub fn lock_file(&self) -> PathBuf {
+        self.data_dir.join("tmedia.lock")
     }
 }
 

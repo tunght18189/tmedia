@@ -12,11 +12,16 @@ use eframe::egui;
 
 use crate::engine::dop_test::play_tone;
 use crate::engine::output::{self, DeviceInfo};
-use crate::engine::player::{Backends, Command, OutputConfig, PlayState, Player, PlayerError};
+use crate::engine::player::{
+    Backends, Command, OutputConfig, PlayState, Player, PlayerError, PlayerStatus, Session,
+};
 use crate::library::covers;
 use crate::library::scan::{AUDIO_EXTS, Found, Origin, Scan};
 use crate::library::worker::{Access, LibraryCmd, LibraryHandle, LibraryState};
+use crate::paths::AppPaths;
+use crate::session;
 use crate::settings::{DeviceProfile, LibraryFolder, Settings};
+use crate::store::{self, Claim};
 use crate::ui::about::{self, About};
 use crate::ui::devices::{DeviceLoader, DeviceSel, resolve};
 use crate::ui::dop_dialog::{self, DopDialogAction, DopTest};
@@ -34,6 +39,65 @@ const TONE_SECS: f64 = 4.0;
 
 /// Chờ chừng này sau khung hình đầu tiên rồi mới tự quét thư viện.
 const STARTUP_SCAN_DELAY: Duration = Duration::from_secs(2);
+
+/// Thanh âm lượng đứng yên chừng này thì lưu.
+const VOLUME_DELAY: Duration = Duration::from_secs(2);
+
+/// Đóng app rồi mở lại ngay: chờ cửa sổ cũ nhường quyền ghi không quá chừng này.
+const CLOSING_WINDOW: Duration = Duration::from_millis(500);
+
+const SECOND_WINDOW: &str =
+    "TMedia đang mở ở cửa sổ khác: cửa sổ này không lưu cài đặt và danh sách phát.";
+
+/// Những gì đọc từ đĩa trước khi mở cửa sổ.
+pub struct Startup {
+    /// `None`: một cửa sổ TMedia khác đang giữ quyền ghi.
+    claim: Option<Claim>,
+    settings: Settings,
+    /// `None`: lần chạy này không được ghi cài đặt.
+    settings_path: Option<PathBuf>,
+    /// Vì sao không được ghi.
+    not_saving: Option<String>,
+    session: session::Loaded,
+    session_files: session::Files,
+    library_path: PathBuf,
+    /// File trên dòng lệnh.
+    files: Vec<PathBuf>,
+}
+
+impl Startup {
+    pub fn read(paths: &AppPaths, files: Vec<PathBuf>) -> Self {
+        let claim = store::claim(&paths.lock_file(), CLOSING_WINDOW);
+        let session_files = paths.session_files();
+        let session = match claim {
+            Some(_) => session::load(&session_files),
+            None => session::Loaded::default(),
+        };
+        let path = paths.settings_file();
+        let (settings, error) = match Settings::load(&path) {
+            Ok(s) => (s, None),
+            Err(e) => (Settings::default(), Some(e)),
+        };
+        let not_saving = match (&claim, error) {
+            (None, _) => Some(SECOND_WINDOW.to_string()),
+            (Some(_), Some(e)) => Some(format!(
+                "Không đọc được cài đặt ({e}): đang dùng cài đặt mặc định và không lưu, để không \
+                 ghi đè file cũ."
+            )),
+            (Some(_), None) => None,
+        };
+        Self {
+            claim,
+            settings,
+            settings_path: not_saving.is_none().then_some(path),
+            not_saving,
+            session,
+            session_files,
+            library_path: paths.library_file(),
+            files,
+        }
+    }
+}
 
 /// Hẹn giờ cho lần tự quét khi mở app: chỉ một lần, sau khi cửa sổ đã hiện và không tranh ổ đĩa
 /// với việc mở bài đầu tiên.
@@ -84,6 +148,15 @@ impl Drop for ToneJob {
     }
 }
 
+/// Đưa các bài quét được vào đâu.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dest {
+    /// Thay danh sách đang phát; `start` như ở [`Command::Open`].
+    Replace { start: Option<usize> },
+    /// Thêm vào cuối.
+    Append,
+}
+
 /// Dùng những gì chọn được vào việc gì.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PickFor {
@@ -101,8 +174,16 @@ struct Picker {
 }
 
 pub struct TMediaApp {
+    claim: Option<Claim>,
     settings: Settings,
-    settings_path: PathBuf,
+    /// `None`: không được ghi cài đặt.
+    settings_path: Option<PathBuf>,
+    not_saving: Option<String>,
+    /// Lần chỉnh âm lượng gần nhất, nếu chưa lưu.
+    volume_moved: Option<Instant>,
+    /// Phiên trước, chờ gửi player khi đã có danh sách thiết bị.
+    session: Option<Session>,
+    saver: Option<session::Saver>,
     player: Player,
     ui: UiState,
     loader: DeviceLoader,
@@ -113,9 +194,10 @@ pub struct TMediaApp {
     /// Chưa có danh sách thiết bị lần đầu thì chưa gửi bài nào cho player.
     devices_ready: bool,
     dialog: Option<Picker>,
-    /// Các lần quét đang chạy, kèm "thêm vào cuối" hay không; gửi player theo đúng thứ tự.
-    scans: VecDeque<(bool, Scan)>,
-    scan_notice: Option<String>,
+    /// Các lần quét đang chạy; gửi player theo đúng thứ tự.
+    scans: VecDeque<(Dest, Scan)>,
+    /// Báo nhẹ, hiện tới lần mở bài kế tiếp.
+    notice: Option<String>,
     was_device_lost: bool,
     /// Thiết bị và cấu hình đã gửi player lần gần nhất.
     sent: (Option<String>, OutputConfig),
@@ -130,22 +212,28 @@ pub struct TMediaApp {
 }
 
 impl TMediaApp {
-    fn new(
-        settings: Settings,
-        settings_path: PathBuf,
-        library_path: PathBuf,
-        initial_files: Vec<PathBuf>,
-    ) -> Self {
+    fn new(startup: Startup, backends: Backends) -> Self {
+        let Startup {
+            claim,
+            settings,
+            settings_path,
+            not_saving,
+            session,
+            session_files,
+            library_path,
+            files,
+        } = startup;
         let device_id = settings.output_device_id.clone();
         let config = device_id
             .as_deref()
             .map_or(OutputConfig::default(), |id| settings.profile(id).config());
         let player = Player::new(
-            Backends::real(),
+            backends,
             slider_to_gain(settings.volume),
             device_id.clone(),
             config,
         );
+        let saver = session::Saver::spawn(session_files, &session, player.status_reader());
         let mut loader = DeviceLoader::default();
         loader.refresh();
         let covers_dir = covers::dir_beside(&library_path);
@@ -157,6 +245,11 @@ impl TMediaApp {
         let mut ui = UiState::new(settings.volume);
         ui.library = LibraryView::new(covers_dir, settings.library_as_list);
         let mut app = Self {
+            claim,
+            not_saving,
+            volume_moved: None,
+            session: Some(session.session),
+            saver,
             library,
             library_seen: 0,
             startup_scan: StartupScan::default(),
@@ -171,21 +264,45 @@ impl TMediaApp {
             devices_ready: false,
             dialog: None,
             scans: VecDeque::new(),
-            scan_notice: None,
+            notice: None,
             was_device_lost: false,
             sent: (device_id, config),
             dop_test: None,
             about: None,
             tone: None,
         };
-        if !initial_files.is_empty() {
-            app.scan(initial_files, false, Origin::CommandLine);
+        if !files.is_empty() {
+            // Kể cả khi đang trộn bài: người dùng vừa chỉ đích danh file này.
+            let dest = Dest::Replace { start: Some(0) };
+            app.scan(files, dest, Origin::CommandLine);
         }
+        app.notice = app.notice.or(session.notice);
         app
     }
 
     fn save_settings(&self) {
-        let _ = self.settings.save(&self.settings_path);
+        if let Some(path) = &self.settings_path {
+            let _ = self.settings.save(path);
+        }
+    }
+
+    /// Lưu âm lượng khi thanh trượt đã đứng yên, để app bị tắt ngang thì lần sau không quay về
+    /// mức to hơn. Trả thời gian còn phải chờ.
+    fn save_volume(&mut self, now: Instant) -> Option<Duration> {
+        let wait = VOLUME_DELAY.saturating_sub(now.duration_since(self.volume_moved?));
+        if wait.is_zero() {
+            self.volume_moved = None;
+            self.save_settings();
+        }
+        (!wait.is_zero()).then_some(wait)
+    }
+
+    /// Ghi nốt cài đặt và phiên, rồi nhường quyền ghi cho cửa sổ mở sau.
+    fn close(&mut self) {
+        self.save_settings();
+        self.saver = None;
+        self.settings_path = None;
+        self.claim = None;
     }
 
     fn profile(&self) -> DeviceProfile {
@@ -222,11 +339,11 @@ impl TMediaApp {
         self.sync_output();
     }
 
-    fn dop_dialog(&mut self, ctx: &egui::Context, player_idle: bool) {
+    fn dop_dialog(&mut self, ctx: &egui::Context, device_free: bool) {
         let Some(test) = &mut self.dop_test else {
             return;
         };
-        if player_idle && test.released() {
+        if device_free && test.released() {
             match ToneJob::spawn(test.device.id.clone(), test.dsd_rate()) {
                 Ok(job) => self.tone = Some(job),
                 Err(e) => test.finished(Err(e)),
@@ -250,7 +367,9 @@ impl TMediaApp {
             None => {}
             Some(DopDialogAction::Start) => {
                 test.start();
-                self.player.send(Command::Stop);
+                if !device_free {
+                    self.player.send(Command::Stop);
+                }
             }
             Some(DopDialogAction::CancelTone) => {
                 test.cancel();
@@ -281,40 +400,39 @@ impl TMediaApp {
     }
 
     /// Mọi đường mở file từ đĩa đều qua đây. Mở mới (không phải thêm) thì bỏ các lần quét cũ.
-    fn scan(&mut self, inputs: Vec<PathBuf>, add: bool, origin: Origin) {
-        self.scan_notice = None;
-        if !add {
+    fn scan(&mut self, inputs: Vec<PathBuf>, dest: Dest, origin: Origin) {
+        self.notice = None;
+        if dest != Dest::Append {
             self.scans.clear();
         }
         match Scan::spawn(inputs, origin) {
-            Ok(s) => self.scans.push_back((add, s)),
-            Err(e) => self.scan_notice = Some(format!("Không quét được: {e}")),
+            Ok(s) => self.scans.push_back((dest, s)),
+            Err(e) => self.notice = Some(format!("Không quét được: {e}")),
         }
     }
 
     /// Gửi player các lần quét đã xong, theo thứ tự người dùng yêu cầu.
     fn poll_scans(&mut self) {
         while self.devices_ready
-            && let Some((add, scan)) = self.scans.front()
+            && let Some((dest, scan)) = self.scans.front()
             && let Some(found) = scan.poll()
         {
-            let add = *add;
+            let dest = *dest;
             self.scans.pop_front();
             if let Some(n) = scan_notice(&found) {
-                self.scan_notice = Some(n);
+                self.notice = Some(n);
             }
             if found.files.is_empty() {
                 continue;
             }
             let (paths, autoplay) = (found.files, self.autoplay());
-            self.player.send(if add {
-                Command::Enqueue { paths, autoplay }
-            } else {
-                Command::Open {
+            self.player.send(match dest {
+                Dest::Append => Command::Enqueue { paths, autoplay },
+                Dest::Replace { start } => Command::Open {
                     paths,
-                    start: None,
+                    start,
                     autoplay,
-                }
+                },
             });
         }
     }
@@ -408,6 +526,11 @@ impl TMediaApp {
             Err(e) => self.device_list_error = Some(e),
         }
         self.devices_ready = true;
+        // Tới player trước mọi bài sắp mở: file trên dòng lệnh thay danh sách cũ, và danh sách đó
+        // còn lấy lại được.
+        if let Some(s) = self.session.take() {
+            self.player.send(Command::RestoreSession(Box::new(s)));
+        }
     }
 
     fn handle(&mut self, action: UiAction) {
@@ -423,7 +546,7 @@ impl TMediaApp {
                 if self.library_can_play() {
                     // Lần mở thư mục đang chờ không được ghi đè lựa chọn mới hơn này.
                     self.scans.clear();
-                    self.scan_notice = None;
+                    self.notice = None;
                     let autoplay = self.autoplay();
                     self.player.send(Command::Open {
                         paths,
@@ -435,7 +558,7 @@ impl TMediaApp {
             UiAction::AddFromLibrary(paths) => {
                 if self.library_can_play() {
                     // Đi cùng đường với các lần thêm khác để giữ đúng thứ tự người dùng bấm.
-                    self.scan(paths, true, Origin::CommandLine);
+                    self.scan(paths, Dest::Append, Origin::CommandLine);
                 }
             }
             UiAction::LibraryAsList(on) => {
@@ -470,23 +593,18 @@ impl TMediaApp {
             }
             UiAction::Volume(v) => {
                 self.settings.volume = v;
+                self.volume_moved = Some(Instant::now());
                 self.player.send(Command::SetVolume(slider_to_gain(v)));
             }
         }
     }
-}
 
-impl eframe::App for TMediaApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let (closing, rect) =
-            ctx.input(|i| (i.viewport().close_requested(), i.viewport().inner_rect));
-        if closing {
-            if let Some(r) = rect {
-                self.settings.window_width = r.width();
-                self.settings.window_height = r.height();
-            }
-            self.save_settings();
+        // Lưu lúc đóng app, mà lúc đó có thể đang thu nhỏ nên không còn hỏi được nữa.
+        if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+            self.settings.window_width = r.width();
+            self.settings.window_height = r.height();
         }
 
         // Space: phát/tạm dừng, trừ khi đang gõ trong ô nhập chữ; bỏ qua lặp khi giữ phím.
@@ -508,7 +626,7 @@ impl eframe::App for TMediaApp {
         });
         // Đang thử DoP thì thiết bị phải để trống cho sin.
         if !dropped.is_empty() && self.dop_test.is_none() {
-            self.scan(dropped, true, Origin::Drop);
+            self.scan(dropped, Dest::Append, Origin::Drop);
         }
 
         // Hộp thoại mở file (chạy ở luồng riêng).
@@ -523,7 +641,11 @@ impl eframe::App for TMediaApp {
                             self.library.send(LibraryCmd::AddRoot(p));
                         }
                     } else if !paths.is_empty() {
-                        self.scan(paths, target == PickFor::Add, Origin::Dialog);
+                        let dest = match target {
+                            PickFor::Add => Dest::Append,
+                            _ => Dest::Replace { start: None },
+                        };
+                        self.scan(paths, dest, Origin::Dialog);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -546,6 +668,7 @@ impl eframe::App for TMediaApp {
         self.poll_scans();
         let library = self.library.state();
         self.sync_library_folders(&library);
+        let save_error = self.saver.as_ref().and_then(|s| s.error());
 
         let view = UiView {
             status: &status,
@@ -557,7 +680,8 @@ impl eframe::App for TMediaApp {
             profile: self.profile(),
             scanning: (!self.scans.is_empty())
                 .then(|| self.scans.iter().map(|(_, s)| s.count()).sum()),
-            scan_notice: self.scan_notice.as_deref(),
+            notice: self.notice.as_deref(),
+            not_saving: self.not_saving.as_deref().or(save_error.as_deref()),
             dialog_open: self.dop_test.is_some() || self.about.is_some(),
             library: &library,
             library_can_play: self.library_can_play(),
@@ -567,8 +691,7 @@ impl eframe::App for TMediaApp {
             self.handle(a);
         }
 
-        let idle = status.state == PlayState::Stopped && status.negotiated.is_none();
-        self.dop_dialog(&ctx, idle);
+        self.dop_dialog(&ctx, device_free(&status));
         if self.about.as_mut().is_some_and(|a| about::draw(&ctx, a)) {
             self.about = None;
         }
@@ -588,6 +711,30 @@ impl eframe::App for TMediaApp {
             || library.covers.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 250 }));
     }
+}
+
+impl eframe::App for TMediaApp {
+    /// Khác với `ui()`, được gọi cả khi cửa sổ thu nhỏ.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(wait) = self.save_volume(Instant::now()) {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+
+    fn on_exit(&mut self) {
+        self.close();
+    }
+}
+
+/// Player không giữ thiết bị và cũng không sắp mở nó. Bài của phiên trước chưa được phát thì không
+/// cần `Stop` để thử DoP: lệnh đó làm mất chỗ đang nghe dở.
+fn device_free(s: &PlayerStatus) -> bool {
+    let resting = s.state == PlayState::Stopped || s.resume.is_some();
+    resting && !s.opening && s.negotiated.is_none()
 }
 
 /// Câu báo sau khi quét; `None` khi không có gì đáng nói.
@@ -637,18 +784,13 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-pub fn run(
-    settings: Settings,
-    settings_path: PathBuf,
-    library_path: PathBuf,
-    initial_files: Vec<PathBuf>,
-) -> anyhow::Result<()> {
+pub fn run(startup: Startup) -> anyhow::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("TMedia")
         // Kích thước đã lưu có thể nhỏ hơn mức tối thiểu của bản này.
         .with_inner_size([
-            settings.window_width.max(MIN_SIZE[0]),
-            settings.window_height.max(MIN_SIZE[1]),
+            startup.settings.window_width.max(MIN_SIZE[0]),
+            startup.settings.window_height.max(MIN_SIZE[1]),
         ])
         .with_min_inner_size(MIN_SIZE)
         .with_drag_and_drop(true);
@@ -665,12 +807,7 @@ pub fn run(
         options,
         Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
-            Ok(Box::new(TMediaApp::new(
-                settings,
-                settings_path,
-                library_path,
-                initial_files,
-            )))
+            Ok(Box::new(TMediaApp::new(startup, Backends::real())))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
@@ -679,6 +816,387 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    use crate::engine::decode::DecodeError;
+    use crate::engine::output::OutputError;
+    use crate::engine::player::Spot;
+
+    /// Chỗ đang nghe dở của phiên trước.
+    const AT: Spot = Spot {
+        frame: 83 * 44_100 + 7,
+        rate: 44_100,
+        total: Some(296 * 44_100),
+    };
+
+    /// Thư mục dữ liệu và thư mục nhạc của riêng một test. Không file nào phát được và không có
+    /// thiết bị nào, nên test không bao giờ ra tiếng.
+    struct Desk {
+        dir: tempfile::TempDir,
+        /// Các file player đã đòi mở.
+        opened: Arc<Mutex<Vec<PathBuf>>>,
+        /// Đang bật thì mở file nào cũng treo.
+        stall: Arc<AtomicBool>,
+    }
+
+    impl Desk {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            fs::create_dir(dir.path().join("data")).expect("mkdir");
+            for name in ["a.flac", "b.flac", "c.flac", "y.flac", "z.flac"] {
+                fs::write(dir.path().join(name), "không phải nhạc").expect("ghi");
+            }
+            Self {
+                dir,
+                opened: Arc::default(),
+                stall: Arc::default(),
+            }
+        }
+
+        fn paths(&self) -> AppPaths {
+            AppPaths {
+                portable: true,
+                fallback: false,
+                exe_dir: self.dir.path().into(),
+                data_dir: self.dir.path().join("data"),
+            }
+        }
+
+        fn music(&self, names: &[&str]) -> Vec<PathBuf> {
+            names.iter().map(|n| self.dir.path().join(n)).collect()
+        }
+
+        /// Phiên trước: ba bài đang trộn, nghe dở `b.flac`.
+        fn save_session(&self) {
+            let files = self.paths().session_files();
+            let session = serde_json::json!({
+                "version": 1, "list": 3, "repeat": "all", "previous": null, "spot": null,
+                "queue": {
+                    "paths": self.music(&["a.flac", "b.flac", "c.flac"]),
+                    "order": [2, 1, 0],
+                    "cursor": {"at": 0},
+                },
+            });
+            let place = serde_json::json!({
+                "list": 3, "cursor": {"at": 1},
+                "spot": {"frame": AT.frame, "rate": AT.rate, "total": AT.total},
+            });
+            fs::write(files.session, session.to_string()).expect("ghi");
+            fs::write(files.place, place.to_string()).expect("ghi");
+        }
+
+        fn save_settings(&self, edit: impl FnOnce(&mut Settings)) {
+            let mut s = Settings::default();
+            edit(&mut s);
+            s.save(&self.paths().settings_file()).expect("ghi");
+        }
+
+        fn settings(&self) -> Settings {
+            Settings::load(&self.paths().settings_file()).expect("đọc")
+        }
+
+        /// Nội dung các file mà app ghi lại.
+        fn saved(&self) -> Vec<(&'static str, Option<Vec<u8>>)> {
+            ["settings.json", "session.json", "session-pos.json"]
+                .map(|n| (n, fs::read(self.paths().data_dir.join(n)).ok()))
+                .into()
+        }
+
+        fn opened(&self) -> Vec<PathBuf> {
+            self.opened.lock().expect("khoá").clone()
+        }
+
+        fn backends(&self) -> Backends {
+            let (opened, stall) = (self.opened.clone(), self.stall.clone());
+            let open = Arc::new(move |p: &Path| {
+                opened.lock().expect("khoá").push(p.to_path_buf());
+                while stall.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(DecodeError::Corrupt("file giả".into()))
+            });
+            Backends {
+                open_source: open.clone(),
+                open_dop_source: open,
+                open_output: Box::new(|_, _, _| Err(OutputError::DeviceLost)),
+            }
+        }
+
+        /// Mở app như `main`, `files` là dòng lệnh. Danh sách thiết bị do test đưa vào.
+        fn launch(&self, files: &[&str]) -> TMediaApp {
+            let startup = Startup::read(&self.paths(), self.music(files));
+            let mut app = TMediaApp::new(startup, self.backends());
+            app.loader = DeviceLoader::default();
+            app
+        }
+    }
+
+    impl Drop for Desk {
+        fn drop(&mut self) {
+            self.stall.store(false, Ordering::SeqCst);
+            // Luồng thư viện nhả `library.db` sau khi app đóng một lát.
+            for _ in 0..500 {
+                if fs::remove_dir_all(self.dir.path()).is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    /// Đóng cửa sổ như eframe.
+    fn exit(mut app: TMediaApp) {
+        eframe::App::on_exit(&mut app);
+    }
+
+    /// Vẽ từng khung hình tới khi `done`, trả trạng thái lúc đó.
+    fn run_until(app: &mut TMediaApp, done: impl Fn(&PlayerStatus) -> bool) -> PlayerStatus {
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.draw(ui));
+            out.textures_delta.clear();
+            let s = app.player.status();
+            if done(&s) {
+                return s;
+            }
+            assert!(Instant::now() < deadline, "quá lâu: {s:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn names(s: &PlayerStatus) -> Vec<String> {
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        let items = s.queue.items.iter();
+        items.filter_map(|x| name(&x.path)).collect()
+    }
+
+    fn dac() -> DeviceInfo {
+        DeviceInfo {
+            id: "dac".into(),
+            name: "DAC".into(),
+            is_default: false,
+        }
+    }
+
+    #[test]
+    fn opening_and_closing_again_and_again_keeps_every_byte() {
+        let desk = Desk::new();
+        desk.save_session();
+        desk.save_settings(|s| {
+            s.volume = 0.2;
+            s.edit_profile("dac", "DAC", |p| p.confirm(128));
+        });
+        let before = desk.saved();
+        exit(desk.launch(&[]));
+        assert_eq!(desk.saved(), before, "đóng khi chưa kịp dựng lại phiên");
+        for _ in 0..3 {
+            let mut app = desk.launch(&[]);
+            app.on_devices(Ok(vec![]));
+            let s = run_until(&mut app, |s| s.restored);
+            assert_eq!(names(&s), ["a.flac", "b.flac", "c.flac"]);
+            assert_eq!(s.path, Some(desk.dir.path().join("b.flac")));
+            assert_eq!((s.state, s.resume), (PlayState::Paused, Some(AT)));
+            assert!(s.queue.shuffle && !s.queue.can_restore);
+            assert_eq!(app.not_saving, None);
+            exit(app);
+            assert_eq!(desk.saved(), before);
+        }
+        assert_eq!(
+            desk.opened(),
+            [""; 0].map(PathBuf::from),
+            "không mở file nào"
+        );
+    }
+
+    /// Dù DAC có cắm hay không, DoP bật hay tắt, thêm bài hay đổi cấu hình: mở lại app thì im.
+    #[test]
+    fn a_restored_session_never_plays_by_itself() {
+        for (connected, dop) in [(true, true), (true, false), (false, true)] {
+            let desk = Desk::new();
+            desk.save_session();
+            desk.save_settings(|s| {
+                (s.output_device_id, s.output_device_name) =
+                    (Some("dac".into()), Some("DAC".into()));
+                s.edit_profile("dac", "DAC", |p| {
+                    p.confirm(64);
+                    p.set_exclusive(true);
+                    p.set_dop(dop);
+                });
+            });
+            let mut app = desk.launch(&[]);
+            app.on_devices(Ok(if connected { vec![dac()] } else { vec![] }));
+            let s = run_until(&mut app, |s| s.restored);
+            assert_eq!(s.awaiting_play, dop, "còn lời nhắc vặn nhỏ");
+            assert_eq!(s.volume, if dop { 1.0 } else { 0.25 });
+
+            app.handle(UiAction::AddFromLibrary(desk.music(&["z.flac"])));
+            run_until(&mut app, |s| s.queue.items.len() == 4);
+            app.handle(UiAction::Exclusive(false));
+            app.handle(UiAction::SelectDevice(None));
+            let s = run_until(&mut app, |s| s.device_id.is_none());
+            assert_eq!((s.state, s.resume), (PlayState::Paused, Some(AT)));
+            assert_eq!(s.volume, 0.25);
+            exit(app);
+            assert_eq!(desk.opened(), desk.music(&[]), "không mở file nào");
+        }
+    }
+
+    #[test]
+    fn a_file_on_the_command_line_replaces_the_session_but_keeps_it_restorable() {
+        let desk = Desk::new();
+        desk.save_session();
+        desk.stall.store(true, Ordering::SeqCst);
+        let given = ["z.flac", "y.flac", "c.flac", "a.flac", "b.flac"];
+        let mut app = desk.launch(&given);
+        app.on_devices(Ok(vec![]));
+        let s = run_until(&mut app, |s| s.opening);
+        assert_eq!(names(&s), given);
+        assert_eq!(s.state, PlayState::Playing);
+        let first = Some(desk.dir.path().join("z.flac"));
+        assert_eq!(s.path, first, "file đầu tiên, dù đang trộn");
+        assert!(s.queue.shuffle && s.queue.can_restore);
+        exit(app);
+
+        // Đóng rồi mở lại: danh sách mới, và danh sách cũ hơn vẫn lấy lại được.
+        let mut app = desk.launch(&[]);
+        app.on_devices(Ok(vec![]));
+        let s = run_until(&mut app, |s| s.restored);
+        assert_eq!(names(&s), given);
+        assert_eq!((s.state, s.path), (PlayState::Paused, first));
+        app.handle(UiAction::Player(Command::RestoreQueue));
+        let s = run_until(&mut app, |s| s.queue.items.len() == 3);
+        assert_eq!(s.path, Some(desk.dir.path().join("b.flac")), "bài bị ngắt");
+        assert_eq!((s.state, s.resume), (PlayState::Paused, Some(Spot::START)));
+        assert_eq!(
+            desk.opened(),
+            desk.music(&["z.flac"]),
+            "chỉ file trên dòng lệnh"
+        );
+        desk.stall.store(false, Ordering::SeqCst);
+        exit(app);
+    }
+
+    #[test]
+    fn the_second_window_saves_nothing() {
+        let desk = Desk::new();
+        desk.save_session();
+        desk.save_settings(|s| {
+            s.volume = 0.2;
+            s.edit_profile("dac", "DAC", |p| p.confirm(128));
+        });
+        let before = desk.saved();
+        let mut first = desk.launch(&[]);
+        first.on_devices(Ok(vec![]));
+        run_until(&mut first, |s| s.restored);
+
+        let mut second = desk.launch(&[]);
+        assert_eq!(second.not_saving.as_deref(), Some(SECOND_WINDOW));
+        assert_eq!(second.settings.volume, 0.2, "vẫn dùng cài đặt đã lưu");
+        second.on_devices(Ok(vec![dac()]));
+        let s = run_until(&mut second, |s| s.restored);
+        assert_eq!(names(&s), [""; 0], "không lấy phiên của cửa sổ kia");
+        // Mọi thứ thường làm app ghi cài đặt hoặc phiên.
+        second.handle(UiAction::Volume(1.0));
+        assert_eq!(second.save_volume(Instant::now() + VOLUME_DELAY), None);
+        second.handle(UiAction::SelectDevice(Some(dac())));
+        second.handle(UiAction::Exclusive(true));
+        second.handle(UiAction::LibraryAsList(true));
+        second.handle(UiAction::AddFromLibrary(desk.music(&["z.flac"])));
+        run_until(&mut second, |s| s.queue.items.len() == 1);
+        exit(second);
+        assert_eq!(desk.saved(), before);
+
+        exit(first);
+        assert_eq!(desk.saved(), before);
+        let third = desk.launch(&[]);
+        assert_eq!(
+            third.not_saving, None,
+            "cửa sổ kia đóng rồi thì lưu bình thường"
+        );
+        exit(third);
+    }
+
+    #[test]
+    fn volume_is_saved_once_the_slider_rests() {
+        let desk = Desk::new();
+        let mut app = desk.launch(&[]);
+        assert_eq!(app.save_volume(Instant::now()), None);
+        app.handle(UiAction::Volume(0.9));
+        app.handle(UiAction::Volume(0.1));
+        let moved = app.volume_moved.expect("chưa lưu");
+        let wait = app.save_volume(moved + VOLUME_DELAY / 4);
+        assert_eq!(wait, Some(VOLUME_DELAY / 4 * 3));
+        assert_eq!(
+            desk.settings(),
+            Settings::default(),
+            "đang kéo thì chưa ghi"
+        );
+        assert_eq!(app.save_volume(moved + VOLUME_DELAY), None);
+        assert_eq!(desk.settings().volume, 0.1);
+        assert_eq!(app.volume_moved, None, "chỉ một lần");
+        // Đóng app ngay sau khi kéo cũng không mất.
+        app.handle(UiAction::Volume(0.3));
+        exit(app);
+        assert_eq!(desk.settings().volume, 0.3);
+    }
+
+    /// Không đọc được cài đặt thì chạy bằng mặc định, nhưng không được ghi mặc định lên file cũ:
+    /// trong đó có mức DoP đã xác nhận.
+    #[test]
+    fn unreadable_settings_are_never_overwritten() {
+        let desk = Desk::new();
+        desk.save_session();
+        let path = desk.paths().settings_file();
+        fs::create_dir(&path).expect("mkdir");
+        let mut app = desk.launch(&[]);
+        let shown = app.not_saving.clone();
+        assert!(shown.is_some_and(|t| t.contains("Không đọc được cài đặt")));
+        app.on_devices(Ok(vec![]));
+        run_until(&mut app, |s| s.restored);
+        app.handle(UiAction::LibraryAsList(true));
+        app.handle(UiAction::Player(Command::SetShuffle(false)));
+        run_until(&mut app, |s| !s.queue.shuffle);
+        exit(app);
+        assert!(path.is_dir());
+        let session = fs::read_to_string(desk.paths().session_files().session).expect("đọc");
+        assert!(
+            session.contains(r#""order":null"#),
+            "phiên thì vẫn lưu: {session}"
+        );
+    }
+
+    #[test]
+    fn a_resting_track_leaves_the_device_free_for_the_dop_test() {
+        let resting = PlayerStatus {
+            state: PlayState::Paused,
+            resume: Some(AT),
+            ..Default::default()
+        };
+        assert!(device_free(&PlayerStatus::default()));
+        assert!(
+            device_free(&resting),
+            "không cần Stop, vì Stop làm mất chỗ nghe dở"
+        );
+        for busy in [
+            PlayerStatus {
+                opening: true,
+                ..resting
+            },
+            PlayerStatus {
+                state: PlayState::Paused,
+                ..Default::default()
+            },
+            PlayerStatus {
+                state: PlayState::Playing,
+                ..Default::default()
+            },
+        ] {
+            assert!(!device_free(&busy), "{busy:?}");
+        }
+    }
 
     #[test]
     fn window_icon_decodes() {

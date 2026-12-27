@@ -91,10 +91,10 @@ pub struct SavedQueue {
 
 /// PRNG nhỏ (splitmix64), chỉ để trộn bài.
 #[derive(Clone, Debug)]
-pub(in crate::engine) struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    pub(in crate::engine) fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self(seed)
     }
 
@@ -107,7 +107,7 @@ impl Rng {
     }
 
     /// Số trong `0..n` (`n` = 0 thì trả 0).
-    pub(in crate::engine) fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         (self.next() % n.max(1) as u64) as usize
     }
 

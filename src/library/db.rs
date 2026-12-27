@@ -12,6 +12,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params}
 use super::drive::DriveKind;
 use super::tags::{READER_VERSION, ReadTags, Tags};
 use super::walk::FileMeta;
+use crate::store::with_suffix;
 
 /// Mỗi mục nâng schema lên một phiên bản; số phiên bản là `PRAGMA user_version`. Mục đã phát
 /// hành thì không sửa, chỉ thêm mục mới.
@@ -119,12 +120,6 @@ impl From<rusqlite::Error> for OpenError {
             OpenError::Other(e.to_string())
         }
     }
-}
-
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(suffix);
-    PathBuf::from(s)
 }
 
 /// Đổi tên file dữ liệu hỏng để giữ lại, trả tên mới. Nhật ký phải đi trước: để sót lại thì

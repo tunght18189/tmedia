@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::output::{DeviceInfo, match_name};
 use crate::engine::player::OutputConfig;
+use crate::store::{self, with_suffix};
 
 /// Các mức DSD chọn được cho DoP.
 pub const DOP_LEVELS: [u32; 3] = [64, 128, 256];
@@ -125,12 +126,6 @@ impl Default for Settings {
     }
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(suffix);
-    PathBuf::from(s)
-}
-
 impl Settings {
     /// Hồ sơ của thiết bị theo ID; chưa có thì mặc định.
     pub fn profile(&self, id: &str) -> DeviceProfile {
@@ -182,26 +177,19 @@ impl Settings {
 
     /// Đọc cài đặt. Không có file thì dùng mặc định.
     /// JSON hỏng thì đổi tên thành `settings.json.bak` và dùng mặc định.
-    pub fn load(path: &Path) -> Self {
-        let text = match fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(_) => return Self::default(),
+    /// `Err`: file có đó mà không đọc được. Đừng ghi đè nó: trong đó có mức DoP đã xác nhận.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let Some(bytes) = store::read(path)? else {
+            return Ok(Self::default());
         };
-        match serde_json::from_str(&text) {
-            Ok(s) => s,
-            Err(_) => {
-                let _ = fs::rename(path, with_suffix(path, ".bak"));
-                Self::default()
-            }
-        }
+        Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            let _ = fs::rename(path, with_suffix(path, ".bak"));
+            Self::default()
+        }))
     }
 
-    /// Ghi ra file tạm rồi đổi tên, để không bao giờ còn lại file ghi dở.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let json = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
-        let tmp = with_suffix(path, ".tmp");
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, path)
+        store::write_atomic(path, &serde_json::to_vec_pretty(self)?)
     }
 }
 
@@ -212,10 +200,8 @@ mod tests {
     #[test]
     fn missing_file_gives_default() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert_eq!(
-            Settings::load(&dir.path().join("settings.json")),
-            Settings::default()
-        );
+        let s = Settings::load(&dir.path().join("settings.json")).expect("đọc");
+        assert_eq!(s, Settings::default());
     }
 
     #[test]
@@ -223,7 +209,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let p = dir.path().join("settings.json");
         fs::write(&p, r#"{ "window_width": 800.0, "truong_la": 1 }"#).expect("write");
-        let s = Settings::load(&p);
+        let s = Settings::load(&p).expect("đọc");
         assert_eq!(s.window_width, 800.0);
         assert_eq!(s.window_height, Settings::default().window_height);
     }
@@ -233,7 +219,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let p = dir.path().join("settings.json");
         fs::write(&p, r#"{ "window_width": 900.0, "window_height": 600.0 }"#).expect("write");
-        let s = Settings::load(&p);
+        let s = Settings::load(&p).expect("đọc");
         assert_eq!(s.volume, 0.5, "lần chạy đầu: 50%");
         assert_eq!(s.output_device_id, None);
         assert_eq!(s.output_device_name, None);
@@ -357,11 +343,23 @@ mod tests {
     fn broken_json_is_backed_up() {
         let dir = tempfile::tempdir().expect("tempdir");
         let p = dir.path().join("settings.json");
-        fs::write(&p, "{ khong phai json").expect("write");
-        assert_eq!(Settings::load(&p), Settings::default());
-        assert!(!p.exists());
-        let bak = dir.path().join("settings.json.bak");
-        assert_eq!(fs::read_to_string(bak).expect("bak"), "{ khong phai json");
+        for broken in [&b"{ khong phai json"[..], b"{\"volume\":\xff\xfe}", b""] {
+            fs::write(&p, broken).expect("write");
+            assert_eq!(Settings::load(&p).expect("đọc"), Settings::default());
+            assert!(!p.exists());
+            let bak = dir.path().join("settings.json.bak");
+            assert_eq!(fs::read(bak).expect("bak"), broken);
+        }
+    }
+
+    /// Không đọc được khác với chưa có: app không được coi như cài đặt trống rồi ghi đè.
+    #[test]
+    fn unreadable_file_is_an_error_and_stays() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("settings.json");
+        fs::create_dir(&p).expect("mkdir");
+        assert!(Settings::load(&p).is_err());
+        assert!(p.is_dir());
     }
 
     #[test]
@@ -390,7 +388,7 @@ mod tests {
         };
         s.save(&p).expect("save");
         s.save(&p).expect("save đè file cũ");
-        assert_eq!(Settings::load(&p), s);
+        assert_eq!(Settings::load(&p).expect("đọc"), s);
         assert!(!dir.path().join("settings.json.tmp").exists());
     }
 }
