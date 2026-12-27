@@ -23,7 +23,7 @@ pub mod queue_view;
 
 use crate::library::worker::{LibraryCmd, LibraryState};
 use crate::playlist::ShelfView;
-use crate::playlist::model::{PlaylistCmd, Song};
+use crate::playlist::model::{PlaylistCmd, PlaylistId, Song};
 use library_view::LibraryView;
 use playlist_view::PlaylistView;
 use queue_view::QueueView;
@@ -66,6 +66,14 @@ pub enum UiAction {
     AskNewPlaylist {
         name: String,
         songs: Vec<Song>,
+    },
+    /// Mở hộp chọn file M3U để nhập thành playlist mới.
+    ImportM3u,
+    /// Xuất playlist ra file .m3u8, hỏi chỗ lưu.
+    ExportM3u {
+        id: PlaylistId,
+        /// Ghi đường dẫn đầy đủ thay vì tính từ chỗ đặt file.
+        absolute: bool,
     },
     /// Hỏi lại đĩa xem các bài của playlist đang xem còn đó không.
     RecheckPlaylist,

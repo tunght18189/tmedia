@@ -61,7 +61,7 @@ pub struct Checker {
 }
 
 /// `D:\` hoặc `\\nas\nhac\`. `None`: đường dẫn không có gốc.
-fn root_of(path: &Path) -> Option<PathBuf> {
+pub(super) fn root_of(path: &Path) -> Option<PathBuf> {
     let mut parts = path.components();
     let prefix @ Component::Prefix(_) = parts.next()? else {
         return None;

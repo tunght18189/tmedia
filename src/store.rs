@@ -21,7 +21,7 @@ pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// Phần mềm chống virus hay sao lưu có thể giữ file trong chốc lát: thử lại vài lần trước khi coi
 /// là lỗi.
-fn retry<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub fn retry<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for _ in 1..RETRIES {
         match f() {
             Err(e) if e.kind() != io::ErrorKind::NotFound => thread::sleep(RETRY_GAP),

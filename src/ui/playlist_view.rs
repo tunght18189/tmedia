@@ -43,6 +43,8 @@ enum Ask {
         fresh: bool,
     },
     Delete(PlaylistId),
+    /// Xuất với đường dẫn kiểu nào.
+    Export(PlaylistId),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,6 +65,8 @@ pub struct PlaylistView {
     listed: Option<PlaylistId>,
     list: ListView<EntryId>,
     ask: Option<Ask>,
+    /// Kiểu đường dẫn chọn ở lần xuất trước.
+    absolute: bool,
     notice: Option<&'static str>,
     /// Vừa nhấp đúp một bài mờ: đang hỏi lại đĩa.
     rechecking: Option<EntryId>,
@@ -166,6 +170,9 @@ impl PlaylistView {
         ui.horizontal_wrapped(|ui| {
             if edit_button(ui, shelf, "Playlist mới…", true) {
                 self.ask_new(String::new(), Vec::new());
+            }
+            if edit_button(ui, shelf, "Nhập M3U…", true) {
+                actions.push(UiAction::ImportM3u);
             }
             let steps = shelf.lists.undoable();
             let mut undo = None;
@@ -309,6 +316,11 @@ impl PlaylistView {
             }
             if edit_button(ui, shelf, "Nhân bản", true) {
                 actions.push(UiAction::Playlist(PlaylistCmd::Duplicate(p.id)));
+            }
+            // Chỉ đọc playlist, nên cửa sổ thứ hai cũng xuất được.
+            let export = egui::Button::new("Xuất M3U8…");
+            if pressed(&ui.add_enabled(!p.entries.is_empty(), export)) {
+                self.ask = Some(Ask::Export(p.id));
             }
             if edit_button(ui, shelf, "Xoá playlist…", true) {
                 self.ask = Some(Ask::Delete(p.id));
@@ -524,6 +536,31 @@ impl PlaylistView {
                     actions.push(UiAction::Playlist(PlaylistCmd::Delete(*id)));
                 }
                 delete || cancel || modal.should_close()
+            }
+            Ask::Export(id) => {
+                let absolute = &mut self.absolute;
+                let modal = egui::Modal::new(egui::Id::unique("xuat-m3u8")).show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    ui.heading("Xuất ra file M3U8");
+                    ui.radio_value(absolute, false, "Đường dẫn tương đối");
+                    ui.weak("Tính từ chỗ đặt file. Chép file cùng thư mục nhạc đi nơi khác vẫn dùng được.");
+                    ui.radio_value(absolute, true, "Đường dẫn đầy đủ");
+                    ui.weak("Đặt file ở đâu cũng được, nhưng nhạc phải ở nguyên chỗ cũ.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let ok = ui.button("Chọn chỗ lưu…").clicked();
+                        (ok, ui.button("Huỷ").clicked())
+                    })
+                    .inner
+                });
+                let (ok, cancel) = modal.inner;
+                if ok {
+                    actions.push(UiAction::ExportM3u {
+                        id: *id,
+                        absolute: self.absolute,
+                    });
+                }
+                ok || cancel || modal.should_close()
             }
         };
         if done {
@@ -795,6 +832,7 @@ mod tests {
     #[test]
     fn names_are_asked_and_deleting_is_confirmed() {
         let mut b = Bench::new("x");
+        assert_eq!(b.click("Nhập M3U…", 0), [UiAction::ImportM3u]);
         b.click("Playlist mới…", 0);
         assert!(b.view.is_asking());
         assert_eq!(b.key(Key::Enter), [], "chưa có tên thì chưa tạo");
@@ -838,6 +876,22 @@ mod tests {
             assert_eq!(b.click(label, 0), [], "{label}");
             assert!(!b.view.is_asking(), "{label}");
         }
+        assert_eq!(b.click("Nhập M3U…", 0), [], "nhập là tạo playlist");
+        // Xuất thì chỉ đọc playlist nên vẫn được.
+        let id = b.view.selected.expect("có");
+        b.click("Xuất M3U8…", 0);
+        assert!(b.view.is_asking());
+        let relative = b.click("Chọn chỗ lưu…", 0);
+        let absolute = false;
+        assert_eq!(relative, [UiAction::ExportM3u { id, absolute }]);
+        b.click("Xuất M3U8…", 0);
+        b.click("Đường dẫn đầy đủ", 0);
+        let absolute = true;
+        let full = b.click("Chọn chỗ lưu…", 0);
+        assert_eq!(full, [UiAction::ExportM3u { id, absolute }]);
+        b.click("Xuất M3U8…", 0);
+        assert_eq!(b.click("Huỷ", 0), []);
+        assert!(!b.view.is_asking());
         // Kéo cũng không đổi thứ tự.
         let from = b.find("y", 0);
         b.time += 2.0;

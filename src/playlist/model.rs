@@ -32,7 +32,7 @@ pub struct Song {
 
 impl Song {
     /// Bài không có trong thư viện: chỉ biết tên file. Không mở file để đọc thẻ.
-    fn bare(path: &Path) -> Self {
+    pub fn bare(path: &Path) -> Self {
         let name = path.file_stem().unwrap_or(path.as_os_str());
         Self {
             path: path.into(),

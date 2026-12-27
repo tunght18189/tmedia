@@ -1,5 +1,5 @@
 //! Đổi các file và thư mục người dùng chọn thành danh sách file nhạc, ở luồng nền.
-//! Chỉ xét đuôi file, không mở file nào.
+//! Chỉ xét đuôi file, không mở file nhạc nào. File M3U thì đọc ra các bài ghi trong đó.
 
 use std::cmp::Ordering;
 use std::fs;
@@ -9,6 +9,9 @@ use std::str::Chars;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as Atomic};
 use std::sync::{Arc, mpsc};
 use std::thread;
+
+use crate::playlist::check::Probe;
+use crate::playlist::m3u::{self, Finder, M3u, is_m3u};
 
 /// Đuôi file nhạc mở được.
 pub const AUDIO_EXTS: &[&str] = &[
@@ -91,6 +94,24 @@ pub struct Found {
     pub unreadable: Vec<PathBuf>,
     /// Số file được thả vào mà không phải nhạc, đã bỏ.
     pub not_audio: usize,
+    /// Các file M3U đọc được. Chỉ có khi không kèm file nhạc hay thư mục nào.
+    pub lists: Vec<M3u>,
+    /// Các file M3U không đọc được, và vì sao.
+    pub bad_lists: Vec<(PathBuf, String)>,
+    /// Số file M3U bị bỏ vì đi kèm file nhạc: chọn hết một thư mục album thì mỗi bài chỉ vào một
+    /// lần.
+    pub extra_lists: usize,
+}
+
+impl Found {
+    /// Các bài có trên đĩa, kể cả bài trong file M3U.
+    pub fn playable(&mut self) -> Vec<PathBuf> {
+        let mut files = std::mem::take(&mut self.files);
+        let items = self.lists.iter().flat_map(|l| &l.items);
+        let found = items.filter(|i| i.found);
+        files.extend(found.map(|i| i.song.path.to_path_buf()));
+        files
+    }
 }
 
 /// Đi hết `inputs`. File chỉ định đích danh được nhận kể cả khi không tồn tại (player sẽ báo
@@ -106,8 +127,16 @@ fn collect(
         sort_paths(&mut inputs);
     }
     let mut found = Found::default();
+    let mut lists = Vec::new();
+    let mut with_music = false;
     for input in inputs {
-        if !input.is_dir() {
+        let is_dir = input.is_dir();
+        if !is_dir && is_m3u(&input) {
+            lists.push(input);
+            continue;
+        }
+        with_music |= is_dir || origin != Origin::Drop || is_audio(&input);
+        if !is_dir {
             if origin == Origin::Drop && !is_audio(&input) {
                 found.not_audio += 1;
                 continue;
@@ -147,6 +176,18 @@ fn collect(
             sort_paths(&mut dirs);
             found.files.append(&mut files);
             stack.extend(dirs.into_iter().rev());
+        }
+    }
+    if with_music {
+        found.extra_lists = lists.len();
+        lists.clear();
+    }
+    let probe = Probe::real();
+    let mut finder = Finder::new(&probe);
+    for path in lists {
+        match m3u::read(&path, &mut finder, cancel, count)? {
+            Ok(list) => found.lists.push(list),
+            Err(e) => found.bad_lists.push((path, e)),
         }
     }
     (!cancel.load(Atomic::Relaxed)).then_some(found)
