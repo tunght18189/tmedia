@@ -17,6 +17,7 @@ pub mod covers;
 pub mod devices;
 pub mod dop_dialog;
 pub mod library_view;
+mod list;
 pub mod queue_view;
 
 use crate::library::worker::{LibraryCmd, LibraryState};
