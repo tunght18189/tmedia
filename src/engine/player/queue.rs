@@ -3,7 +3,7 @@
 //! Lệnh từ UI trỏ tới bài bằng [`ItemId`], không bằng chỉ số: UI có thể đang cầm bản chụp cũ.
 //! Mọi "vòng" (`order`, `prev_order`, `next_order`) luôn là một hoán vị của `items`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,7 +27,7 @@ pub struct QueueItem {
     pub failed: bool,
 }
 
-/// Bản chụp cho UI. Chỉ tạo lại khi `version` đổi.
+/// Bản chụp cho UI và cho việc lưu phiên. Chỉ tạo lại khi `version` đổi.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueueSnapshot {
     pub version: u64,
@@ -38,6 +38,55 @@ pub struct QueueSnapshot {
     pub shuffle: bool,
     /// Có danh sách trước để khôi phục.
     pub can_restore: bool,
+    /// Thứ tự phát khi đang trộn. `None`: theo danh sách.
+    pub order: Option<Arc<[ItemId]>>,
+    /// Chỗ đang đứng trong thứ tự phát.
+    pub cursor: Cursor,
+    pub replaced: Option<Arc<Replaced>>,
+}
+
+impl QueueSnapshot {
+    /// Những gì cần lưu để lần mở app sau dựng lại đúng hàng đợi này bằng [`Queue::load`].
+    pub fn to_saved(&self) -> SavedQueue {
+        let previous = self.replaced.as_ref();
+        SavedQueue {
+            list: export(&self.items, self.order.as_deref(), self.cursor),
+            previous: previous.map(|r| export(&r.items, r.shuffle.then_some(&r.order), r.cursor)),
+            repeat: self.repeat,
+        }
+    }
+}
+
+fn export(items: &[QueueItem], order: Option<&[ItemId]>, cursor: Cursor) -> SavedList {
+    let order = order.map(|order| {
+        let index: HashMap<ItemId, usize> = items.iter().map(|x| x.id).zip(0..).collect();
+        // Không bỏ sót bài nào: `order` luôn là một hoán vị của `items`.
+        order.iter().filter_map(|x| index.get(x).copied()).collect()
+    });
+    SavedList {
+        paths: items.iter().map(|x| x.path.clone()).collect(),
+        order,
+        cursor,
+    }
+}
+
+/// Một danh sách phát để lưu ra đĩa. Không có [`ItemId`]: ID chỉ có nghĩa trong một lần chạy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedList {
+    pub paths: Vec<Arc<Path>>,
+    /// Thứ tự phát khi đang trộn, là các chỉ số trong `paths`. `None`: theo danh sách.
+    pub order: Option<Vec<usize>>,
+    /// Vị trí trong thứ tự phát.
+    pub cursor: Cursor,
+}
+
+/// Hàng đợi để lưu ra đĩa.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedQueue {
+    pub list: SavedList,
+    /// Danh sách vừa bị thay, lấy lại được bằng [`Queue::restore`].
+    pub previous: Option<SavedList>,
+    pub repeat: Repeat,
 }
 
 /// PRNG nhỏ (splitmix64), chỉ để trộn bài.
@@ -69,12 +118,18 @@ impl Rng {
     }
 }
 
-/// Vị trí trong `order`.
+/// Vị trí trong thứ tự phát.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Cursor {
+pub enum Cursor {
     At(usize),
     /// Đứng ngay trước chỉ số này: chưa phát bài nào, hoặc bài đang phát đã bị xoá.
     Gap(usize),
+}
+
+impl Default for Cursor {
+    fn default() -> Self {
+        Cursor::Gap(0)
+    }
 }
 
 impl Cursor {
@@ -87,8 +142,8 @@ impl Cursor {
 }
 
 /// Hàng đợi vừa bị thay, giữ nguyên thứ tự phát và chỗ đang đứng.
-#[derive(Clone, Debug)]
-struct Saved {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replaced {
     items: Arc<Vec<QueueItem>>,
     order: Vec<ItemId>,
     cursor: Cursor,
@@ -113,11 +168,21 @@ pub struct Queue {
     next_id: u64,
     rng: Rng,
     /// Danh sách bị thay gần nhất, tới khi danh sách hiện tại bị sửa.
-    saved: Option<Box<Saved>>,
+    replaced: Option<Arc<Replaced>>,
 }
 
 fn index_of(order: &[ItemId], id: ItemId) -> Option<usize> {
     order.iter().position(|&o| o == id)
+}
+
+/// `order` là một hoán vị của `0..n`.
+fn is_permutation(order: &[usize], n: usize) -> bool {
+    let mut seen = vec![false; n];
+    let mut new = |i: usize| {
+        let seen = seen.get_mut(i);
+        seen.is_some_and(|s| !std::mem::replace(s, true))
+    };
+    order.len() == n && order.iter().all(|&i| new(i))
 }
 
 impl Queue {
@@ -133,7 +198,7 @@ impl Queue {
             version: 0,
             next_id: 0,
             rng: Rng::new(seed),
-            saved: None,
+            replaced: None,
         }
     }
 
@@ -165,7 +230,62 @@ impl Queue {
             current: self.current(),
             repeat: self.repeat,
             shuffle: self.shuffle,
-            can_restore: self.saved.is_some(),
+            can_restore: self.replaced.is_some(),
+            order: self.shuffle.then(|| self.order.clone().into()),
+            cursor: self.cursor,
+            replaced: self.replaced.clone(),
+        }
+    }
+
+    // ---------- phiên trước ----------
+
+    /// Nạp hàng đợi của lần chạy trước, thay mọi thứ đang có. Dữ liệu đọc từ file có thể sai: thứ
+    /// tự trộn không hợp lệ thì trộn lại, vẫn đứng ở đúng bài nếu biết.
+    pub fn load(&mut self, saved: SavedQueue) {
+        self.clear();
+        let shuffle = saved.list.order.is_some();
+        let list = self.import(saved.list);
+        self.items = list.items;
+        self.order = list.order;
+        self.cursor = list.cursor;
+        self.shuffle = list.shuffle;
+        self.set_shuffle(shuffle);
+        self.repeat = saved.repeat;
+        let previous = saved.previous.filter(|l| !l.paths.is_empty());
+        self.replaced = previous.map(|l| Arc::new(self.import(l)));
+        self.version += 1;
+    }
+
+    fn import(&mut self, list: SavedList) -> Replaced {
+        let (first, n) = (self.next_id, list.paths.len());
+        self.next_id += n as u64;
+        let id = |i: usize| ItemId(first + i as u64);
+        let (order, cursor) = match list.order {
+            Some(o) if !is_permutation(&o, n) => match list.cursor {
+                Cursor::At(i) => (None, o.get(i).map_or(Cursor::Gap(0), |&i| Cursor::At(i))),
+                Cursor::Gap(_) => (None, Cursor::Gap(0)),
+            },
+            o => (o, list.cursor),
+        };
+        let items = list.paths.into_iter().zip(0..).map(|(path, i)| QueueItem {
+            id: id(i),
+            path,
+            failed: false,
+        });
+        Replaced {
+            items: Arc::new(items.collect()),
+            shuffle: order.is_some(),
+            order: match order {
+                Some(o) => o.into_iter().map(id).collect(),
+                None => (0..n).map(id).collect(),
+            },
+            cursor: match cursor {
+                Cursor::At(i) if i < n => cursor,
+                Cursor::Gap(i) if i <= n => cursor,
+                _ => Cursor::Gap(0),
+            },
+            prev_order: None,
+            next_order: None,
         }
     }
 
@@ -174,8 +294,8 @@ impl Queue {
     /// Thay cả danh sách và đứng ở bài `start`; `None` là bài đầu của vòng (shuffle thì là bài
     /// ngẫu nhiên). Danh sách cũ, nếu có bài, được giữ để [`Self::restore`].
     pub fn replace(&mut self, paths: Vec<PathBuf>, start: Option<usize>) {
-        let saved = (!self.is_empty()).then(|| {
-            Box::new(Saved {
+        let replaced = (!self.is_empty()).then(|| {
+            Arc::new(Replaced {
                 items: self.items.clone(),
                 order: std::mem::take(&mut self.order),
                 cursor: self.cursor,
@@ -186,7 +306,7 @@ impl Queue {
         });
         self.clear();
         self.append(paths);
-        self.saved = saved;
+        self.replaced = replaced;
         match start.and_then(|i| self.items.get(i)).map(|x| x.id) {
             Some(id) => self.jump(id),
             None => self.advance(false),
@@ -196,16 +316,17 @@ impl Queue {
     /// Lấy lại danh sách trước. Bài đang nghe không thuộc danh sách đó nên không còn là bài hiện
     /// tại; hết nó thì tới bài từng bị ngắt. Trộn và lặp theo chế độ đang bật.
     pub fn restore(&mut self) -> bool {
-        let Some(saved) = self.saved.take() else {
+        let Some(old) = self.replaced.take() else {
             return false;
         };
+        let old = Arc::unwrap_or_clone(old);
         let mode = self.shuffle;
-        self.items = saved.items;
-        self.order = saved.order;
-        self.cursor = saved.cursor;
-        self.prev_order = saved.prev_order;
-        self.next_order = saved.next_order;
-        self.shuffle = saved.shuffle;
+        self.items = old.items;
+        self.order = old.order;
+        self.cursor = old.cursor;
+        self.prev_order = old.prev_order;
+        self.next_order = old.next_order;
+        self.shuffle = old.shuffle;
         if self.repeat != Repeat::All {
             self.forget_rounds();
         }
@@ -219,7 +340,7 @@ impl Queue {
     }
 
     pub fn clear(&mut self) {
-        self.saved = None;
+        self.replaced = None;
         self.items = Arc::default();
         self.order.clear();
         self.cursor = Cursor::Gap(0);
@@ -229,7 +350,7 @@ impl Queue {
 
     /// Nối vào cuối danh sách. Shuffle thì bài mới vào chỗ ngẫu nhiên trong phần chưa phát.
     pub fn append(&mut self, paths: Vec<PathBuf>) {
-        self.saved = None;
+        self.replaced = None;
         let items = Arc::make_mut(&mut self.items);
         for path in paths {
             let id = ItemId(self.next_id);
@@ -258,7 +379,7 @@ impl Queue {
 
     /// Xoá các bài. Xoá bài đang phát thì bài kế vẫn là bài từng đứng ngay sau nó.
     pub fn remove(&mut self, ids: &[ItemId]) {
-        self.saved = None;
+        self.replaced = None;
         let ids: HashSet<ItemId> = ids.iter().copied().collect();
         let (Cursor::At(i) | Cursor::Gap(i)) = self.cursor;
         let before = self.order[..i].iter().filter(|x| ids.contains(x)).count();
@@ -296,7 +417,7 @@ impl Queue {
                 None => return,
             },
         };
-        self.saved = None;
+        self.replaced = None;
         let current = self.current();
         // Bài đang phát đã bị xoá: giữ chỗ theo bài đứng yên kế tiếp.
         let anchor = self.order[self.cursor.next_index().min(self.order.len())..]
@@ -378,6 +499,12 @@ impl Queue {
     }
 
     // ---------- chuyển bài ----------
+
+    /// Về trước bài đầu tiên của vòng.
+    pub fn rewind(&mut self) {
+        self.cursor = Cursor::Gap(0);
+        self.version += 1;
+    }
 
     /// Sang bài kế. `natural`: bài vừa hết tự nhiên, nên repeat một bài có tác dụng.
     /// Trả false (không đổi gì) khi hết hàng đợi.
@@ -934,5 +1061,108 @@ mod tests {
         assert!(q.restore());
         let ids = list(&q);
         assert_eq!(names(&q, &ids), ["b"]);
+    }
+
+    /// Lưu, đóng app, mở lại rồi nạp phải ra đúng hàng đợi đó: thứ tự, chỗ đang đứng, trộn, lặp,
+    /// danh sách trước, kể cả khi một bài có mặt nhiều lần.
+    #[test]
+    fn saved_queue_comes_back_the_same() {
+        let mut r = Rng::new(random_seed());
+        for _ in 0..500 {
+            let mut q = Queue::new(r.next());
+            for _ in 0..r.below(14) {
+                let ids = list(&q);
+                let some = ids.get(r.below(ids.len())).copied();
+                match r.below(9) {
+                    0 | 1 => q.append(paths(r.below(5))),
+                    2 | 3 => q.replace(paths(1 + r.below(5)), None),
+                    4 => q.remove(some.as_slice()),
+                    5 => q.move_before(some.as_slice(), ids.first().copied()),
+                    6 => q.set_shuffle(r.below(2) == 0),
+                    7 => q.set_repeat([Repeat::Off, Repeat::One, Repeat::All][r.below(3)]),
+                    _ => {
+                        q.advance(false);
+                    }
+                }
+            }
+            let before = q.snapshot();
+            let mut new = Queue::new(r.next());
+            new.load(before.to_saved());
+            let after = new.snapshot();
+            assert_eq!(after.to_saved(), before.to_saved(), "{q:?}");
+            assert_eq!(new.current_path(), q.current_path());
+            assert_eq!(
+                (after.shuffle, after.repeat, after.can_restore),
+                (before.shuffle, before.repeat, before.can_restore)
+            );
+            // Đi tiếp tới hết qua đúng những bài đó.
+            let rest = |q: &mut Queue| {
+                q.set_repeat(Repeat::Off);
+                let ids = drain(q);
+                names(q, &ids)
+            };
+            assert_eq!(rest(&mut new), rest(&mut q));
+            // Danh sách trước cũng lấy lại được như cũ. Khác chế độ trộn thì nó được trộn mới.
+            let same_mode = before.replaced.is_some_and(|p| p.shuffle == before.shuffle);
+            assert_eq!(new.restore(), q.restore());
+            if same_mode {
+                assert_eq!(new.snapshot().to_saved(), q.snapshot().to_saved());
+                assert_eq!(rest(&mut new), rest(&mut q));
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_saved_queue_still_loads() {
+        let load = |order: Option<Vec<usize>>, cursor| {
+            let mut q = Queue::new(5);
+            let paths = paths(4).into_iter().map(Into::into).collect();
+            q.load(SavedQueue {
+                list: SavedList {
+                    paths,
+                    order,
+                    cursor,
+                },
+                ..Default::default()
+            });
+            assert_eq!(sorted(q.order.clone()), list(&q));
+            q
+        };
+        let track = |q: &Queue| q.current().map(|id| names(q, &[id]).remove(0));
+        for (order, cursor, want) in [
+            (vec![2, 0, 1, 3], Cursor::At(0), Some("2.flac")),
+            // Trùng, thiếu, thừa, ngoài danh sách: trộn lại, đứng ở bài đó nếu biết là bài nào.
+            (vec![2, 2, 1, 3], Cursor::At(2), Some("1.flac")),
+            (vec![2, 0, 1], Cursor::At(1), Some("0.flac")),
+            (vec![2, 0, 1, 3, 0], Cursor::At(4), Some("0.flac")),
+            (vec![2, 0, 1, 9], Cursor::At(3), None),
+            (vec![], Cursor::Gap(2), None),
+            (vec![2, 0, 1, 3], Cursor::At(4), None),
+        ] {
+            let mut q = load(Some(order.clone()), cursor);
+            assert!(q.shuffle);
+            assert_eq!(track(&q).as_deref(), want, "{order:?} {cursor:?}");
+            let left = drain(&mut q).len();
+            assert_eq!(left, 4 - usize::from(want.is_some()), "{order:?}");
+        }
+        for (cursor, want) in [
+            (Cursor::At(3), Cursor::At(3)),
+            (Cursor::Gap(4), Cursor::Gap(4)),
+            (Cursor::At(4), Cursor::Gap(0)),
+            (Cursor::Gap(5), Cursor::Gap(0)),
+        ] {
+            assert_eq!(load(None, cursor).cursor, want);
+        }
+    }
+
+    #[test]
+    fn rewinding_starts_the_list_over() {
+        let (mut q, ids) = queue(3);
+        drain(&mut q);
+        q.remove(&ids[2..]);
+        assert!(!q.advance(false));
+        q.rewind();
+        assert_eq!(q.current(), None);
+        assert_eq!(drain(&mut q), ids[..2]);
     }
 }

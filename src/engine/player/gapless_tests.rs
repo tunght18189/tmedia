@@ -111,7 +111,7 @@ pub(super) fn tags(runs: &[Run]) -> Vec<u32> {
     runs.iter().map(|r| r.tag).collect()
 }
 
-fn finished(p: &Player) -> PlayerStatus {
+pub(super) fn finished(p: &Player) -> PlayerStatus {
     wait_for(p, "phát hết", |s| {
         s.state == PlayState::Stopped && s.info.is_some() && s.negotiated.is_none()
     })
@@ -653,7 +653,7 @@ fn published_track_and_position_match_what_was_heard() {
 // ---------- file thật, bộ giải mã thật ----------
 
 /// Player với bộ giải mã thật, output giả đang ghi lại.
-fn real_player(extra_ms: usize) -> (Player, Arc<FakeCtl>) {
+pub(super) fn real_player(extra_ms: usize) -> (Player, Arc<FakeCtl>) {
     let ctl = Arc::new(FakeCtl::default());
     ctl.extra_ms.store(extra_ms, Ordering::SeqCst);
     ctl.record.store(true, Ordering::SeqCst);
@@ -756,7 +756,7 @@ fn cut_sine_plays_identical_to_the_uncut_one() {
 }
 
 /// Nhiễu DSD stereo; cắt ở `edges` thành các file.
-fn dsf_pieces(dir: &Path, rate: u32, seed: u64, edges: &[usize]) -> Vec<PathBuf> {
+pub(super) fn dsf_pieces(dir: &Path, rate: u32, seed: u64, edges: &[usize]) -> Vec<PathBuf> {
     let bytes = edges[edges.len() - 1].div_ceil(8);
     let chans = [noise_bytes(seed, bytes), noise_bytes(seed + 1, bytes)];
     let pieces = edges.windows(2).enumerate().map(|(i, e)| {
@@ -787,7 +787,7 @@ fn decoded(path: &Path) -> Vec<[u32; 2]> {
 }
 
 /// Đoạn đầu còn đang ramp âm lượng (5 ms), không so được.
-const RAMP: usize = 450;
+pub(super) const RAMP: usize = 450;
 
 #[test]
 fn dsd_cut_at_random_bits_plays_as_one_file() {

@@ -457,6 +457,28 @@ fn random_commands() {
             "slow-missing",
         ];
         ctl.slow_ms.store(60, Ordering::SeqCst);
+        // Bắt đầu như vừa mở lại app: một bài của phiên trước đang chờ, có thể là bài lỗi.
+        let mut session = |n: u64| {
+            let mut paths = names.map(|n| Path::new(n).into()).to_vec();
+            paths.rotate_left(rnd(n) as usize);
+            Command::RestoreSession(Box::new(Session {
+                queue: SavedQueue {
+                    list: SavedList {
+                        paths,
+                        order: None,
+                        cursor: Cursor::At(rnd(n) as usize),
+                    },
+                    ..Default::default()
+                },
+                spot: Some(Spot {
+                    frame: rnd(80 * u64::from(RATE)),
+                    rate: [RATE, RATE * 4][rnd(2) as usize],
+                    total: None,
+                }),
+            }))
+        };
+        let late = session(names.len() as u64);
+        p.send(session(names.len() as u64));
         for _ in 0..200 {
             let ids: Vec<ItemId> = p.status().queue.items.iter().map(|x| x.id).collect();
             let mut some = |n: u64| -> Vec<ItemId> {
@@ -471,7 +493,8 @@ fn random_commands() {
                     .collect()
             };
             let paths = files(4);
-            let cmd = match rnd(21) {
+            let cmd = match rnd(22) {
+                21 => late.clone(),
                 20 => Command::RestoreQueue,
                 0 => Command::Open {
                     start: [None, Some(2)][rnd(2) as usize],

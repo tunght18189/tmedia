@@ -3,6 +3,7 @@
 //! Không bao giờ chặn lâu: ring đầy, đang pause hay đang chờ ack flush thì vẫn nhận lệnh
 //! (chờ lệnh có timeout ngắn).
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -12,8 +13,8 @@ use super::core::{Effect, Event, PlayState, PlayerCore};
 use super::preload::{FormatKey, Job, Loaded, Preload};
 use super::timeline::{Cut, MAX_AHEAD, Timeline};
 use super::{
-    Backends, Command, ItemId, OutputConfig, PlayerStatus, Queue, RESTART_SECS, coalesce_seeks,
-    lock, position,
+    Backends, Command, ItemId, OutputConfig, PlayerStatus, Queue, RESTART_SECS, Spot,
+    coalesce_seeks, lock, position,
 };
 use crate::engine::decode::{
     Block, DecodeError, DsdTail, ReadStatus, Source, StreamKind, dsd_multiple,
@@ -135,12 +136,26 @@ struct Opening {
     state: PlayState,
 }
 
+/// Bài của phiên trước, luôn là bài hiện tại của hàng đợi. File chỉ được mở khi người dùng bấm Phát:
+/// mở sớm hơn thì bài trên đám mây bị tải về, ổ mạng chưa nối thì treo.
+struct Resume {
+    id: ItemId,
+    spot: Spot,
+    /// `Paused`, hoặc `Stopped` sau khi người dùng bấm Dừng.
+    state: PlayState,
+}
+
 /// Bài hiện tại đang được mở lại ở dạng DoP hoặc PCM, để mở output.
 struct Switch {
     job: Job<Box<dyn Source>>,
     dop: bool,
     /// Vì sao không phát qua DoP, nếu vừa thử.
     no_dop: Option<String>,
+}
+
+fn file_name(path: &Path) -> Cow<'_, str> {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy()
 }
 
 /// Dạng dữ liệu của output phải khớp với loại nguồn: từ DoP lọt vào đường PCM là tiếng ồn cực lớn.
@@ -161,6 +176,12 @@ pub(super) struct Worker {
     skip: Option<Skip>,
     /// Không bao giờ có cùng lúc với `skip`. Trong lúc chờ thì `source` là `None`.
     opening: Option<Opening>,
+    /// Bài đang chờ bấm Phát. Có nó thì không có `source`, `skip` hay output, và `core` là
+    /// `Stopped`. Bấm Phát rồi vẫn giữ tới khi mở được file, để mở hỏng hay bấm Dừng không làm
+    /// mất chỗ đang nghe.
+    resume: Option<Resume>,
+    /// Đã nhận phiên trước.
+    restored: bool,
     /// Chỉ có khi chưa có output; bỏ output hay đổi bài thì bỏ luôn.
     switching: Option<Switch>,
     /// Số bài lỗi liên tiếp mà chưa phát được frame nào.
@@ -238,6 +259,8 @@ impl Worker {
             queue: Queue::new(seed),
             skip: None,
             opening: None,
+            resume: None,
+            restored: false,
             switching: None,
             failures: 0,
             notice: None,
@@ -313,6 +336,7 @@ impl Worker {
                 }
                 self.settle();
                 self.command(cmd);
+                self.follow_resume();
                 self.follow_queue();
             }
             if disconnected {
@@ -366,6 +390,14 @@ impl Worker {
             Command::RestoreQueue => {
                 self.queue.restore();
             }
+            Command::RestoreSession(session) => {
+                self.restored = true;
+                let idle = self.source.is_none() && self.waiting_state().is_none();
+                if idle && self.queue.is_empty() {
+                    self.queue.load(session.queue);
+                    self.rest(session.spot.unwrap_or(Spot::START), PlayState::Paused);
+                }
+            }
             Command::Jump { id, autoplay } => {
                 if self.queue.jump(id) {
                     self.load(Dir::Forward, self.start_state(autoplay));
@@ -373,7 +405,7 @@ impl Worker {
             }
             Command::Next => {
                 if self.queue.advance(false) {
-                    self.load(Dir::Forward, self.state());
+                    self.go(Dir::Forward);
                 }
             }
             Command::Previous => self.previous(),
@@ -387,11 +419,23 @@ impl Worker {
             }
             Command::Stop => {
                 self.skip = None;
+                // Đang mở file cho bài của phiên trước thì chỉ bỏ lần mở, vị trí còn nguyên.
+                if self.opening.is_none()
+                    && let Some(r) = &mut self.resume
+                {
+                    r.spot.frame = 0;
+                    r.state = PlayState::Stopped;
+                }
                 self.cancel_opening();
                 self.apply(Event::Stop);
             }
             Command::Seek(secs) => {
-                if let Some(info) = self.source.as_ref().map(|s| s.info().clone()) {
+                if let Some(Resume { spot, .. }) = &mut self.resume {
+                    // Chưa biết độ dài thì chưa tua được.
+                    if spot.total.is_some() {
+                        spot.frame = position::secs_to_frames(secs, spot.rate, spot.total);
+                    }
+                } else if let Some(info) = self.source.as_ref().map(|s| s.info().clone()) {
                     let f = position::secs_to_frames(secs, info.sample_rate, info.total_frames);
                     self.heard = true;
                     self.apply(Event::Seek(f));
@@ -444,17 +488,28 @@ impl Worker {
             } else {
                 Event::Play
             });
-        } else if self.queue.current().is_some() || self.queue.advance(false) {
+        } else if self.resume.is_some() {
+            self.failures = 0;
+            self.notice = None;
+            self.try_load(Dir::Forward, PlayState::Playing);
+        } else if self.queue.current().is_some() || self.queue.advance(false) || self.start_over() {
             // Bài đang chọn lần trước không mở được: thử lại.
             self.load(Dir::Forward, PlayState::Playing);
         }
+    }
+
+    /// Không có bài nào đang chọn và cũng không còn bài nào phía sau: quay lại bài đầu.
+    fn start_over(&mut self) -> bool {
+        self.queue.rewind();
+        self.queue.advance(false)
     }
 
     /// Trạng thái người dùng đang thấy: đang bỏ qua file lỗi hay đang mở vẫn tính là đang phát.
     fn state(&self) -> PlayState {
         let skip = self.skip.as_ref().map(|s| s.state);
         let waiting = skip.or(self.opening.as_ref().map(|o| o.state));
-        waiting.unwrap_or_else(|| self.core.state())
+        let resting = self.resume.as_ref().map(|r| r.state);
+        waiting.or(resting).unwrap_or_else(|| self.core.state())
     }
 
     fn start_state(&self, autoplay: bool) -> PlayState {
@@ -467,9 +522,14 @@ impl Worker {
 
     fn previous(&mut self) {
         let rate = self.source.as_ref().map(|s| s.info().sample_rate);
-        let secs = rate.map_or(0.0, |r| position::frames_to_secs(self.position(), r));
+        let secs = match &self.resume {
+            Some(r) => r.spot.secs(),
+            None => rate.map_or(0.0, |r| position::frames_to_secs(self.position(), r)),
+        };
         if secs <= RESTART_SECS && self.queue.back() {
-            self.load(Dir::Back, self.state());
+            self.go(Dir::Back);
+        } else if let Some(r) = &mut self.resume {
+            r.spot.frame = 0;
         } else {
             self.heard = true;
             self.apply(Event::Seek(0));
@@ -514,10 +574,65 @@ impl Worker {
         }
     }
 
+    // ---------- bài của phiên trước ----------
+
+    /// Bài hiện tại của hàng đợi chờ bấm Phát, đứng ở `spot`. Không có bài nào thì thôi.
+    fn rest(&mut self, spot: Spot, state: PlayState) {
+        self.failures = 0;
+        self.notice = None;
+        // Lỗi của bài trước đó không còn liên quan.
+        self.apply(Event::Opening { state });
+        self.resume = self.queue.current().map(|id| Resume { id, spot, state });
+        self.path = self.queue.current_path().map(|p| p.to_path_buf());
+    }
+
+    /// Hàng đợi vừa có thể bị sửa. Bài đang chờ không còn là bài hiện tại (bị xoá, hoặc lấy lại
+    /// danh sách trước) thì bài đứng sau nó chờ thay, từ đầu bài.
+    fn follow_resume(&mut self) {
+        let gone = |r: &mut Resume| self.queue.current() != Some(r.id);
+        let Some(r) = self.resume.take_if(gone) else {
+            return;
+        };
+        // Đang mở file cho nó rồi thì `continue_opening` tự sang bài sau.
+        if self.opening.is_none() {
+            if self.queue.current().is_none() {
+                self.queue.advance(false);
+            }
+            self.rest(Spot::START, r.state);
+        }
+    }
+
+    /// Bài vừa nạp bắt đầu ở `spot` thay vì ở đầu. Gọi trước khi mở output: nguồn được tua trước
+    /// khi đẩy mẫu đầu tiên, nên tiếng ra ngay ở đúng chỗ.
+    fn start_at(&mut self, spot: Spot) {
+        let Some(info) = self.source.as_ref().map(|s| s.info()) else {
+            return;
+        };
+        let frame = spot.frame_in(info.sample_rate, info.total_frames);
+        if frame > 0 {
+            self.latched = frame;
+            self.need_resync = true;
+            // Như khi tua: đứng sát cuối bài nên không ra tiếng nào thì cũng không phải file lỗi.
+            self.heard = true;
+        }
+    }
+
     // ---------- chuyển bài ----------
+
+    /// Lệnh Kế/Trước vừa dời hàng đợi sang bài khác: giữ trạng thái phát, tạm dừng hay dừng.
+    fn go(&mut self, dir: Dir) {
+        let state = self.state();
+        if self.source.is_none() && self.waiting_state().is_none() {
+            // Chưa có bài nào được mở (vừa mở lại app): chỉ chọn bài, bấm Phát mới mở file.
+            self.rest(Spot::START, state);
+        } else {
+            self.load(dir, state);
+        }
+    }
 
     /// Nạp bài đang chọn của hàng đợi theo yêu cầu người dùng, từ đầu bài.
     fn load(&mut self, dir: Dir, state: PlayState) {
+        self.resume = None;
         self.failures = 0;
         self.notice = None;
         self.try_load(dir, state);
@@ -607,8 +722,21 @@ impl Worker {
         match loaded {
             Ok(loaded) => {
                 self.queue.mark_failed(id, false);
+                let resume = self.resume.take();
                 self.set_track(loaded, &path, state);
+                if let Some(r) = resume {
+                    self.start_at(r.spot);
+                }
                 self.apply(Event::Opened { state });
+            }
+            // Bài của phiên trước không mở được thì đứng yên: ổ mạng chưa nối mà cứ sang bài kế
+            // thì cả danh sách lần lượt lỗi và mất chỗ đang nghe.
+            Err(msg) if self.resume.is_some() => {
+                self.queue.mark_failed(id, true);
+                self.notice = Some(format!(
+                    "Chưa mở được {} ({msg}). Bấm Phát để thử lại từ chỗ cũ, hoặc Kế để sang bài khác.",
+                    file_name(&path)
+                ));
             }
             Err(msg) => {
                 self.queue.mark_failed(id, true);
@@ -671,8 +799,7 @@ impl Worker {
 
     fn note_failure(&mut self, path: &Path, msg: &str) {
         self.failures += 1;
-        let name = path.file_name().unwrap_or(path.as_os_str());
-        let name = name.to_string_lossy();
+        let name = file_name(path);
         self.notice = Some(if self.failures == 1 {
             format!("Bài lỗi: {name} ({msg})")
         } else {
@@ -1471,6 +1598,8 @@ impl Worker {
         st.volume = self.gain();
         st.awaiting_play = self.awaiting_play;
         st.opening = self.opening.is_some() || self.switching.is_some();
+        st.resume = self.resume.as_ref().map(|r| r.spot);
+        st.restored = self.restored;
         if st.error.as_ref() != self.core.error() {
             st.error = self.core.error().cloned();
         }
