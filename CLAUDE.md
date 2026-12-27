@@ -66,7 +66,7 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - Merge và push main là hai lệnh riêng. Chỉ push sau khi merge thành công và đã xem `git log origin/main..main` đúng những commit dự định.
 
 ## Tiến độ
-- Xong giai đoạn 0 đến 5, đã thử tay đạt trên HiBy FC4. Giai đoạn 6 ở nhánh `feat/playlist`: xong lát 1 (nhớ phiên), chờ người dùng thử tay; chưa làm lát 2 (playlist) và lát 3 (M3U).
+- Xong giai đoạn 0 đến 5, đã thử tay đạt trên HiBy FC4. Giai đoạn 6 ở nhánh `feat/playlist`: xong lát 1 (nhớ phiên), người dùng đã thử tay đạt; đang làm lát 2 (playlist), chưa làm lát 3 (M3U).
 - Đã phát hành v0.1.0 ngày 2026-12-24 (tag `v0.1.0`, giấy phép MIT). Giai đoạn 4 và 5 chưa nằm trong bản phát hành nào; README vẫn mô tả v0.1.0, cập nhật khi phát hành.
 - CHƯA thử: DSD64 bằng nhạc thật (mới có file sin tự tạo), .dff thật, DSD256 trở lên, file nhiều kênh, DAC thứ hai, thư viện trên NAS, rút ổ khi đang quét. Chi tiết: `docs/ARCHITECTURE.md`, mục "Tình trạng thử".
 - Hở khi nối bài theo thiết kế: hai bài khác định dạng; sửa danh sách làm đổi bài kế đã nạp (khoảng 0,1 s).

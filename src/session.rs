@@ -132,9 +132,17 @@ pub struct Loaded {
     pub session: Session,
     /// Báo nhẹ cho người dùng.
     pub notice: Option<String>,
-    /// Số của danh sách trên đĩa. `None`: lần chạy này không được ghi phiên, vì sẽ đè mất một
-    /// phiên còn dùng được.
-    list: Option<u64>,
+    /// `None`: lần chạy này không được ghi phiên, vì sẽ đè mất một phiên còn dùng được.
+    list: Option<ListNo>,
+}
+
+/// Các số danh sách đọc được lúc mở app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ListNo {
+    /// Số lớn nhất ở hai file: số mới phải lớn hơn.
+    last: u64,
+    /// Số trong `session.json`. `None`: không có file dùng được.
+    on_disk: Option<u64>,
 }
 
 pub fn load(files: &Files) -> Loaded {
@@ -142,6 +150,10 @@ pub fn load(files: &Files) -> Loaded {
     let place: Option<PlaceJson> = place.and_then(|b| serde_json::from_slice(&b).ok());
     // Số mới phải khác cả số trong file vị trí còn sót lại.
     let last = place.as_ref().map_or(0, |p| p.list);
+    let no_file = ListNo {
+        last,
+        on_disk: None,
+    };
     let untouched = |why: String| Loaded {
         notice: Some(format!("{why} Lần chạy này không lưu phiên.")),
         ..Default::default()
@@ -150,7 +162,7 @@ pub fn load(files: &Files) -> Loaded {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
             return Loaded {
-                list: Some(last),
+                list: Some(no_file),
                 ..Default::default()
             };
         }
@@ -169,7 +181,7 @@ pub fn load(files: &Files) -> Loaded {
                      session.json.bak."
                         .into(),
                 ),
-                list: Some(last),
+                list: Some(no_file),
                 ..Default::default()
             };
         }
@@ -190,7 +202,10 @@ pub fn load(files: &Files) -> Loaded {
     Loaded {
         session,
         notice: None,
-        list: Some(last.max(list)),
+        list: Some(ListNo {
+            last: last.max(list),
+            on_disk: Some(list),
+        }),
     }
 }
 
@@ -240,7 +255,7 @@ impl Files {
 struct Keeper {
     /// Những gì đang có trên đĩa.
     saved: Session,
-    list: u64,
+    list: ListNo,
     /// Bản của hàng đợi đã so với đĩa.
     version: Option<u64>,
     /// Danh sách khác với trên đĩa từ lúc nào.
@@ -263,7 +278,7 @@ fn same_list(a: &SavedQueue, b: &SavedQueue) -> bool {
 
 impl Keeper {
     /// `saved` vừa đọc từ đĩa nên coi như đã ghi: mở rồi đóng app thì không ghi gì.
-    fn new(saved: Session, list: u64) -> Self {
+    fn new(saved: Session, list: ListNo) -> Self {
         Self {
             saved,
             list,
@@ -305,18 +320,20 @@ impl Keeper {
         if !due && !closing {
             return None;
         }
-        Some(match self.changed {
-            Some(_) => Change::Session {
-                list: self.list.wrapping_add(1),
+        // Vị trí phải mang đúng số đang nằm trong `session.json`, nếu không lần mở sau sẽ bỏ qua
+        // nó. File vị trí còn sót lại mang số lớn hơn thì phải ghi lại cả phiên với số mới trước.
+        Some(match self.list.on_disk {
+            Some(list) if self.changed.is_none() && list == self.list.last => Change::Place {
+                list,
+                cursor: q.cursor,
+                spot,
+            },
+            _ => Change::Session {
+                list: self.list.last.wrapping_add(1),
                 session: Session {
                     queue: q.to_saved(),
                     spot,
                 },
-            },
-            None => Change::Place {
-                list: self.list,
-                cursor: q.cursor,
-                spot,
             },
         })
     }
@@ -356,7 +373,10 @@ impl Keeper {
         self.wrote = Some(now);
         match change {
             Change::Session { list, session } => {
-                self.list = list;
+                self.list = ListNo {
+                    last: list,
+                    on_disk: Some(list),
+                };
                 self.saved = session;
                 self.changed = None;
             }
@@ -500,6 +520,16 @@ mod tests {
     impl App {
         /// Mở app khi trên đĩa đang có `s`, và dựng lại phiên như player làm.
         fn launch(s: &Session, list: u64) -> Self {
+            Self::launch_from(
+                s,
+                ListNo {
+                    last: list,
+                    on_disk: Some(list),
+                },
+            )
+        }
+
+        fn launch_from(s: &Session, list: ListNo) -> Self {
             let mut queue = Queue::new(1);
             queue.load(s.queue.clone());
             Self {
@@ -608,7 +638,8 @@ mod tests {
             files.write(&change).expect("ghi");
             let back = load(&files);
             assert_eq!(back.session, session);
-            assert_eq!((back.notice, back.list), (None, Some(n as u64)));
+            let list = back.list.expect("được ghi");
+            assert_eq!((back.notice, list.on_disk), (None, Some(n as u64)));
         }
     }
 
@@ -641,7 +672,8 @@ mod tests {
     fn place_file_is_used_only_for_its_own_list() {
         let dir = tempfile::tempdir().expect("tempdir");
         let files = files(&dir);
-        assert_eq!(load(&files).list, Some(0), "lần đầu mở app");
+        let first = load(&files).list.expect("được ghi");
+        assert_eq!((first.last, first.on_disk), (0, None), "lần đầu mở app");
         let place = |list, secs| Change::Place {
             list,
             cursor: Cursor::At(0),
@@ -664,13 +696,59 @@ mod tests {
             }
             assert_eq!(l.session, want, "{session_list} {place_list}");
             assert!(
-                l.list >= Some(place_list.max(session_list)),
+                l.list
+                    .is_some_and(|n| n.last >= place_list.max(session_list)),
                 "số kế tiếp không được trùng file vị trí còn sót"
             );
         }
         // File vị trí hỏng: dùng chỗ ghi kèm danh sách.
         fs::write(&files.place, "{\"list\":3,").expect("ghi");
         assert_eq!(load(&files).session, sample());
+    }
+
+    /// File vị trí còn sót mang số lớn hơn `session.json`: vị trí ghi trong lần chạy này vẫn phải
+    /// đọc lại được, dù app bị tắt ngang sau bất cứ lần ghi nào.
+    #[test]
+    fn a_place_file_ahead_of_the_session_does_not_swallow_later_places() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = files(&dir);
+        let old = Change::Session {
+            list: 3,
+            session: sample(),
+        };
+        files.write(&old).expect("ghi");
+        let stray = Change::Place {
+            list: 9,
+            cursor: Cursor::At(0),
+            spot: at(10),
+        };
+        files.write(&stray).expect("ghi");
+        let before = fs::read(&files.session).expect("đọc");
+
+        let loaded = load(&files);
+        assert_eq!(loaded.session, sample());
+        let mut app = App::launch_from(&loaded.session, loaded.list.expect("được ghi"));
+        for _ in 0..20 {
+            assert_eq!(app.tick(), None, "chưa bấm gì thì chưa ghi");
+        }
+        assert_eq!(app.close(), None);
+        assert_eq!(fs::read(&files.session).expect("đọc"), before);
+
+        app.state = PlayState::Playing;
+        let mut writes = Vec::new();
+        for _ in 0..40 {
+            if let Some(change) = app.tick() {
+                files.write(&change).expect("ghi");
+                assert_eq!(load(&files).session, app.session(), "{change:?}");
+                writes.push(Some(change));
+            }
+        }
+        assert!(
+            matches!(&writes[0], Some(Change::Session { list: 10, session }) if session.spot.is_some()),
+            "{:?}",
+            writes[0]
+        );
+        assert!(writes.len() > 2 && writes[1..].iter().all(is_place));
     }
 
     #[test]
@@ -990,7 +1068,7 @@ mod tests {
             assert_eq!(loaded.notice, None);
             let list = loaded.list.expect("được ghi");
             let mut on_disk = loaded.session;
-            let mut app = App::launch(&on_disk, list);
+            let mut app = App::launch_from(&on_disk, list);
             assert_eq!(app.close(), None, "vừa mở đã đóng");
             for _ in 0..60 {
                 let ids = app.ids();
