@@ -1,7 +1,8 @@
 //! Player: UI gửi [`Command`] qua hàng đợi, luồng decode thực thi và ghi [`PlayerStatus`].
 //!
-//! Ba luồng: UI -> (mpsc) -> decode -> (rtrb) -> output. Chỉ UI và decode khoá `status`;
-//! luồng output không bao giờ khoá. Mở nguồn và mở output đi qua [`Backends`] để test bằng bản giả.
+//! Ba luồng: UI -> (mpsc) -> decode -> (rtrb) -> output. Chỉ decode, UI và luồng lưu phiên khoá
+//! `status`, mỗi lần chỉ để chép; luồng output không bao giờ khoá. Mở nguồn và mở output đi qua
+//! [`Backends`] để test bằng bản giả.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -21,7 +22,10 @@ mod timeline;
 mod worker;
 
 pub use self::core::{Effect, Event, PlayState, PlayerCore, PlayerError};
-pub use self::queue::{ItemId, Queue, QueueItem, QueueSnapshot, Repeat};
+pub use self::position::Spot;
+pub use self::queue::{
+    Cursor, ItemId, Queue, QueueItem, QueueSnapshot, Repeat, SavedList, SavedQueue,
+};
 
 pub type OpenSourceFn = dyn Fn(&Path) -> Result<Box<dyn Source>, DecodeError> + Send + Sync;
 pub type OpenOutputFn = dyn Fn(
@@ -81,6 +85,14 @@ impl OutputConfig {
 /// "Bài trước" khi đã phát quá chừng này giây thì về đầu bài.
 pub const RESTART_SECS: f64 = 3.0;
 
+/// Những gì của lần chạy trước cần dựng lại.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Session {
+    pub queue: SavedQueue,
+    /// Chỗ đang nghe trong bài đang chọn. `None`: đầu bài.
+    pub spot: Option<Spot>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// Thay hàng đợi rồi nạp bài `start`, kể cả khi shuffle; `None`: bài đầu (shuffle: một bài
@@ -106,6 +118,9 @@ pub enum Command {
     ClearQueue,
     /// Lấy lại hàng đợi vừa bị thay. Bài đang phát vẫn phát nốt, không đụng tới output.
     RestoreQueue,
+    /// Dựng lại phiên trước lúc mở app, rồi chờ [`Command::Play`]: không mở file hay thiết bị nào.
+    /// Bỏ qua nếu đã có danh sách hay đang có bài.
+    RestoreSession(Box<Session>),
     /// Chọn đích danh một bài.
     Jump {
         id: ItemId,
@@ -141,6 +156,7 @@ impl Command {
         matches!(
             self,
             Command::Open { .. }
+                | Command::RestoreSession(_)
                 | Command::Enqueue { .. }
                 | Command::Jump { .. }
                 | Command::Next
@@ -195,6 +211,11 @@ pub struct PlayerStatus {
     pub awaiting_play: bool,
     /// Bài được chọn đang mở (ổ chậm). `path` là bài đó, `info` có thể chưa có.
     pub opening: bool,
+    /// Bài của phiên trước (`path`) chưa được mở file: chỗ sẽ phát tiếp khi người dùng bấm Phát.
+    pub resume: Option<Spot>,
+    /// Đã nhận [`Command::RestoreSession`]. Trước đó hàng đợi trống không có nghĩa là người dùng
+    /// không có danh sách nào: đừng lưu nó đè lên phiên cũ.
+    pub restored: bool,
 }
 
 /// Mẫu của nguồn tới thiết bị đúng từng bit (ngoài các đoạn ramp 5 ms khi mở, seek, pause).
@@ -219,14 +240,22 @@ impl PlayerStatus {
             _ => false,
         }
     }
+    /// Đang đứng ở đâu trong bài, kể cả khi bài của phiên trước chưa được mở.
+    pub fn spot(&self) -> Option<Spot> {
+        match &self.info {
+            Some(i) => Some(Spot {
+                frame: self.position_frames,
+                rate: i.sample_rate,
+                total: i.total_frames,
+            }),
+            None => self.resume,
+        }
+    }
     pub fn position_secs(&self) -> f64 {
-        self.info.as_ref().map_or(0.0, |i| {
-            position::frames_to_secs(self.position_frames, i.sample_rate)
-        })
+        self.spot().map_or(0.0, |s| s.secs())
     }
     pub fn duration_secs(&self) -> Option<f64> {
-        let i = self.info.as_ref()?;
-        Some(position::frames_to_secs(i.total_frames?, i.sample_rate))
+        self.spot()?.total_secs()
     }
 }
 
@@ -275,6 +304,12 @@ impl Player {
     pub fn status(&self) -> PlayerStatus {
         lock(&self.status).clone()
     }
+
+    /// Như [`Self::status`], để đưa cho luồng khác.
+    pub fn status_reader(&self) -> impl Fn() -> PlayerStatus + Send + use<> {
+        let status = self.status.clone();
+        move || lock(&status).clone()
+    }
 }
 
 impl Drop for Player {
@@ -293,13 +328,15 @@ mod gapless_tests;
 #[cfg(test)]
 mod opening_tests;
 #[cfg(test)]
+mod session_tests;
+#[cfg(test)]
 mod tests;
 
-/// Số ngẫu nhiên có seed, cho test của các module khác trong engine.
+/// Số ngẫu nhiên có seed, cho test của các module khác.
 #[cfg(test)]
-pub(in crate::engine) mod testing {
-    pub(in crate::engine) use super::queue::Rng;
-    pub(in crate::engine) use super::tests::random_seed;
+pub(crate) mod testing {
+    pub(crate) use super::queue::Rng;
+    pub(crate) use super::tests::random_seed;
 }
 
 #[cfg(test)]

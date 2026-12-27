@@ -56,7 +56,7 @@ fn new_player() -> (Player, Arc<FakeCtl>) {
 
 /// Seed của test ngẫu nhiên, khác nhau mỗi lần chạy. In ra (chỉ hiện khi test hỏng); chạy lại
 /// đúng chuỗi cũ bằng biến môi trường `TMEDIA_SEED`.
-pub(in crate::engine) fn random_seed() -> u64 {
+pub(crate) fn random_seed() -> u64 {
     let seed = std::env::var("TMEDIA_SEED")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -457,6 +457,28 @@ fn random_commands() {
             "slow-missing",
         ];
         ctl.slow_ms.store(60, Ordering::SeqCst);
+        // Bắt đầu như vừa mở lại app: một bài của phiên trước đang chờ, có thể là bài lỗi.
+        let mut session = |n: u64| {
+            let mut paths = names.map(|n| Path::new(n).into()).to_vec();
+            paths.rotate_left(rnd(n) as usize);
+            Command::RestoreSession(Box::new(Session {
+                queue: SavedQueue {
+                    list: SavedList {
+                        paths,
+                        order: None,
+                        cursor: Cursor::At(rnd(n) as usize),
+                    },
+                    ..Default::default()
+                },
+                spot: Some(Spot {
+                    frame: rnd(80 * u64::from(RATE)),
+                    rate: [RATE, RATE * 4][rnd(2) as usize],
+                    total: None,
+                }),
+            }))
+        };
+        let late = session(names.len() as u64);
+        p.send(session(names.len() as u64));
         for _ in 0..200 {
             let ids: Vec<ItemId> = p.status().queue.items.iter().map(|x| x.id).collect();
             let mut some = |n: u64| -> Vec<ItemId> {
@@ -471,7 +493,8 @@ fn random_commands() {
                     .collect()
             };
             let paths = files(4);
-            let cmd = match rnd(21) {
+            let cmd = match rnd(22) {
+                21 => late.clone(),
                 20 => Command::RestoreQueue,
                 0 => Command::Open {
                     start: [None, Some(2)][rnd(2) as usize],
@@ -1269,24 +1292,44 @@ fn track_played_between_two_worker_ticks_resets_the_failure_count() {
     });
 }
 
+/// Kể từ lần mở file thứ `from`, player đã mở đúng các file `names`.
+fn opened_since(p: &Player, ctl: &FakeCtl, from: usize, names: &[&str]) {
+    let all = || ctl.source_opens.lock().expect("lock").clone();
+    wait_for(p, "mở file", |_| all().len() >= from + names.len());
+    assert_eq!(all()[from..], *names);
+}
+
 #[test]
 fn previous_skips_unopenable_files_backwards_then_turns_around() {
     with_timeout(20, || {
-        let (p, _ctl) = new_player();
+        let (p, ctl) = new_player();
+        let files = || ctl.source_opens.lock().expect("lock").len();
+        // Output đứng yên từ trước khi bấm Trước: nó chạy nhanh gấp 10 lần, máy chậm một chút là đã
+        // nghe quá 3 giây và Trước chỉ về đầu bài.
+        let freeze = |on| ctl.stall.store(on, Ordering::SeqCst);
         open_all(&p, &["a.flac", "missing-1", "missing-2", "b.flac"], true);
         playing(&p, "a.flac");
+        freeze(true);
         p.send(Command::Next);
-        playing(&p, "b.flac");
+        wait_for(&p, "bài b", |s| name_of(s) == "b.flac" && s.info.is_some());
+        let n = files();
         p.send(Command::Previous);
+        opened_since(&p, &ctl, n, &["missing-2", "missing-1", "a.flac"]);
+        freeze(false);
         playing(&p, "a.flac");
-        // Phía trước toàn file lỗi: quay lại bài đang nghe thay vì dừng.
+
+        // Phía trước toàn file lỗi: quay lại bài đang nghe thay vì dừng. Tên bài, trạng thái và
+        // thông báo lỗi đã y như vậy từ trước khi bấm Trước, nên phải nhìn các lần mở file.
         open_all(&p, &["missing-1", "b.flac"], true);
         playing(&p, "b.flac");
+        freeze(true);
+        let (n, before) = (files(), p.status().position_frames);
         p.send(Command::Seek(0.0));
         p.send(Command::Previous);
-        wait_for(&p, "quay lại", |s| {
-            s.notice.is_some() && name_of(s) == "b.flac" && s.state == PlayState::Playing
-        });
+        opened_since(&p, &ctl, n, &["missing-1", "b.flac"]);
+        freeze(false);
+        let s = track_past(&p, "b.flac", before + u64::from(RATE) / 10);
+        assert!(s.notice.is_some_and(|n| n.contains("missing-1")));
     });
 }
 

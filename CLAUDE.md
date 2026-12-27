@@ -14,7 +14,8 @@ Phiên bản crate: xem `Cargo.toml`. Crate mới chỉ thêm khi tới giai đo
 Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Đọc mục liên quan ở đó trước khi sửa engine, player hoặc hàng đợi; đổi cách làm thì cập nhật luôn file đó.
 - `src/engine/`: `decode/` (đọc file, trait `Source`), `dsd2pcm.rs`, `dop.rs`, `output/` (WASAPI, lấp buffer), `player/` (worker, hàng đợi, nối bài)
 - `src/library/`: quét file/thư mục ở luồng nền, thư viện SQLite, đọc thẻ, ảnh bìa. `src/ui/`: giao diện egui, không chứa logic âm thanh, chỉ trả `UiAction`
-- `src/app.rs`, `src/paths.rs`, `src/crash.rs`, `src/settings.rs`; `examples/`: công cụ thử (nghe thử, sinh file thử)
+- `src/playlist/`: playlist, hoàn tác, lưu mỗi playlist một file, kiểm tra bài mất, đọc và xuất M3U; không mở file nhạc
+- `src/app.rs`, `src/session.rs` (nhớ phiên), `src/store.rs` (ghi file dữ liệu, khoá cửa sổ), `src/paths.rs`, `src/crash.rs`, `src/settings.rs`; `examples/`: công cụ thử (nghe thử, sinh file thử)
 
 ## Lệnh
 - Kiểm nhanh: `cargo check -q 2>&1 | tail -40`
@@ -52,8 +53,10 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - Không gọi engine trực tiếp trong code vẽ egui: gửi lệnh qua hàng đợi (tránh E0499).
 - `clipboard_shortcuts: false` làm mất Ctrl+C/X/V trong mọi ô nhập.
 - `settings.json` dùng `#[serde(default)]`. SQLite có số phiên bản schema và migration.
-- Quét thư viện không được làm tải file đám mây: file chưa tải về và thư mục "Không đọc thẻ" thì không mở file nào, kể cả ảnh bìa. Không xoá gì ngoài `covers/`.
-- Dữ liệu: `TMedia-data` cạnh exe (portable) hoặc `%APPDATA%\TMedia` (bản cài).
+- File JSON của app (cài đặt, phiên) chỉ ghi qua `store::write_atomic`, và chỉ ở cửa sổ giữ `Claim`: cửa sổ thứ hai không ghi. Có file mà không đọc được thì không ghi đè.
+- eframe không gọi `ui()` khi cửa sổ thu nhỏ, chỉ gọi `logic()` và `on_exit()`: việc phải chạy đều thì đặt ở luồng riêng hoặc `logic()`.
+- Quét thư viện không được làm tải file đám mây: file chưa tải về và thư mục "Không đọc thẻ" thì không mở file nào, kể cả ảnh bìa. Không xoá gì ngoài `covers/`; riêng playlist chỉ được chuyển file của nó vào `playlists/backup/` và dọn file do TMedia đặt tên nằm ngay trong đó. Ghi ra ngoài thư mục dữ liệu chỉ có `playlist/export.rs`: chỉ file `.m3u8`, đúng chỗ người dùng chọn.
+- Dữ liệu: `TMedia-data` cạnh exe (portable) hoặc `%APPDATA%\TMedia` (bản cài). Thử tay không đụng dữ liệu thật: đặt biến `APPDATA` sang thư mục khác rồi chạy exe.
 - Không dùng tên, logo, icon hay skin của JRiver.
 
 ## Phát hành
@@ -64,7 +67,7 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - Merge và push main là hai lệnh riêng. Chỉ push sau khi merge thành công và đã xem `git log origin/main..main` đúng những commit dự định.
 
 ## Tiến độ
-- Xong giai đoạn 0 đến 5, đã thử tay đạt trên HiBy FC4. Kế tiếp: giai đoạn 6 (playlist, nhớ phiên), chưa bắt đầu.
-- Đã phát hành v0.1.0 ngày 2026-12-24 (tag `v0.1.0`, giấy phép MIT). Giai đoạn 4 và 5 chưa nằm trong bản phát hành nào; README vẫn mô tả v0.1.0, cập nhật khi phát hành.
+- Xong giai đoạn 0 đến 6, người dùng đã thử tay đạt (âm thanh trên HiBy FC4). Kế tiếp: phát hành v0.2.0, rồi giai đoạn 7.
+- Đã phát hành v0.1.0 ngày 2026-12-24 (tag `v0.1.0`, giấy phép MIT). Giai đoạn 4 đến 6 chưa nằm trong bản phát hành nào; README vẫn mô tả v0.1.0, cập nhật khi phát hành.
 - CHƯA thử: DSD64 bằng nhạc thật (mới có file sin tự tạo), .dff thật, DSD256 trở lên, file nhiều kênh, DAC thứ hai, thư viện trên NAS, rút ổ khi đang quét. Chi tiết: `docs/ARCHITECTURE.md`, mục "Tình trạng thử".
 - Hở khi nối bài theo thiết kế: hai bài khác định dạng; sửa danh sách làm đổi bài kế đã nạp (khoảng 0,1 s).

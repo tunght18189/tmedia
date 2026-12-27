@@ -123,6 +123,8 @@ pub struct FakeCtl {
     pub slow_ms: AtomicUsize,
     /// Mọi lần mở file, kể cả lần hỏng.
     pub source_opens: Mutex<Vec<String>>,
+    /// Không file nào mở được: ổ chưa nối.
+    pub offline: AtomicBool,
 }
 
 struct FakeOutput {
@@ -302,7 +304,7 @@ fn open_fake_source(
         };
         thread::sleep(Duration::from_millis(ms));
     }
-    if name.contains("missing") {
+    if name.contains("missing") || ctl.offline.load(Ordering::SeqCst) {
         return Err(DecodeError::Io(io::Error::new(
             io::ErrorKind::NotFound,
             "không có file",

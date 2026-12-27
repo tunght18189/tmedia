@@ -8,6 +8,7 @@ use eframe::egui;
 use egui::{Color32, Rect, Sense, TextWrapMode, pos2, vec2};
 
 use super::covers::Covers;
+use super::playlist_view::add_menu;
 use super::{UiAction, WARN};
 use crate::engine::player::position::format_time;
 use crate::library::db::{RootRow, TagState};
@@ -15,6 +16,8 @@ use crate::library::drive::DriveKind;
 use crate::library::fold::Query;
 use crate::library::model::{Album, Cover, Library, Track, Unread};
 use crate::library::worker::{LibraryCmd, LibraryState};
+use crate::playlist::ShelfView;
+use crate::playlist::model::Song;
 
 const VIRTUAL_WHY: &str = "Đây là ổ ảo (đám mây) hoặc TMedia không chắc là ổ thật. Đọc thẻ ở đây \
      có thể tải cả file nhạc về máy, nên chỉ dùng tên file và thư mục.";
@@ -52,6 +55,7 @@ struct Cx<'a> {
     state: &'a LibraryState,
     lib: &'a Library,
     can_play: bool,
+    shelf: &'a ShelfView<'a>,
 }
 
 /// Một dòng trong danh sách bài.
@@ -61,8 +65,8 @@ enum Line {
 }
 
 /// Rộng từ đây thì danh sách nghệ sĩ/thể loại nằm cạnh danh sách album.
-const TWO_COLUMNS: f32 = 720.0;
-const GROUP_WIDTH: f32 = 230.0;
+pub(super) const TWO_COLUMNS: f32 = 720.0;
+pub(super) const GROUP_WIDTH: f32 = 230.0;
 
 /// Cạnh nhỏ nhất của bìa trong lưới, và khoảng cách giữa các ô.
 const TILE: f32 = 150.0;
@@ -77,7 +81,7 @@ const NO_TAGS_KEPT: &str = "Một thư mục cũ đang đặt \"Không đọc th
 const GONE: &str = "Không truy cập được file. Kiểm tra ổ đĩa rồi quét lại.";
 const GET_COVER: &str = "Lấy ảnh bìa album này";
 const CHECKING: &str = "Đang kiểm tra lại ổ… Khi bài hết mờ thì nhấp đúp lại để phát.";
-const WAIT: &str = "Chưa phát được lúc này: đang tìm thiết bị hoặc đang thử DoP.";
+pub(super) const WAIT: &str = "Chưa phát được lúc này: đang tìm thiết bị hoặc đang thử DoP.";
 
 #[derive(Debug, Default)]
 pub struct LibraryView {
@@ -117,7 +121,7 @@ pub fn format_size(bytes: u64) -> String {
 }
 
 /// "DSD64", "FLAC 96 kHz/24", hoặc đuôi file khi chưa đọc thẻ.
-fn format_name(t: &Track) -> String {
+pub(super) fn format_name(t: &Track) -> String {
     let mut s = t.format();
     if t.tags.dsd_rate.is_some() {
         return s;
@@ -152,7 +156,7 @@ fn read_album_label(u: Unread) -> String {
 
 /// Bấm nút, bỏ qua cú thứ hai của một lần nhấp đúp: nhấp đúp vào album mở trang album, và cú thứ
 /// hai rơi vào nút vừa hiện ra dưới con trỏ.
-fn pressed(resp: &egui::Response) -> bool {
+pub(super) fn pressed(resp: &egui::Response) -> bool {
     resp.clicked() && !resp.double_clicked() && !resp.triple_clicked()
 }
 
@@ -187,7 +191,7 @@ fn read_album_button(ui: &mut egui::Ui, cx: &Cx, t: &Track, actions: &mut Vec<Ui
 }
 
 /// Danh sách cuộn, chỉ vẽ các dòng đang thấy.
-fn rows(
+pub(super) fn rows(
     ui: &mut egui::Ui,
     salt: impl egui::AsIdSalt,
     count: usize,
@@ -281,6 +285,7 @@ impl LibraryView {
         ui: &mut egui::Ui,
         s: &LibraryState,
         can_play: bool,
+        shelf: &ShelfView,
         actions: &mut Vec<UiAction>,
     ) {
         if let Some(why) = &s.disabled {
@@ -357,6 +362,7 @@ impl LibraryView {
             state: s,
             lib,
             can_play,
+            shelf,
         };
         self.details(ui, &cx, actions);
         self.covers.begin(ui.ctx(), s.version);
@@ -756,11 +762,14 @@ impl LibraryView {
             let add = add.on_disabled_hover_text(why);
             if let Some((paths, start)) = ready {
                 if pressed(&play) {
-                    actions.push(UiAction::PlayFromLibrary { paths, start });
+                    actions.push(UiAction::PlayPaths { paths, start });
                 } else if pressed(&add) {
-                    actions.push(UiAction::AddFromLibrary(paths));
+                    actions.push(UiAction::AddPaths(paths));
                 }
             }
+            // Cả bài đang không truy cập được: ổ chưa cắm không có nghĩa là bài không thuộc album.
+            let all = || a.tracks.iter().map(|&i| Song::of(&lib.tracks[i])).collect();
+            add_menu(ui, cx.shelf, &a.title, all, actions);
             if let Some(&t) = a.tracks.first() {
                 read_album_button(ui, cx, &lib.tracks[t], actions);
             }
@@ -841,7 +850,7 @@ impl LibraryView {
                     } else if !cx.can_play {
                         self.notice = Some(WAIT);
                     } else if let Some((paths, start)) = lib.playable(lib.album_of[i], Some(i)) {
-                        actions.push(UiAction::PlayFromLibrary { paths, start });
+                        actions.push(UiAction::PlayPaths { paths, start });
                     } else {
                         self.notice = Some(GONE);
                     }
@@ -873,8 +882,9 @@ impl LibraryView {
                     .add_enabled(cx.can_play && !t.missing, add)
                     .on_disabled_hover_text(if t.missing { GONE } else { WAIT });
                 if pressed(&add) {
-                    actions.push(UiAction::AddFromLibrary(vec![t.path.clone()]));
+                    actions.push(UiAction::AddPaths(vec![t.path.clone()]));
                 }
+                add_menu(ui, cx.shelf, "", || vec![Song::of(t)], actions);
                 if self.open.is_none() {
                     if pressed(&ui.button("Xem album")) {
                         self.open = Some(t.id);
@@ -1086,7 +1096,7 @@ fn draw_row(ui: &egui::Ui, rect: Rect, t: &Track, selected: bool) {
 }
 
 /// Chữ phụ; trên nền chọn thì dùng màu thường cho đủ tương phản.
-fn faded(visuals: &egui::Visuals, selected: bool) -> Color32 {
+pub(super) fn faded(visuals: &egui::Visuals, selected: bool) -> Color32 {
     if selected {
         visuals.text_color()
     } else {
@@ -1095,7 +1105,12 @@ fn faded(visuals: &egui::Visuals, selected: bool) -> Color32 {
 }
 
 /// Các cột: chữ, bề rộng theo phần của dòng, màu.
-fn draw_columns(ui: &egui::Ui, rect: Rect, selected: bool, columns: &[(String, f32, Color32)]) {
+pub(super) fn draw_columns(
+    ui: &egui::Ui,
+    rect: Rect,
+    selected: bool,
+    columns: &[(String, f32, Color32)],
+) {
     if selected {
         let fill = ui.visuals().selection.bg_fill;
         ui.painter().rect_filled(rect, 0.0, fill);
@@ -1166,7 +1181,9 @@ mod tests {
             };
             let mut actions = Vec::new();
             let mut out = self.ctx.run_ui(input, |ui| {
-                self.view.draw(ui, &self.state, self.can_play, &mut actions);
+                let shelf = super::super::tests::shelf();
+                self.view
+                    .draw(ui, &self.state, self.can_play, &shelf, &mut actions);
             });
             out.textures_delta.clear();
             let texts = out.shapes.iter().filter_map(|s| match &s.shape {
@@ -1301,7 +1318,7 @@ mod tests {
     }
     fn ca(start: Option<usize>) -> UiAction {
         let rels = ["Ca\\CD1\\01.flac", "Ca\\CD2\\01.flac", "Ca\\CD2\\02.flac"];
-        UiAction::PlayFromLibrary {
+        UiAction::PlayPaths {
             paths: rels.map(path).to_vec(),
             start,
         }
@@ -1344,15 +1361,15 @@ mod tests {
         s.click_exact("Ca khúc");
         assert!(s.has("Đĩa 1") && s.has("Đĩa 2"));
         assert_eq!(s.click("Phát album"), [ca(None)]);
-        let UiAction::PlayFromLibrary { paths, .. } = ca(None) else {
+        let UiAction::PlayPaths { paths, .. } = ca(None) else {
             unreachable!()
         };
         let add = s.click("Thêm album vào danh sách phát");
-        assert_eq!(add, [UiAction::AddFromLibrary(paths)]);
+        assert_eq!(add, [UiAction::AddPaths(paths)]);
         assert_eq!(s.double("Hạ trắng"), [ca(Some(1))]);
         let add = s.click("Thêm bài này");
         let one = vec![path("Ca\\CD2\\01.flac")];
-        assert_eq!(add, [UiAction::AddFromLibrary(one)]);
+        assert_eq!(add, [UiAction::AddPaths(one)]);
         s.can_play = false;
         assert_eq!(s.click("Phát album"), []);
         s.click("← Quay lại");
@@ -1370,7 +1387,7 @@ mod tests {
         let mut s = tracks_screen(state);
         assert_eq!(s.double("Hạ trắng"), []);
         assert!(s.has(GONE));
-        let want = UiAction::PlayFromLibrary {
+        let want = UiAction::PlayPaths {
             paths: vec![path("Ca\\CD1\\01.flac"), path("Ca\\CD2\\02.flac")],
             start: Some(1),
         };

@@ -1,5 +1,43 @@
 //! Tính vị trí phát và điểm seek. Hàm thuần.
 
+/// Một chỗ trong bài, đếm theo frame của tần số `rate`. Lưu phiên bằng số nguyên này chứ không
+/// bằng giây, để đọc ra rồi ghi lại bao nhiêu lần cũng không trôi.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spot {
+    pub frame: u64,
+    pub rate: u32,
+    /// Độ dài bài, nếu biết.
+    pub total: Option<u64>,
+}
+
+impl Spot {
+    /// Đầu một bài chưa mở bao giờ nên chưa biết gì về nó.
+    pub const START: Self = Self {
+        frame: 0,
+        rate: 1,
+        total: None,
+    };
+
+    pub fn secs(&self) -> f64 {
+        frames_to_secs(self.frame, self.rate)
+    }
+
+    pub fn total_secs(&self) -> Option<f64> {
+        Some(frames_to_secs(self.total?, self.rate))
+    }
+
+    /// Chỗ này trong file vừa mở ở tần số `rate`, dài `total` frame. File nay ngắn hơn (đã bị
+    /// thay) thì về đầu bài.
+    pub fn frame_in(&self, rate: u32, total: Option<u64>) -> u64 {
+        let frame = rescale(self.frame, self.rate, rate);
+        if total.is_some_and(|t| frame > t) {
+            0
+        } else {
+            frame
+        }
+    }
+}
+
 /// Frame sang giây.
 pub fn frames_to_secs(frames: u64, rate: u32) -> f64 {
     if rate == 0 {
@@ -127,6 +165,36 @@ mod tests {
         assert_eq!(current_position(9000, 5000, Some(10_000)), 10_000);
         assert_eq!(current_position(u64::MAX, 5, None), u64::MAX);
         assert_eq!(current_position(0, 0, Some(0)), 0);
+    }
+
+    #[test]
+    fn spot_in_the_opened_file() {
+        let spot = |frame, rate| Spot {
+            frame,
+            rate,
+            total: None,
+        };
+        assert_eq!(
+            spot(12_345, 44_100).frame_in(44_100, Some(12_345)),
+            12_345,
+            "cùng tần số thì đúng từng frame, kể cả ở cuối bài"
+        );
+        // Đã phát qua DoP (176,4 kHz), nay mở bản PCM 88,2 kHz.
+        assert_eq!(spot(200_001, 176_400).frame_in(88_200, None), 100_000);
+        for (saved, rate, total) in [
+            (spot(501, 100), 100, 500),
+            (spot(u64::MAX, 1), 192_000, 1_000_000),
+            (spot(500, 0), 44_100, 1_000_000),
+            (spot(5, 100), 100, 0),
+        ] {
+            assert_eq!(saved.frame_in(rate, Some(total)), 0, "{saved:?}");
+        }
+        assert_eq!((Spot::START.secs(), Spot::START.total_secs()), (0.0, None));
+        let s = Spot {
+            total: Some(441_000),
+            ..spot(66_150, 44_100)
+        };
+        assert_eq!((s.secs(), s.total_secs()), (1.5, Some(10.0)));
     }
 
     #[test]
