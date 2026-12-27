@@ -1,8 +1,13 @@
 # TMedia
 
-Trình phát nhạc hi-res cho Windows 64-bit, tập trung vào DSD (.dsf, .dff) và phát PCM bit-perfect.
+Trình phát nhạc hi-res và quản lý thư viện cho Windows 64-bit, tập trung vào DSD (.dsf, .dff) và phát PCM
+bit-perfect.
 
-Đây là bản đầu tiên: mở và phát từng file một. Chưa có danh sách phát và thư viện nhạc.
+- Phát FLAC, ALAC, WAV, MP3, AAC, Ogg Vorbis và DSD; WASAPI Exclusive và DoP cho DAC có hỗ trợ
+- Chuyển bài liền mạch (gapless), trộn bài, lặp
+- Thư viện theo nghệ sĩ, album, thể loại, có ảnh bìa và tìm kiếm không cần gõ dấu
+- Playlist, nhập và xuất M3U
+- Mở lại app thấy đúng danh sách, bài và vị trí đang nghe
 
 ## Tải và chạy
 
@@ -12,13 +17,35 @@ Tải ở trang [Releases](https://github.com/tunght18189/tmedia/releases):
 |---|---|
 | `TMedia-Setup.exe` | Muốn cài đặt, có lối tắt trong Start. Không cần quyền Administrator |
 | `TMedia.exe` | Muốn chạy ngay, không cài |
-| `TMedia-Portable.exe` | Muốn cài đặt của app nằm cạnh file exe, ví dụ trên USB |
+| `TMedia-Portable.exe` | Muốn dữ liệu của app nằm cạnh file exe, ví dụ trên USB |
 | `TMedia-Portable.zip` | Như trên, đóng gói sẵn thành thư mục |
 
 File chưa ký số nên Windows SmartScreen có thể cảnh báo khi mở lần đầu. Nếu bạn tải từ đúng trang trên,
 bấm **More info** (Thông tin thêm) rồi **Run anyway** (Vẫn chạy).
 
-Để phát nhạc: bấm **Mở file…**, hoặc kéo thả một file vào cửa sổ. Phím Space để phát hoặc tạm dừng.
+Nâng cấp: đóng TMedia rồi chạy bộ cài mới, không cần gỡ bản cũ. Bản portable thì chép file exe mới đè lên file
+cũ và giữ nguyên thư mục `TMedia-data`.
+
+## Dùng hằng ngày
+
+**Đang phát.** Bấm **Mở file…** hoặc **Mở thư mục…** để thay danh sách; kéo thả file, thư mục hoặc file M3U vào
+cửa sổ để thêm vào cuối. Nhấp đúp để phát một bài, kéo để đổi thứ tự, Delete để xoá khỏi danh sách, Space để phát
+hoặc tạm dừng. Lỡ thay mất danh sách thì bấm **Khôi phục danh sách trước**.
+
+**Mở lại app.** TMedia hiện lại danh sách, bài và vị trí của lần trước nhưng không tự phát: bấm **Phát** để nghe
+tiếp.
+
+**Thư viện.** Bấm **Thư mục…** để thêm thư mục nhạc. TMedia đọc thẻ và ảnh bìa ở nền, và chỉ đọc lại những file đã
+đổi. File trên đám mây chưa tải về thì không bị tải. Đánh dấu **Không đọc thẻ** cho thư mục mà bạn không muốn
+TMedia mở file nào khi quét.
+
+**Playlist.** Tạo ở thẻ Playlist, hoặc bằng **Lưu thành playlist…** ở Đang phát và **Thêm vào playlist…** ở Thư
+viện. Bài đang không truy cập được (ví dụ ổ USB đã rút) hiện mờ và được bỏ qua khi phát. Xoá nhầm thì bấm **Hoàn
+tác**, dùng được tới khi đóng app.
+
+**M3U.** Thả file `.m3u` hoặc `.m3u8` vào thẻ Playlist, hoặc bấm **Nhập M3U…**, để tạo playlist. Bấm **Xuất M3U8…**
+để ghi playlist ra file, với đường dẫn tương đối (chép cùng thư mục nhạc đi nơi khác vẫn dùng được) hoặc đường
+dẫn đầy đủ.
 
 ## Cảnh báo âm lượng
 
@@ -69,22 +96,30 @@ DoP chỉ bật được tới mức bạn đã xác nhận. File DSD cao hơn m
 - Bản portable: thư mục `TMedia-data` cạnh file exe
 - Nếu không ghi được vào các chỗ trên: `%TEMP%\TMedia`
 
-Trong đó có `settings.json` (cài đặt) và `crash.log` (chỉ có khi app gặp lỗi nghiêm trọng). Gỡ cài đặt không xoá
-thư mục `%APPDATA%\TMedia`. TMedia không ghi vào file nhạc của bạn.
+| Tên | Chứa gì |
+|---|---|
+| `settings.json` | Cài đặt, cấu hình từng thiết bị |
+| `session.json`, `session-pos.json` | Danh sách, bài và vị trí đang nghe |
+| `library.db`, `covers` | Thư viện và ảnh bìa thu nhỏ. Mất thì quét lại là có |
+| `playlists` | Mỗi playlist một file; `backup` bên trong giữ bản cũ và playlist đã xoá |
+| `crash.log` | Chỉ có khi app gặp lỗi nghiêm trọng |
+
+Gỡ cài đặt không xoá thư mục `%APPDATA%\TMedia`. TMedia không ghi vào file nhạc của bạn.
 
 ## Chưa thử
 
 Đã nghe thử trên một DAC (HiBy FC4) với PCM 44,1/48/96 kHz và file .dsf DSD128. Những phần sau đã có trong app
 nhưng chưa thử bằng file hoặc thiết bị thật:
 
-- File DSD64, DSD256 và DSD512; file .dff; file nhiều kênh
-- DoP ở DSD64 và DSD256
+- File DSD64 (mới thử bằng file tự tạo), DSD256 và DSD512; file .dff; file nhiều kênh
+- DoP ở DSD256
 - Các DAC khác
+- Thư viện và playlist có nhạc trên NAS; rút ổ trong lúc đang quét
 
 ## Chưa hỗ trợ
 
-- Danh sách phát, chuyển bài liền mạch (gapless), thư viện nhạc
-- Hiện thẻ nhạc và ảnh bìa, EQ, ReplayGain
+- EQ, ReplayGain, crossfade, sửa thẻ nhạc
+- Phím media, mở file nhạc bằng TMedia từ Explorer (nháy đúp)
 - ASIO, DSD native, DoP trên DSD256
 - DFF nén DST, SACD ISO, file .dsd thô, Opus
 
