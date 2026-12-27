@@ -483,6 +483,8 @@ impl Store {
 
     /// Thử ghi lại ngay những gì đang lỗi.
     pub fn retry(&self) {
+        // Lỗi cũ hết hiệu lực, để `wait_saved` chờ kết quả của lần thử này.
+        self.shared.lock().error = None;
         if let Some(tx) = &self.tx {
             let _ = tx.send(Msg::Retry);
         }
@@ -513,8 +515,14 @@ impl Store {
 }
 
 impl Drop for Store {
-    /// Ghi nốt những gì chưa ghi. Đĩa treo thì thôi, không giữ app lại mãi.
     fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl Store {
+    /// Ghi nốt những gì chưa ghi rồi thôi hẳn. Đĩa treo thì thôi, không giữ app lại mãi.
+    pub fn finish(&mut self) {
         self.tx = None;
         let guard = self.shared.lock();
         let waiting = |s: &mut State| !s.ended && s.saved != self.sent;

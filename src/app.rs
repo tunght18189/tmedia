@@ -19,6 +19,9 @@ use crate::library::covers;
 use crate::library::scan::{AUDIO_EXTS, Found, Origin, Scan};
 use crate::library::worker::{Access, LibraryCmd, LibraryHandle, LibraryState};
 use crate::paths::AppPaths;
+use crate::playlist::Shelf;
+use crate::playlist::check::Probe;
+use crate::playlist::model::{PlaylistCmd, PlaylistId, Song};
 use crate::session;
 use crate::settings::{DeviceProfile, LibraryFolder, Settings};
 use crate::store::{self, Claim};
@@ -26,7 +29,7 @@ use crate::ui::about::{self, About};
 use crate::ui::devices::{DeviceLoader, DeviceSel, resolve};
 use crate::ui::dop_dialog::{self, DopDialogAction, DopTest};
 use crate::ui::library_view::LibraryView;
-use crate::ui::{UiAction, UiState, UiView, slider_to_gain};
+use crate::ui::{Tab, UiAction, UiState, UiView, slider_to_gain};
 
 /// Icon cửa sổ và thanh tác vụ (icon của file exe do `build.rs` nhúng).
 const WINDOW_ICON: &[u8] = include_bytes!("../assets/tmedia-256.png");
@@ -48,6 +51,11 @@ const CLOSING_WINDOW: Duration = Duration::from_millis(500);
 
 const SECOND_WINDOW: &str =
     "TMedia đang mở ở cửa sổ khác: cửa sổ này không lưu cài đặt và danh sách phát.";
+const LISTS_LOCKED: &str =
+    "TMedia đang mở ở cửa sổ khác: ở cửa sổ này playlist chỉ xem và phát, không sửa được.";
+
+/// Đóng app mà playlist chưa ghi xong thì chờ chừng này rồi mới hỏi người dùng.
+const LAST_SAVE: Duration = Duration::from_millis(1500);
 
 /// Những gì đọc từ đĩa trước khi mở cửa sổ.
 pub struct Startup {
@@ -61,6 +69,7 @@ pub struct Startup {
     session: session::Loaded,
     session_files: session::Files,
     library_path: PathBuf,
+    playlists_dir: PathBuf,
     /// File trên dòng lệnh.
     files: Vec<PathBuf>,
 }
@@ -94,6 +103,7 @@ impl Startup {
             session,
             session_files,
             library_path: paths.library_file(),
+            playlists_dir: paths.playlists_dir(),
             files,
         }
     }
@@ -155,6 +165,8 @@ enum Dest {
     Replace { start: Option<usize> },
     /// Thêm vào cuối.
     Append,
+    /// Thêm vào cuối một playlist.
+    Playlist(PlaylistId),
 }
 
 /// Dùng những gì chọn được vào việc gì.
@@ -206,6 +218,13 @@ pub struct TMediaApp {
     about: Option<About>,
     tone: Option<ToneJob>,
     library: LibraryHandle,
+    shelf: Shelf,
+    /// Cửa sổ đang được chọn ở khung hình trước.
+    was_focused: bool,
+    /// Người dùng muốn đóng app nhưng playlist chưa ghi xong.
+    closing: bool,
+    /// Đã đồng ý đóng và bỏ những thay đổi chưa ghi được.
+    discard: bool,
     /// Phiên bản thư viện đã đối chiếu với cài đặt.
     library_seen: u64,
     startup_scan: StartupScan,
@@ -221,8 +240,11 @@ impl TMediaApp {
             session,
             session_files,
             library_path,
+            playlists_dir,
             files,
         } = startup;
+        let locked = claim.is_none().then(|| LISTS_LOCKED.to_string());
+        let shelf = Shelf::open(playlists_dir, locked, Probe::real());
         let device_id = settings.output_device_id.clone();
         let config = device_id
             .as_deref()
@@ -251,6 +273,10 @@ impl TMediaApp {
             session: Some(session.session),
             saver,
             library,
+            shelf,
+            was_focused: true,
+            closing: false,
+            discard: false,
             library_seen: 0,
             startup_scan: StartupScan::default(),
             ui,
@@ -297,9 +323,10 @@ impl TMediaApp {
         (!wait.is_zero()).then_some(wait)
     }
 
-    /// Ghi nốt cài đặt và phiên, rồi nhường quyền ghi cho cửa sổ mở sau.
+    /// Ghi nốt cài đặt, playlist và phiên, rồi nhường quyền ghi cho cửa sổ mở sau.
     fn close(&mut self) {
         self.save_settings();
+        self.shelf.close();
         self.saver = None;
         self.settings_path = None;
         self.claim = None;
@@ -402,8 +429,10 @@ impl TMediaApp {
     /// Mọi đường mở file từ đĩa đều qua đây. Mở mới (không phải thêm) thì bỏ các lần quét cũ.
     fn scan(&mut self, inputs: Vec<PathBuf>, dest: Dest, origin: Origin) {
         self.notice = None;
-        if dest != Dest::Append {
-            self.scans.clear();
+        if matches!(dest, Dest::Replace { .. }) {
+            // Bài đang thêm vào playlist thì vẫn phải tới nơi.
+            let keep = |(d, _): &(Dest, Scan)| matches!(d, Dest::Playlist(_));
+            self.scans.retain(keep);
         }
         match Scan::spawn(inputs, origin) {
             Ok(s) => self.scans.push_back((dest, s)),
@@ -426,8 +455,14 @@ impl TMediaApp {
                 continue;
             }
             let (paths, autoplay) = (found.files, self.autoplay());
+            if let Dest::Playlist(id) = dest {
+                let lib = self.library.state().library;
+                let songs = paths.iter().map(|p| Song::find(&lib, p)).collect();
+                self.edit_playlist(PlaylistCmd::Add(id, songs));
+                continue;
+            }
             self.player.send(match dest {
-                Dest::Append => Command::Enqueue { paths, autoplay },
+                Dest::Append | Dest::Playlist(_) => Command::Enqueue { paths, autoplay },
                 Dest::Replace { start } => Command::Open {
                     paths,
                     start,
@@ -533,6 +568,132 @@ impl TMediaApp {
         }
     }
 
+    /// Sửa playlist, chọn playlist vừa tạo hay vừa lấy lại, và báo khi kết quả nằm ở thẻ khác.
+    fn edit_playlist(&mut self, cmd: PlaylistCmd) {
+        if let Some(why) = self.shelf.locked() {
+            self.notice = Some(why.to_string());
+            return;
+        }
+        let shows = matches!(
+            cmd,
+            PlaylistCmd::Create { .. } | PlaylistCmd::Duplicate(_) | PlaylistCmd::Undo(_)
+        );
+        let done = match &cmd {
+            PlaylistCmd::Create { .. } => Some("Đã tạo playlist".to_string()),
+            PlaylistCmd::Add(_, songs) => Some(format!("Đã thêm {} bài vào", songs.len())),
+            _ => None,
+        };
+        let Some(id) = self.shelf.apply(cmd) else {
+            return;
+        };
+        if shows {
+            self.ui.playlists.selected = Some(id);
+        }
+        if self.ui.tab != Tab::Playlists
+            && let (Some(done), Some(p)) = (done, self.shelf.lists().get(id))
+        {
+            self.notice = Some(format!("{done} \"{}\".", p.name));
+        }
+    }
+
+    /// Thả file vào thẻ Playlist: thêm vào playlist đang xem.
+    fn drop_on_playlist(&mut self, paths: Vec<PathBuf>) {
+        let shown = self.ui.playlists.selected;
+        let shown = shown.filter(|id| self.shelf.lists().get(*id).is_some());
+        self.notice = match (self.shelf.locked(), shown) {
+            (Some(why), _) => Some(why.to_string()),
+            (None, None) => Some("Mở một playlist rồi mới thả file vào.".to_string()),
+            (None, Some(id)) => return self.scan(paths, Dest::Playlist(id), Origin::Drop),
+        };
+    }
+
+    /// Gọi khi cửa sổ sắp đóng: có được đóng luôn không. Playlist chưa ghi xong thì chờ một chút.
+    fn may_close(&mut self) -> bool {
+        if self.discard {
+            return true;
+        }
+        let until = Instant::now() + LAST_SAVE;
+        while self.is_adding() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+            self.poll_scans();
+        }
+        if !self.shelf.is_saved() {
+            self.shelf.retry();
+            let left = until.saturating_duration_since(Instant::now());
+            self.shelf.wait_saved(left);
+        }
+        self.closing = !self.is_settled();
+        !self.closing
+    }
+
+    /// Còn file vừa thả vào playlist chưa quét xong.
+    fn is_adding(&self) -> bool {
+        let mut scans = self.scans.iter();
+        scans.any(|(dest, _)| matches!(dest, Dest::Playlist(_)))
+    }
+
+    /// Mọi thay đổi của playlist đã nằm trên đĩa.
+    fn is_settled(&self) -> bool {
+        self.shelf.is_saved() && !self.is_adding()
+    }
+
+    /// Hộp hiện khi muốn đóng app mà còn thay đổi chưa ghi được.
+    fn closing_dialog(&mut self, ctx: &egui::Context) {
+        if !self.closing {
+            return;
+        }
+        if self.is_settled() {
+            self.closing = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let error = self.shelf.view().error;
+        let modal = egui::Modal::new(egui::Id::unique("chua-luu-playlist")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Playlist chưa được lưu");
+            match &error {
+                Some(e) => ui.colored_label(crate::ui::WARN, e),
+                None => {
+                    ui.horizontal(|ui| (ui.spinner(), ui.label("Đang lưu…")).1)
+                        .inner
+                }
+            };
+            ui.label("Đóng lúc này thì các thay đổi chưa lưu sẽ mất.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let retry = egui::Button::new("Thử lại");
+                if ui.add_enabled(error.is_some(), retry).clicked() {
+                    self.shelf.retry();
+                }
+                let discard = ui.button("Đóng và bỏ thay đổi").clicked();
+                (discard, ui.button("Không đóng").clicked())
+            })
+            .inner
+        });
+        let (discard, stay) = modal.inner;
+        if discard {
+            self.discard = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if discard || stay || modal.should_close() {
+            self.closing = false;
+        }
+    }
+
+    /// Việc phải chạy cả khi cửa sổ thu nhỏ.
+    fn tick(&mut self, ctx: &egui::Context) {
+        if let Some(wait) = self.save_volume(Instant::now()) {
+            ctx.request_repaint_after(wait);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.may_close() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // Đang thu nhỏ thì hộp hỏi không hiện ra được.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+    }
+
     fn handle(&mut self, action: UiAction) {
         match action {
             UiAction::About => self.about = Some(About::default()),
@@ -542,7 +703,7 @@ impl TMediaApp {
             }
             UiAction::PickLibraryFolder => self.pick(true, PickFor::Library),
             UiAction::Library(cmd) => self.library.send(cmd),
-            UiAction::PlayFromLibrary { paths, start } => {
+            UiAction::PlayPaths { paths, start } => {
                 if self.library_can_play() {
                     // Lần mở thư mục đang chờ không được ghi đè lựa chọn mới hơn này.
                     self.scans.clear();
@@ -555,12 +716,15 @@ impl TMediaApp {
                     });
                 }
             }
-            UiAction::AddFromLibrary(paths) => {
+            UiAction::AddPaths(paths) => {
                 if self.library_can_play() {
                     // Đi cùng đường với các lần thêm khác để giữ đúng thứ tự người dùng bấm.
                     self.scan(paths, Dest::Append, Origin::CommandLine);
                 }
             }
+            UiAction::Playlist(cmd) => self.edit_playlist(cmd),
+            UiAction::AskNewPlaylist { name, songs } => self.ui.playlists.ask_new(name, songs),
+            UiAction::RecheckPlaylist => self.shelf.show(self.ui.playlists.selected, true),
             UiAction::LibraryAsList(on) => {
                 self.settings.library_as_list = on;
                 self.save_settings();
@@ -615,18 +779,24 @@ impl TMediaApp {
             && self.about.is_none()
             && !self.ui.queue.is_asking()
             && !self.ui.library.is_asking()
+            && !self.ui.playlists.is_asking()
+            && !self.closing
         {
             self.player.send(Command::TogglePause);
         }
 
-        // Kéo thả file hoặc thư mục: luôn thêm vào cuối.
+        // Kéo thả file hoặc thư mục: luôn thêm vào cuối danh sách đang phát, hoặc playlist đang xem.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             let files = i.raw.dropped_files.iter();
             files.map(|f| f.path().to_path_buf()).collect()
         });
         // Đang thử DoP thì thiết bị phải để trống cho sin.
         if !dropped.is_empty() && self.dop_test.is_none() {
-            self.scan(dropped, Dest::Append, Origin::Drop);
+            if self.ui.tab == Tab::Playlists {
+                self.drop_on_playlist(dropped);
+            } else {
+                self.scan(dropped, Dest::Append, Origin::Drop);
+            }
         }
 
         // Hộp thoại mở file (chạy ở luồng riêng).
@@ -668,6 +838,14 @@ impl TMediaApp {
         self.poll_scans();
         let library = self.library.state();
         self.sync_library_folders(&library);
+
+        self.shelf.poll();
+        let focused = ctx.input(|i| i.focused);
+        let shown = self.ui.playlists.selected;
+        let shown = shown.filter(|_| self.ui.tab == Tab::Playlists);
+        // Quay lại cửa sổ: có thể vừa cắm hay rút ổ.
+        self.shelf.show(shown, focused && !self.was_focused);
+        self.was_focused = focused;
         let save_error = self.saver.as_ref().and_then(|s| s.error());
 
         let view = UiView {
@@ -682,8 +860,9 @@ impl TMediaApp {
                 .then(|| self.scans.iter().map(|(_, s)| s.count()).sum()),
             notice: self.notice.as_deref(),
             not_saving: self.not_saving.as_deref().or(save_error.as_deref()),
-            dialog_open: self.dop_test.is_some() || self.about.is_some(),
+            dialog_open: self.dop_test.is_some() || self.about.is_some() || self.closing,
             library: &library,
+            shelf: self.shelf.view(),
             library_can_play: self.library_can_play(),
         };
         let actions = crate::ui::draw_main(ui, &mut self.ui, &view);
@@ -691,6 +870,7 @@ impl TMediaApp {
             self.handle(a);
         }
 
+        self.closing_dialog(&ctx);
         self.dop_dialog(&ctx, device_free(&status));
         if self.about.as_mut().is_some_and(|a| about::draw(&ctx, a)) {
             self.about = None;
@@ -707,6 +887,8 @@ impl TMediaApp {
             || self.dialog.is_some()
             || self.dop_test.is_some()
             || !self.scans.is_empty()
+            || self.closing
+            || self.shelf.is_checking()
             || library.progress.is_some()
             || library.covers.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 250 }));
@@ -716,9 +898,7 @@ impl TMediaApp {
 impl eframe::App for TMediaApp {
     /// Khác với `ui()`, được gọi cả khi cửa sổ thu nhỏ.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some(wait) = self.save_volume(Instant::now()) {
-            ctx.request_repaint_after(wait);
-        }
+        self.tick(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1032,7 +1212,7 @@ mod tests {
             assert_eq!(s.awaiting_play, dop, "còn lời nhắc vặn nhỏ");
             assert_eq!(s.volume, if dop { 1.0 } else { 0.25 });
 
-            app.handle(UiAction::AddFromLibrary(desk.music(&["z.flac"])));
+            app.handle(UiAction::AddPaths(desk.music(&["z.flac"])));
             run_until(&mut app, |s| s.queue.items.len() == 4);
             app.handle(UiAction::Exclusive(false));
             app.handle(UiAction::SelectDevice(None));
@@ -1104,7 +1284,7 @@ mod tests {
         second.handle(UiAction::SelectDevice(Some(dac())));
         second.handle(UiAction::Exclusive(true));
         second.handle(UiAction::LibraryAsList(true));
-        second.handle(UiAction::AddFromLibrary(desk.music(&["z.flac"])));
+        second.handle(UiAction::AddPaths(desk.music(&["z.flac"])));
         run_until(&mut second, |s| s.queue.items.len() == 1);
         exit(second);
         assert_eq!(desk.saved(), before);
@@ -1166,6 +1346,213 @@ mod tests {
             session.contains(r#""order":null"#),
             "phiên thì vẫn lưu: {session}"
         );
+    }
+
+    fn songs(desk: &Desk, names: &[&str]) -> Vec<Song> {
+        let lib = crate::library::model::Library::default();
+        let paths = desk.music(names);
+        paths.iter().map(|p| Song::find(&lib, p)).collect()
+    }
+
+    fn create(desk: &Desk, name: &str, names: &[&str]) -> UiAction {
+        UiAction::Playlist(PlaylistCmd::Create {
+            name: name.into(),
+            songs: songs(desk, names),
+        })
+    }
+
+    /// Mở app và chờ playlist đọc xong.
+    fn launch_ready(desk: &Desk) -> TMediaApp {
+        let mut app = desk.launch(&[]);
+        app.on_devices(Ok(vec![]));
+        while app.shelf.view().loading {
+            run_until(&mut app, |_| true);
+        }
+        app
+    }
+
+    fn look(app: &TMediaApp) -> Vec<(String, Vec<String>)> {
+        let titles = |p: &crate::playlist::model::Playlist| {
+            let all = p.entries.iter();
+            all.map(|e| e.song.title.to_string()).collect()
+        };
+        let lists = app.shelf.lists().lists().iter();
+        lists.map(|p| (p.name.clone(), titles(p))).collect()
+    }
+
+    /// Một nhịp của eframe khi người dùng bấm nút đóng cửa sổ; trả các lệnh gửi cho cửa sổ.
+    fn ask_to_close(app: &mut TMediaApp) -> Vec<egui::ViewportCommand> {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        window.events.push(egui::ViewportEvent::Close);
+        window.minimized = Some(true);
+        let out = ctx.run_logic(&input, |ctx| app.tick(ctx));
+        let mut commands = out.viewport_commands;
+        commands.remove(&egui::ViewportId::ROOT).unwrap_or_default()
+    }
+
+    #[test]
+    fn closing_right_after_editing_a_playlist_loses_nothing() {
+        let desk = Desk::new();
+        let mut app = launch_ready(&desk);
+        app.handle(create(&desk, "A", &["a.flac", "b.flac", "a.flac"]));
+        let id = app.ui.playlists.selected.expect("chọn playlist vừa tạo");
+        assert_eq!(ask_to_close(&mut app), [], "ghi kịp thì đóng luôn");
+        assert!(app.shelf.is_saved());
+        app.handle(UiAction::Playlist(PlaylistCmd::Rename(id, "B".into())));
+        // Kể cả khi eframe đóng mà không hỏi trước.
+        exit(app);
+        let app = launch_ready(&desk);
+        let want = ["a", "b", "a"].map(String::from).to_vec();
+        assert_eq!(look(&app), [("B".to_string(), want)]);
+        exit(app);
+        assert!(desk.opened().is_empty(), "không mở file nào");
+    }
+
+    #[test]
+    fn a_playlist_that_cannot_be_saved_keeps_the_window_open() {
+        use egui::ViewportCommand as V;
+        let desk = Desk::new();
+        let mut app = launch_ready(&desk);
+        app.handle(create(&desk, "A", &["a.flac"]));
+        assert_eq!(ask_to_close(&mut app), []);
+        let blocker = desk.paths().playlists_dir().join("pl-1.json.tmp");
+        fs::create_dir(&blocker).expect("mkdir");
+        let id = app.ui.playlists.selected.expect("có");
+        app.handle(UiAction::Playlist(PlaylistCmd::Rename(id, "B".into())));
+        let got = ask_to_close(&mut app);
+        assert_eq!(got, [V::CancelClose, V::Minimized(false), V::Focus]);
+        assert!(app.closing);
+        let error = app.shelf.view().error.expect("có báo");
+        assert!(error.contains("\"B\""), "{error}");
+
+        // Ghi được rồi thì tự đóng, không phải bấm lại.
+        fs::remove_dir(&blocker).expect("rmdir");
+        app.shelf.retry();
+        assert!(app.shelf.wait_saved(Duration::from_secs(20)));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands.contains(&V::Close), "{commands:?}");
+        assert_eq!(ask_to_close(&mut app), []);
+
+        // Người dùng chọn bỏ thay đổi thì đóng thật.
+        fs::create_dir(&blocker).expect("mkdir");
+        app.handle(UiAction::Playlist(PlaylistCmd::Rename(id, "C".into())));
+        assert!(ask_to_close(&mut app).contains(&V::CancelClose));
+        app.discard = true;
+        assert_eq!(ask_to_close(&mut app), []);
+        exit(app);
+        fs::remove_dir(&blocker).expect("rmdir");
+        let app = launch_ready(&desk);
+        assert_eq!(look(&app)[0].0, "B");
+        exit(app);
+    }
+
+    #[test]
+    fn viewing_a_playlist_opens_no_file_and_plays_the_right_entry() {
+        let desk = Desk::new();
+        let mut app = launch_ready(&desk);
+        let names = ["mat.flac", "a.flac", "b.flac", "a.flac"];
+        app.handle(create(&desk, "A", &names));
+        app.ui.tab = Tab::Playlists;
+        run_until(&mut app, |_| true);
+        while app.shelf.is_checking() {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let missing = app.shelf.view().missing;
+        assert_eq!(missing.len(), 1, "file không có");
+        assert!(desk.opened().is_empty(), "xem thì không mở file nào");
+
+        desk.stall.store(true, Ordering::SeqCst);
+        let list = app.shelf.lists().lists()[0].clone();
+        let (paths, start) = list
+            .playable(&missing, Some(list.entries[3].id))
+            .expect("phát được");
+        app.handle(UiAction::PlayPaths { paths, start });
+        let s = run_until(&mut app, |s| s.opening);
+        assert_eq!(names_at(&s), (vec!["a.flac", "b.flac", "a.flac"], 2));
+        exit(app);
+        desk.stall.store(false, Ordering::SeqCst);
+    }
+
+    /// Tên các bài trong hàng đợi, và chỗ của bài hiện tại.
+    fn names_at(s: &PlayerStatus) -> (Vec<&str>, usize) {
+        let all = s.queue.items.iter();
+        let names = all.filter_map(|i| i.path.file_name()?.to_str()).collect();
+        let at = s
+            .queue
+            .items
+            .iter()
+            .position(|i| Some(i.id) == s.queue.current);
+        (names, at.expect("có bài hiện tại"))
+    }
+
+    #[test]
+    fn files_dropped_on_a_playlist_go_into_it() {
+        let desk = Desk::new();
+        let mut app = launch_ready(&desk);
+        app.handle(create(&desk, "A", &["a.flac"]));
+        let id = app.ui.playlists.selected.expect("có");
+        app.ui.tab = Tab::Playlists;
+        app.drop_on_playlist(desk.music(&["c.flac", "b.flac"]));
+        while app.shelf.lists().get(id).expect("có").entries.len() < 3 {
+            run_until(&mut app, |_| true);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(look(&app)[0].1, ["a", "b", "c"]);
+        assert!(
+            app.player.status().queue.items.is_empty(),
+            "không đụng hàng đợi"
+        );
+        // Thả rồi đóng ngay, chưa kịp quét: vẫn không mất.
+        app.drop_on_playlist(desk.music(&["d.flac"]));
+        let other = desk.music(&["e.flac"]);
+        app.scan(other, Dest::Replace { start: None }, Origin::Drop);
+        assert_eq!(
+            app.scans.len(),
+            2,
+            "mở danh sách khác không huỷ việc thêm bài"
+        );
+        assert_eq!(ask_to_close(&mut app), []);
+        assert_eq!(look(&app)[0].1, ["a", "b", "c", "d"]);
+        assert!(app.shelf.is_saved());
+        app.ui.playlists.selected = None;
+        app.drop_on_playlist(desk.music(&["c.flac"]));
+        assert!(app.notice.is_some() && !app.is_adding());
+        exit(app);
+    }
+
+    #[test]
+    fn the_second_window_only_looks_at_playlists() {
+        let desk = Desk::new();
+        let mut first = launch_ready(&desk);
+        first.handle(create(&desk, "A", &["a.flac", "b.flac"]));
+        assert!(first.shelf.wait_saved(Duration::from_secs(20)));
+        let file = desk.paths().playlists_dir().join("pl-1.json");
+        let before = fs::read(&file).expect("đọc");
+
+        let mut second = launch_ready(&desk);
+        assert_eq!(look(&second).len(), 1);
+        assert_eq!(second.shelf.locked(), Some(LISTS_LOCKED));
+        let id = second.shelf.lists().lists()[0].id;
+        for cmd in [
+            PlaylistCmd::Rename(id, "B".into()),
+            PlaylistCmd::Delete(id),
+            PlaylistCmd::Duplicate(id),
+            PlaylistCmd::Add(id, songs(&desk, &["c.flac"])),
+        ] {
+            second.notice = None;
+            second.handle(UiAction::Playlist(cmd));
+            assert_eq!(second.notice.as_deref(), Some(LISTS_LOCKED));
+        }
+        assert_eq!(look(&second)[0].0, "A");
+        assert_eq!(ask_to_close(&mut second), []);
+        exit(second);
+        assert_eq!(fs::read(&file).expect("đọc"), before);
+        exit(first);
     }
 
     #[test]

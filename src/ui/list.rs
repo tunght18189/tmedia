@@ -235,6 +235,20 @@ impl<I: Copy + Eq + Hash> ListView<I> {
         self.sel.ordered(items)
     }
 
+    pub fn is_selected(&self, id: I) -> bool {
+        self.sel.ids.contains(&id)
+    }
+
+    /// Dòng mà Enter sẽ mở.
+    pub fn target(&self, items: &[impl Row<Id = I>]) -> Option<I> {
+        self.sel.target(items)
+    }
+
+    /// Lấy các dòng đang chọn để xoá, chuyển vùng chọn sang dòng bên cạnh.
+    pub fn take_selected(&mut self, items: &[impl Row<Id = I>]) -> Vec<I> {
+        self.sel.take_for_removal(items)
+    }
+
     /// Phím khi danh sách có focus. Trả dòng cần cuộn tới.
     fn keys(
         &mut self,

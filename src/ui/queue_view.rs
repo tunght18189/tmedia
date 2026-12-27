@@ -41,6 +41,10 @@ impl QueueView {
         self.sel.count()
     }
 
+    pub fn is_selected(&self, id: ItemId) -> bool {
+        self.sel.is_selected(id)
+    }
+
     /// Bấm "Xoá hết".
     pub fn clear_pressed(&mut self, q: &QueueSnapshot, actions: &mut Vec<UiAction>) {
         if q.items.len() > CONFIRM_ABOVE {

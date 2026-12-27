@@ -117,16 +117,17 @@ impl Shelf {
         }
     }
 
+    /// Đóng app: ghi nốt, sau đó không ghi gì nữa.
+    pub fn close(&mut self) {
+        self.store.finish();
+    }
+
     pub fn is_checking(&self) -> bool {
         self.checker.is_busy()
     }
 
     pub fn is_saved(&self) -> bool {
         self.store.is_saved()
-    }
-
-    pub fn save_error(&self) -> Option<String> {
-        self.store.error()
     }
 
     pub fn wait_saved(&self, limit: Duration) -> bool {

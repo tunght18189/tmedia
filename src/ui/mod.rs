@@ -9,7 +9,7 @@ use eframe::egui;
 use crate::engine::decode::{StreamInfo, StreamKind, dsd_multiple};
 use crate::engine::output::{DeviceInfo, ShareMode};
 use crate::engine::player::position::{format_time, fraction_of};
-use crate::engine::player::{Command, ItemId, PlayState, PlayerStatus, Repeat, Spot};
+use crate::engine::player::{Command, ItemId, PlayState, PlayerStatus, QueueItem, Repeat, Spot};
 use crate::settings::{DOP_LEVELS, DeviceProfile};
 
 pub mod about;
@@ -18,20 +18,27 @@ pub mod devices;
 pub mod dop_dialog;
 pub mod library_view;
 mod list;
+pub mod playlist_view;
 pub mod queue_view;
 
 use crate::library::worker::{LibraryCmd, LibraryState};
+use crate::playlist::ShelfView;
+use crate::playlist::model::{PlaylistCmd, Song};
 use library_view::LibraryView;
+use playlist_view::PlaylistView;
 use queue_view::QueueView;
 
 const KEY_HINT: &str =
     "Space: phát/tạm dừng · Enter: phát bài đang chọn · Delete: xoá khỏi danh sách";
 
+const PLAYLIST_KEYS: &str = "Space: phát/tạm dừng · Enter: phát từ bài đang chọn · \
+     Delete: xoá khỏi playlist · Kéo: đổi thứ tự";
+
 const OPENING: &str = "Đang mở…";
 const RESTORE: &str = "Khôi phục danh sách trước";
 
 /// Màu cảnh báo.
-const WARN: egui::Color32 = egui::Color32::from_rgb(230, 160, 60);
+pub(crate) const WARN: egui::Color32 = egui::Color32::from_rgb(230, 160, 60);
 
 /// Phiên bản hiện ở góc cửa sổ, vd. "v0.1.0".
 const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -49,11 +56,19 @@ pub enum UiAction {
     CancelScan,
     Library(LibraryCmd),
     /// Thay danh sách phát bằng các bài này; `start`: bài phát trước tiên.
-    PlayFromLibrary {
+    PlayPaths {
         paths: Vec<PathBuf>,
         start: Option<usize>,
     },
-    AddFromLibrary(Vec<PathBuf>),
+    AddPaths(Vec<PathBuf>),
+    Playlist(PlaylistCmd),
+    /// Hỏi tên rồi tạo playlist gồm các bài này. `name`: tên gợi ý.
+    AskNewPlaylist {
+        name: String,
+        songs: Vec<Song>,
+    },
+    /// Hỏi lại đĩa xem các bài của playlist đang xem còn đó không.
+    RecheckPlaylist,
     /// Đổi giữa danh sách chữ và lưới bìa.
     LibraryAsList(bool),
     /// Huỷ lần quét thư viện hoặc tạo ảnh bìa đang chạy.
@@ -238,6 +253,7 @@ pub fn hold_notice(s: &PlayerStatus) -> Option<&'static str> {
 pub enum Tab {
     #[default]
     Playing,
+    Playlists,
     Library,
 }
 
@@ -249,6 +265,7 @@ pub struct UiState {
     pub volume: f32,
     pub queue: QueueView,
     pub library: LibraryView,
+    pub playlists: PlaylistView,
     pub tab: Tab,
 }
 
@@ -259,6 +276,7 @@ impl UiState {
             volume: volume.clamp(0.0, 1.0),
             queue: QueueView::default(),
             library: LibraryView::default(),
+            playlists: PlaylistView::default(),
             tab: Tab::default(),
         }
     }
@@ -285,6 +303,7 @@ pub struct UiView<'a> {
     /// Có hộp thoại của app đang mở: danh sách không nhận phím.
     pub dialog_open: bool,
     pub library: &'a LibraryState,
+    pub shelf: ShelfView<'a>,
     /// Phát được từ thư viện: đã có danh sách thiết bị và không đang thử DoP.
     pub library_can_play: bool,
 }
@@ -306,6 +325,7 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let text = egui::RichText::new(match state.tab {
                         Tab::Playing => KEY_HINT,
+                        Tab::Playlists => PLAYLIST_KEYS,
                         Tab::Library => "Space: phát/tạm dừng",
                     })
                     .weak();
@@ -317,6 +337,7 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         let s = view.status;
         ui.horizontal(|ui| {
             ui.selectable_value(&mut state.tab, Tab::Playing, "Đang phát");
+            ui.selectable_value(&mut state.tab, Tab::Playlists, "Playlist");
             ui.selectable_value(&mut state.tab, Tab::Library, "Thư viện");
         });
         ui.separator();
@@ -356,7 +377,12 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         if let Some(n) = &s.notice {
             ui.colored_label(warn, n);
         }
-        for n in [view.notice, view.not_saving].into_iter().flatten() {
+        // Chưa lưu được playlist thì báo ở mọi thẻ.
+        let unsaved = view.shelf.error.as_deref();
+        for n in [view.notice, view.not_saving, unsaved]
+            .into_iter()
+            .flatten()
+        {
             ui.colored_label(warn, n);
         }
         if let Some(t) = hold_notice(s) {
@@ -459,12 +485,32 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
             }
         });
 
-        if state.tab == Tab::Library {
-            ui.separator();
-            state
-                .library
-                .draw(ui, view.library, view.library_can_play, &mut actions);
-            return;
+        match state.tab {
+            Tab::Playing => {}
+            Tab::Playlists => {
+                ui.separator();
+                if view.scanning.is_some() {
+                    ui.horizontal(|ui| draw_scanning(ui, view, &mut actions));
+                }
+                let cx = playlist_view::Cx {
+                    shelf: &view.shelf,
+                    library: &view.library.library,
+                    library_version: view.library.version,
+                    can_play: view.library_can_play,
+                    keys: !view.dialog_open,
+                };
+                return state.playlists.draw(ui, &cx, &mut actions);
+            }
+            Tab::Library => {
+                ui.separator();
+                return state.library.draw(
+                    ui,
+                    view.library,
+                    view.library_can_play,
+                    &view.shelf,
+                    &mut actions,
+                );
+            }
         }
 
         // Thiết bị.
@@ -519,6 +565,7 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         ui.separator();
         draw_queue(ui, state, view, &mut actions);
     });
+    state.playlists.dialogs(ui.ctx(), &view.shelf, &mut actions);
     actions
 }
 
@@ -554,15 +601,37 @@ fn draw_queue(ui: &mut egui::Ui, state: &mut UiState, view: &UiView, actions: &m
             text.push_str(&format!(" · chọn {}", state.queue.selected()));
         }
         ui.weak(text);
-        if let Some(n) = view.scanning {
-            ui.spinner();
-            ui.label(format!("Đang quét: {n} file"));
-            if ui.button("Huỷ quét").clicked() {
-                actions.push(UiAction::CancelScan);
+        if !q.items.is_empty() {
+            let lib = &view.library.library;
+            let find = |i: &QueueItem| Song::find(lib, &i.path);
+            if state.queue.selected() > 0 {
+                let chosen = || {
+                    let on = q.items.iter().filter(|i| state.queue.is_selected(i.id));
+                    on.map(find).collect()
+                };
+                playlist_view::add_menu(ui, &view.shelf, "", chosen, actions);
+            }
+            if playlist_view::edit_button(ui, &view.shelf, "Lưu thành playlist…", true) {
+                actions.push(UiAction::AskNewPlaylist {
+                    name: "Danh sách đang phát".into(),
+                    songs: q.items.iter().map(find).collect(),
+                });
             }
         }
+        draw_scanning(ui, view, actions);
     });
-    state.queue.draw(ui, q, !view.dialog_open, actions);
+    let keys = !view.dialog_open && !state.playlists.is_asking();
+    state.queue.draw(ui, q, keys, actions);
+}
+
+/// Đang quét các file vừa thả hay vừa chọn.
+fn draw_scanning(ui: &mut egui::Ui, view: &UiView, actions: &mut Vec<UiAction>) {
+    let Some(n) = view.scanning else { return };
+    ui.spinner();
+    ui.label(format!("Đang quét: {n} file"));
+    if ui.button("Huỷ quét").clicked() {
+        actions.push(UiAction::CancelScan);
+    }
 }
 
 /// Exclusive và DoP của thiết bị đang chọn. `can` = false khi dùng "mặc định của Windows" hoặc
@@ -623,12 +692,28 @@ fn draw_output_options(
 mod tests {
     use super::*;
     use crate::engine::output::{NegotiatedFormat, SampleLayout, WireFormat};
+    use crate::playlist::model::Playlists;
+
+    /// Kệ playlist trống, sửa được.
+    pub(super) fn shelf() -> ShelfView<'static> {
+        static LISTS: std::sync::LazyLock<Playlists> = std::sync::LazyLock::new(Playlists::default);
+        ShelfView {
+            lists: &LISTS,
+            loading: false,
+            locked: None,
+            notices: &[],
+            missing: Default::default(),
+            checking: false,
+            error: None,
+        }
+    }
 
     fn view_of(status: &PlayerStatus) -> UiView<'_> {
         static LIBRARY: std::sync::LazyLock<LibraryState> =
             std::sync::LazyLock::new(LibraryState::default);
         UiView {
             library: &LIBRARY,
+            shelf: shelf(),
             library_can_play: true,
             status,
             devices: &[],
@@ -815,7 +900,7 @@ mod tests {
             ..Default::default()
         };
         let notice = hold_notice(&status).expect("có lời nhắc");
-        for tab in [Tab::Playing, Tab::Library] {
+        for tab in [Tab::Playing, Tab::Playlists, Tab::Library] {
             let mut state = UiState::new(0.3);
             state.tab = tab;
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -835,7 +920,7 @@ mod tests {
     fn not_saving_is_shown_on_every_tab() {
         let ctx = egui::Context::default();
         let status = PlayerStatus::default();
-        for tab in [Tab::Playing, Tab::Library] {
+        for tab in [Tab::Playing, Tab::Playlists, Tab::Library] {
             let mut state = UiState::new(0.3);
             state.tab = tab;
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {

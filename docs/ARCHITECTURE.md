@@ -1,6 +1,6 @@
 # Kiến trúc TMedia
 
-Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5, lát 1 của giai đoạn 6), chuyển từ `CLAUDE.md` sang. Quy tắc bắt buộc về âm thanh, an toàn âm lượng, push và phát hành nằm ở [CLAUDE.md](../CLAUDE.md); chỗ nào khác nhau thì theo CLAUDE.md. Đọc mục liên quan trước khi sửa mã phần đó.
+Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5, lát 1 và 2 của giai đoạn 6), chuyển từ `CLAUDE.md` sang. Quy tắc bắt buộc về âm thanh, an toàn âm lượng, push và phát hành nằm ở [CLAUDE.md](../CLAUDE.md); chỗ nào khác nhau thì theo CLAUDE.md. Đọc mục liên quan trước khi sửa mã phần đó.
 
 ## Bản đồ mã nguồn
 - `src/engine/decode/`: `symphonia_source.rs`, `dsf.rs`, `dff.rs`, `dsd_io.rs` (phần chung); trả về chung trait `Source` (1 frame = 1 mẫu mỗi kênh; DSD: 1 bit mỗi kênh). `open()` luôn trả PCM. File cắt cụt là hết bài; lỗi đọc thật là `DecodeError::Io`
@@ -15,6 +15,7 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5, lát
 - `examples/decode_check.rs` (giải mã thử file), `examples/output_check.rs` (liệt kê thiết bị, phát sin thử kênh/pause/flush/drained, thêm `exclusive`), `examples/device_probe.rs` (hỏi định dạng Exclusive, không phát tiếng), `examples/dop_check.rs` (nghe thử DoP: sin nhỏ, chờ gõ xác nhận, rồi file thật)
 - `src/engine/gapless_files.rs` và `examples/gapless_gen.rs`: tạo cặp file sin -30 dBFS cắt đôi (WAV, DSF lẻ bit) để thử nối bài; không phát tiếng, không ghi đè. `examples/gapless_check.rs`: phát các cặp đó (Shared, hoặc thêm `dop`), có hỏi xác nhận trước khi phát
 - `build.rs` + winresource (chỉ build-dependency): nhúng `assets/tmedia.ico` và thông tin file vào exe. `assets/tmedia-256.png`: icon cửa sổ
+- `src/playlist/`: `model.rs` (playlist, lệnh sửa, hoàn tác, thuần), `store.rs` (mỗi playlist một file, luồng `tmedia-playlist`), `check.rs` (bài còn truy cập được không), `mod.rs` (`Shelf`: gộp cả ba cho app). `src/ui/playlist_view.rs`: thẻ Playlist
 - `src/app.rs` (vòng đời cửa sổ), `src/session.rs` (lưu và đọc phiên), `src/store.rs` (ghi file nguyên vẹn, khoá cửa sổ), `src/paths.rs` (portable/APPDATA/TEMP), `src/crash.rs`, `src/settings.rs`
 
 ## Hàng đợi
@@ -36,6 +37,16 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5, lát
 - `settings.json` được ghi lúc đổi cài đặt, lúc đóng app (`on_exit`, chạy cả khi đang thu nhỏ) và 2 giây sau khi thanh âm lượng đứng yên (`logic()`, cũng chạy khi thu nhỏ), để app bị tắt ngang thì lần sau không quay về mức to hơn. Không đọc được file (khác với chưa có, khác với JSON hỏng) thì chạy bằng mặc định và không ghi đè: trong đó có mức DoP đã xác nhận.
 - App gửi `RestoreSession` khi đã có danh sách thiết bị, trước mọi lần quét đang chờ. File trên dòng lệnh vì vậy thay danh sách cũ và để lại nút khôi phục; nó luôn phát từ file đầu tiên, kể cả khi đang trộn. "Thử DoP" khi bài của phiên trước chưa phát thì không gửi `Stop` (`device_free`), vì lệnh đó làm mất chỗ nghe dở.
 - Giới hạn: Windows tắt máy không báo cho app (winit 0.30), và mất điện, thì mất tối đa khoảng 10 giây vị trí.
+
+## Playlist
+- **Mô hình:** mỗi mục có `EntryId` riêng, nên một bài có mặt nhiều lần vẫn chọn, kéo, xoá, phát đúng mục. Mục giữ sẵn đường dẫn, tên bài, nghệ sĩ, album, độ dài lúc thêm; thư viện còn bài đó thì ưu tiên thẻ của thư viện (`Library::track_at`). Playlist không tham chiếu gì tới `library.db`.
+- **Hoàn tác:** lùi theo từng playlist; cả app nhớ 20 lần sửa và 20 lần xoá gần nhất, chỉ trong lần chạy này. Hoàn tác việc của playlist này không đụng playlist khác. Tạo và nhân bản không phải bước hoàn tác (xoá là đủ).
+- **Trên đĩa:** `playlists/pl-<n>.json`; bản trước khi sửa ở `playlists/backup/pl-<n>.v<k>.json` (3 bản), playlist đã xoá ở `backup/pl-<n>.deleted-<k>.json` (20 bản, lấy lại bằng cách chép tay về `playlists/pl-<n>.json` khi app đóng). Chỉ dọn file có đúng dạng tên này, nằm ngay trong `backup/`. Không sao lưu được thì không ghi đè. File hỏng: dùng bản sao lưu, giữ file hỏng thành `.bak`. File do bản TMedia mới hơn tạo, hoặc không đọc được: không đụng tới.
+- **Ghi:** mỗi lần sửa gửi ngay cho luồng ghi. Ghi lỗi thì báo ở mọi thẻ, giữ trong bộ nhớ và thử lại.
+- **Đóng app:** `TMediaApp::tick` chạy trong `logic()` (có cả khi thu nhỏ), thấy yêu cầu đóng thì chờ file vừa thả vào playlist quét xong và mọi thay đổi ghi xong, tối đa 1,5 giây. Chưa xong thì huỷ việc đóng, hiện lại cửa sổ và hỏi: Thử lại, Đóng và bỏ thay đổi, Không đóng; ghi được thì tự đóng.
+- **Bài không truy cập được:** `check.rs` hỏi gốc ổ trước, ổ mất thì mờ cả nhóm; sau đó `symlink_metadata` từng file, không mở file nào. Mỗi gốc một luồng nên NAS treo không chặn ổ khác. Hỏi khi mở playlist, khi cửa sổ được chọn lại, khi bấm "Kiểm tra lại file" hoặc nhấp đúp bài mờ.
+- **Phát:** `Playlist::playable` bỏ bài không truy cập được rồi mới tính `start` theo `EntryId`, gửi `UiAction::PlayPaths` như thư viện nên có sẵn `autoplay()` và nút khôi phục. Nhấp đúp bài mờ chỉ kiểm lại và báo, không tự phát.
+- **Cửa sổ thứ hai:** xem và phát được, nút sửa bị khoá kèm lý do. Nó hiện playlist như lúc nó mở, không thấy các sửa đổi sau đó của cửa sổ đầu.
 
 ## Nối bài (gapless)
 - Nối bài: `source`/`path` của Worker là bài ĐANG NGHE, các bài sau nằm trong `timeline`; `settle()` đọc `frames_played` đúng một lần rồi mới suy ra bài, hàng đợi và vị trí. Eof đã gửi thì không gỡ nếu chưa flush, nên chỉ gửi khi không còn gì để nối và ring còn dưới 200 ms.
@@ -113,12 +124,12 @@ Lát 1, nhớ phiên. Chia commit: test chờ lỏng; hàng đợi và player; l
 - [x] **9.** Hai cửa sổ TMedia: cửa sổ thứ hai phát bình thường, không đọc/ghi phiên, không ghi `settings.json` (file này nay được ghi thường xuyên hơn, có thể đè mất cấu hình DoP đã xác nhận). Báo một dòng cho người dùng biết. Chuyển file sang cửa sổ đang mở: để giai đoạn 8.
 
 Lát 2, playlist:
-- [ ] **9b.** Cửa sổ thứ hai: playlist chỉ xem, phát và xuất.
-- [ ] **10.** Lưu tách khỏi `library.db`: dữ liệu thư viện hỏng, gỡ thư mục hay gỡ bài không được làm mất playlist hoặc bài trong playlist.
-- [ ] **11.** Sao lưu trước lần ghi đè đầu tiên của mỗi lần chạy app, giữ 3 bản mỗi playlist. Playlist đã xoá: `playlists/backup/` giữ 20 bản gần nhất, cũ hơn thì dọn. Chỉ xoá file do TMedia đặt tên, nằm ngay trong thư mục đó.
-- [ ] **12.** Tạo, đổi tên, nhân bản, xoá (hỏi lại, hoàn tác được trong phiên). Thêm bài hoặc album từ thư viện và từ danh sách đang phát; "Lưu danh sách đang phát thành playlist". Xoá bài, kéo đổi thứ tự.
-- [ ] **13.** Nhấp đúp một bài trong playlist: thay hàng đợi bằng cả playlist, phát từ bài đó. Dùng lại `Open { start }` và nút khôi phục hiện có. Bài không truy cập được hiện mờ, lọc trước khi tính `start`.
-- [ ] **14.** Cùng một bài được có mặt nhiều lần trong một playlist.
+- [ ] **9b.** Cửa sổ thứ hai: playlist chỉ xem, phát và xuất. (Xem và phát xong ở lát 2; xuất làm cùng lát 3.)
+- [x] **10.** Lưu tách khỏi `library.db`: dữ liệu thư viện hỏng, gỡ thư mục hay gỡ bài không được làm mất playlist hoặc bài trong playlist.
+- [x] **11.** Sao lưu trước lần ghi đè đầu tiên của mỗi lần chạy app, giữ 3 bản mỗi playlist. Playlist đã xoá: `playlists/backup/` giữ 20 bản gần nhất, cũ hơn thì dọn. Chỉ xoá file do TMedia đặt tên, nằm ngay trong thư mục đó.
+- [x] **12.** Tạo, đổi tên, nhân bản, xoá (hỏi lại, hoàn tác được trong phiên). Thêm bài hoặc album từ thư viện và từ danh sách đang phát; "Lưu danh sách đang phát thành playlist". Xoá bài, kéo đổi thứ tự.
+- [x] **13.** Nhấp đúp một bài trong playlist: thay hàng đợi bằng cả playlist, phát từ bài đó. Dùng lại `Open { start }` và nút khôi phục hiện có. Bài không truy cập được hiện mờ, lọc trước khi tính `start`.
+- [x] **14.** Cùng một bài được có mặt nhiều lần trong một playlist.
 
 Lát 3, M3U:
 - [ ] **15.** Nhập `.m3u` và `.m3u8`: đường dẫn tuyệt đối và tương đối, UTF-8 có/không BOM, file `.m3u` cũ không phải UTF-8, dòng `#EXTINF`, dấu `/` và `\`. Bỏ qua địa chỉ http và báo số dòng không tìm thấy file. Không mở file nhạc khi nhập.
@@ -130,6 +141,7 @@ Lát 3, M3U:
 - Đã nghe thử đạt trên HiBy FC4: PCM 44,1/48/96 kHz; DSF DSD128 thật, cả sang PCM lẫn DoP (352800 Hz, 24 bit 3 byte, đèn DAC báo DSD, underrun 0, trễ 0); nối bài PCM, DoP và DSD sang PCM. Bộ cài v0.1.0 đã cài và gỡ thử.
 - Thư viện: người dùng đã thử tay đạt cả 4 lát.
 - Nhớ phiên: đã chạy bản release ở chế độ Shared với file im lặng, âm lượng 0: tắt ngang khi thu nhỏ, mở rồi đóng nhiều lần, bấm Phát tới đúng chỗ, mất file rồi có lại, mở bằng một file, hai cửa sổ, lưu âm lượng khi thu nhỏ. Người dùng đã thử tay đạt (nghe tiếp sau khi mở lại, DoP, tắt ngang, mất file, mở bằng một file, bài trên đám mây, hai cửa sổ). CHƯA thử: NAS thật chưa nối, Windows tắt máy khi đang phát, nghe riêng đường DSD sang PCM sau khi mở lại (đã có test).
+- Playlist: đã chạy bản release với dữ liệu riêng: tạo, nhân bản rồi đóng ngay, mở lại, hai cửa sổ, đóng khi đang thu nhỏ mà ghi lỗi. Đo với 10.000 bài (chưa tính GPU): đọc 24 ms ở luồng nền, file 768 KB; đổi chỗ một bài 2 ms ở luồng giao diện, ghi xong sau 18 ms; khung dài nhất khi kéo 7 ms, khi cuộn 2 ms, khung đầu tiên 10 ms; kiểm tra 10.000 file 0,3 giây ở luồng nền. CHƯA thử: rút ổ USB thật, NAS thật, nghe qua DAC.
 - DSD64, kể cả qua DoP: mới thử bằng file sin tự tạo (`examples/gapless_gen.rs`), CHƯA thử bằng nhạc thật.
 - .dff: CHƯA thử bằng file thật, kể cả thẻ và ảnh nhúng; test chỉ dùng file tự tạo.
 - Thư viện, CHƯA thử: thư mục trên NAS (nhận loại ổ, tốc độ quét, NAS treo, underrun khi vừa quét vừa phát từ NAS); rút ổ khi đang quét (test chỉ giả lập gốc biến mất và lỗi đọc).

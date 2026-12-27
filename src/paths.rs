@@ -40,6 +40,10 @@ impl AppPaths {
         self.data_dir.join("library.db")
     }
 
+    pub fn playlists_dir(&self) -> PathBuf {
+        self.data_dir.join("playlists")
+    }
+
     pub fn session_files(&self) -> session::Files {
         session::Files {
             session: self.data_dir.join("session.json"),
