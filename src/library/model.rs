@@ -103,6 +103,13 @@ pub struct Library {
     pub album_of: Vec<usize>,
     pub artists: Vec<Group>,
     pub genres: Vec<Group>,
+    /// Chỉ số trong `tracks` theo đường dẫn, khoá là [`path_key`].
+    by_path: HashMap<String, usize>,
+}
+
+/// Khoá tra bài theo đường dẫn: Windows không phân biệt hoa thường.
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 /// Các bài chưa đọc thẻ của một album: số bài và tổng dung lượng.
@@ -206,6 +213,8 @@ impl Library {
             },
             false,
         );
+        let keyed = tracks.iter().enumerate();
+        let by_path = keyed.map(|(i, t)| (path_key(&t.path), i)).collect();
         Self {
             roots,
             tracks,
@@ -213,7 +222,12 @@ impl Library {
             album_of,
             artists,
             genres,
+            by_path,
         }
+    }
+
+    pub fn track_at(&self, path: &Path) -> Option<&Track> {
+        self.by_path.get(&path_key(path)).map(|&i| &self.tracks[i])
     }
 
     /// `covers`: file ảnh theo [`Album::key`].
