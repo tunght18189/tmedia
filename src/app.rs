@@ -430,13 +430,39 @@ impl TMediaApp {
     fn scan(&mut self, inputs: Vec<PathBuf>, dest: Dest, origin: Origin) {
         self.notice = None;
         if matches!(dest, Dest::Replace { .. }) {
-            // Bài đang thêm vào playlist thì vẫn phải tới nơi.
-            let keep = |(d, _): &(Dest, Scan)| matches!(d, Dest::Playlist(_));
-            self.scans.retain(keep);
+            self.drop_player_scans();
         }
         match Scan::spawn(inputs, origin) {
             Ok(s) => self.scans.push_back((dest, s)),
             Err(e) => self.notice = Some(format!("Không quét được: {e}")),
+        }
+    }
+
+    /// Bỏ các lần quét dành cho danh sách đang phát, vì người dùng vừa chọn danh sách khác. Bài
+    /// đang thêm vào playlist thì vẫn phải tới nơi.
+    fn drop_player_scans(&mut self) {
+        self.scans
+            .retain(|(dest, _)| matches!(dest, Dest::Playlist(_)));
+    }
+
+    /// Người dùng bấm "Huỷ quét": bỏ hết, và nói rõ playlist nào chưa nhận được bài.
+    fn cancel_scans(&mut self) {
+        let mut names: Vec<String> = Vec::new();
+        for (dest, _) in self.scans.drain(..) {
+            if let Dest::Playlist(id) = dest
+                && let Some(p) = self.shelf.lists().get(id)
+            {
+                let name = format!("\"{}\"", p.name);
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        if !names.is_empty() {
+            self.notice = Some(format!(
+                "Đã huỷ quét: các file vừa thả chưa được thêm vào playlist {}.",
+                names.join(", ")
+            ));
         }
     }
 
@@ -456,6 +482,13 @@ impl TMediaApp {
             }
             let (paths, autoplay) = (found.files, self.autoplay());
             if let Dest::Playlist(id) = dest {
+                if self.shelf.lists().get(id).is_none() {
+                    let n = paths.len();
+                    self.notice = Some(format!(
+                        "Playlist đã bị xoá trong lúc quét: {n} bài vừa thả chưa được thêm vào đâu."
+                    ));
+                    continue;
+                }
                 let lib = self.library.state().library;
                 let songs = paths.iter().map(|p| Song::find(&lib, p)).collect();
                 self.edit_playlist(PlaylistCmd::Add(id, songs));
@@ -706,7 +739,7 @@ impl TMediaApp {
             UiAction::PlayPaths { paths, start } => {
                 if self.library_can_play() {
                     // Lần mở thư mục đang chờ không được ghi đè lựa chọn mới hơn này.
-                    self.scans.clear();
+                    self.drop_player_scans();
                     self.notice = None;
                     let autoplay = self.autoplay();
                     self.player.send(Command::Open {
@@ -730,7 +763,7 @@ impl TMediaApp {
                 self.save_settings();
             }
             UiAction::CancelLibrary => self.library.cancel(),
-            UiAction::CancelScan => self.scans.clear(),
+            UiAction::CancelScan => self.cancel_scans(),
             UiAction::Jump(id) => self.player.send(Command::Jump {
                 id,
                 autoplay: self.autoplay(),
@@ -1522,6 +1555,66 @@ mod tests {
         app.ui.playlists.selected = None;
         app.drop_on_playlist(desk.music(&["c.flac"]));
         assert!(app.notice.is_some() && !app.is_adding());
+        exit(app);
+    }
+
+    #[test]
+    fn playing_something_else_does_not_lose_files_dropped_on_a_playlist() {
+        let desk = Desk::new();
+        let mut app = launch_ready(&desk);
+        app.handle(create(&desk, "A", &["a.flac"]));
+        app.drop_on_playlist(desk.music(&["b.flac"]));
+        let other = desk.music(&["y.flac"]);
+        app.scan(other, Dest::Append, Origin::Drop);
+        app.handle(UiAction::PlayPaths {
+            paths: desk.music(&["z.flac"]),
+            start: None,
+        });
+        assert_eq!(
+            app.scans.len(),
+            1,
+            "chỉ bỏ lần quét cho danh sách đang phát"
+        );
+        let s = run_until(&mut app, |s| !s.queue.items.is_empty());
+        while app.is_adding() {
+            run_until(&mut app, |_| true);
+        }
+        assert_eq!(look(&app)[0].1, ["a", "b"]);
+        assert_eq!(names(&s), ["z.flac"]);
+        exit(app);
+    }
+
+    #[test]
+    fn cancelling_a_scan_says_which_playlist_got_nothing() {
+        let desk = Desk::new();
+        let mut app = launch_ready(&desk);
+        app.scan(desk.music(&["y.flac"]), Dest::Append, Origin::Drop);
+        app.handle(UiAction::CancelScan);
+        assert_eq!((app.scans.len(), app.notice.take()), (0, None));
+
+        app.handle(create(&desk, "A", &["a.flac"]));
+        app.drop_on_playlist(desk.music(&["b.flac"]));
+        app.drop_on_playlist(desk.music(&["c.flac"]));
+        app.scan(desk.music(&["y.flac"]), Dest::Append, Origin::Drop);
+        app.handle(UiAction::CancelScan);
+        assert!(app.scans.is_empty());
+        let notice = app.notice.take().expect("phải báo");
+        assert!(
+            notice.ends_with("chưa được thêm vào playlist \"A\"."),
+            "{notice}"
+        );
+        run_until(&mut app, |_| true);
+        assert_eq!(look(&app)[0].1, ["a"]);
+
+        // Playlist bị xoá trong lúc quét.
+        let id = app.ui.playlists.selected.expect("có");
+        app.drop_on_playlist(desk.music(&["b.flac"]));
+        app.handle(UiAction::Playlist(PlaylistCmd::Delete(id)));
+        while app.is_adding() {
+            run_until(&mut app, |_| true);
+        }
+        let notice = app.notice.take().expect("phải báo");
+        assert!(notice.contains("1 bài vừa thả chưa được thêm"), "{notice}");
         exit(app);
     }
 
