@@ -259,6 +259,8 @@ pub struct TMediaApp {
     closing: bool,
     /// Đã đồng ý đóng và bỏ những thay đổi chưa ghi được.
     discard: bool,
+    /// [`LAST_SAVE`]; test đặt giá trị khác để không phụ thuộc tốc độ máy.
+    last_save: Duration,
     /// Phiên bản thư viện đã đối chiếu với cài đặt.
     library_seen: u64,
     startup_scan: StartupScan,
@@ -311,6 +313,7 @@ impl TMediaApp {
             was_focused: true,
             closing: false,
             discard: false,
+            last_save: LAST_SAVE,
             library_seen: 0,
             startup_scan: StartupScan::default(),
             ui,
@@ -880,7 +883,7 @@ impl TMediaApp {
         if self.discard {
             return true;
         }
-        let until = Instant::now() + LAST_SAVE;
+        let until = Instant::now() + self.last_save;
         while (self.is_adding() || self.is_exporting()) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
             self.poll_scans();
@@ -1340,6 +1343,9 @@ mod tests {
     use crate::engine::output::OutputError;
     use crate::engine::player::Spot;
 
+    /// Thời gian chờ ghi đĩa lúc đóng app, dài hơn hẳn mọi lần ghi.
+    const PATIENT: Duration = Duration::from_secs(60);
+
     /// Chỗ đang nghe dở của phiên trước.
     const AT: Spot = Spot {
         frame: 83 * 44_100 + 7,
@@ -1445,6 +1451,12 @@ mod tests {
             let startup = Startup::read(&self.paths(), self.music(files));
             let mut app = TMediaApp::new(startup, self.backends());
             app.loader = DeviceLoader::default();
+            // Ổ đĩa của máy chạy test có thể rất chậm.
+            app.last_save = PATIENT;
+            *app.shelf.last_write() = PATIENT;
+            if let Some(s) = &mut app.saver {
+                s.last_write = PATIENT;
+            }
             app
         }
     }
@@ -1773,6 +1785,50 @@ mod tests {
         commands.remove(&egui::ViewportId::ROOT).unwrap_or_default()
     }
 
+    /// Các test khác chờ lâu hơn; app thật thì không được đổi.
+    #[test]
+    fn the_real_app_waits_only_briefly_when_closing() {
+        let desk = Desk::new();
+        let startup = Startup::read(&desk.paths(), Vec::new());
+        let mut app = TMediaApp::new(startup, desk.backends());
+        assert_eq!(app.last_save, Duration::from_millis(1500));
+        assert_eq!(*app.shelf.last_write(), Duration::from_secs(5));
+        let session = app.saver.as_ref().map(|s| s.last_write);
+        assert_eq!(session, Some(Duration::from_secs(2)));
+        exit(app);
+    }
+
+    /// Việc ghi treo hẳn, không báo lỗi: hết giờ thì giữ cửa sổ lại, ghi xong thì tự đóng.
+    #[test]
+    fn a_write_that_hangs_keeps_the_window_open() {
+        use egui::ViewportCommand as V;
+        let desk = Desk::new();
+        let mut app = launch_ready(&desk);
+        app.handle(create(&desk, "A", &["a.flac"]));
+        assert!(app.shelf.wait_saved(PATIENT));
+        let (_picked, picking) = mpsc::channel();
+        let id = app.ui.playlists.selected.expect("có");
+        let mut export = app.export_of(id, false, picking).expect("có");
+        let (written, writing) = mpsc::channel();
+        export.step = ExportStep::Writing(desk.dir.path().join("x.m3u8"), writing);
+        app.export = Some(export);
+
+        app.last_save = Duration::from_millis(50);
+        let start = Instant::now();
+        let got = ask_to_close(&mut app);
+        assert_eq!(got, [V::CancelClose, V::Minimized(false), V::Focus]);
+        assert!(start.elapsed() >= app.last_save && app.closing);
+
+        written.send(Ok(export::Report::default())).expect("gửi");
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands.contains(&V::Close), "{commands:?}");
+        assert_eq!(ask_to_close(&mut app), []);
+        exit(app);
+    }
+
     #[test]
     fn closing_right_after_editing_a_playlist_loses_nothing() {
         let desk = Desk::new();
@@ -1811,7 +1867,7 @@ mod tests {
         // Ghi được rồi thì tự đóng, không phải bấm lại.
         fs::remove_dir(&blocker).expect("rmdir");
         app.shelf.retry();
-        assert!(app.shelf.wait_saved(Duration::from_secs(20)));
+        assert!(app.shelf.wait_saved(PATIENT));
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.draw(ui));
         out.textures_delta.clear();
@@ -1971,7 +2027,7 @@ mod tests {
         let desk = Desk::new();
         let mut first = launch_ready(&desk);
         first.handle(create(&desk, "A", &["a.flac", "b.flac"]));
-        assert!(first.shelf.wait_saved(Duration::from_secs(20)));
+        assert!(first.shelf.wait_saved(PATIENT));
         let file = desk.paths().playlists_dir().join("pl-1.json");
         let before = fs::read(&file).expect("đọc");
 
@@ -2140,7 +2196,7 @@ mod tests {
         let desk = Desk::new();
         let mut first = launch_ready(&desk);
         first.handle(create(&desk, "A", &["a.flac", "b.flac", "a.flac"]));
-        assert!(first.shelf.wait_saved(Duration::from_secs(20)));
+        assert!(first.shelf.wait_saved(PATIENT));
         // Cửa sổ thứ hai cũng xuất được.
         let mut app = launch_ready(&desk);
         assert!(app.shelf.locked().is_some());
