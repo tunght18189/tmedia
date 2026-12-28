@@ -13,7 +13,7 @@ use super::core::{Effect, Event, PlayState, PlayerCore};
 use super::preload::{FormatKey, Job, Loaded, Preload};
 use super::timeline::{Cut, MAX_AHEAD, Timeline};
 use super::{
-    Backends, Command, ItemId, OutputConfig, PlayerStatus, Queue, RESTART_SECS, Spot,
+    Backends, Command, ItemId, OutputConfig, PlayerStatus, Queue, RESTART_SECS, RemoteCmd, Spot,
     coalesce_seeks, lock, position,
 };
 use crate::engine::decode::{
@@ -240,6 +240,13 @@ pub(super) struct Worker {
     config: OutputConfig,
     /// Chưa được tự phát: chờ người dùng bấm Phát.
     awaiting_play: bool,
+    /// App chưa cho lệnh Phát từ ngoài: chưa biết thiết bị, thiết bị đã lưu chưa cắm, đang thử DoP.
+    remote_held: bool,
+    /// Thiết bị đã mất và từ đó chưa ai cho phát trong app: cắm lại thì âm lượng của DAC có thể đã
+    /// khác. Chỉ chặn lệnh Phát từ ngoài.
+    lost: bool,
+    remote_refused: bool,
+    refusals: u64,
 }
 
 impl Worker {
@@ -298,6 +305,10 @@ impl Worker {
             device_id,
             config,
             awaiting_play: config.locks_gain(),
+            remote_held: true,
+            lost: false,
+            remote_refused: false,
+            refusals: 0,
         }
     }
 
@@ -373,7 +384,8 @@ impl Worker {
             } => {
                 if !paths.is_empty() {
                     self.queue.replace(paths, start);
-                    self.load(Dir::Forward, self.start_state(autoplay));
+                    let state = self.start_state(autoplay);
+                    self.load(Dir::Forward, state);
                 }
             }
             Command::Enqueue { paths, autoplay } => {
@@ -381,7 +393,8 @@ impl Worker {
                 let idle = self.queue.is_empty() && self.state() == PlayState::Stopped;
                 self.queue.append(paths);
                 if idle && self.queue.advance(false) {
-                    self.load(Dir::Forward, self.start_state(autoplay));
+                    let state = self.start_state(autoplay);
+                    self.load(Dir::Forward, state);
                 }
             }
             Command::Remove(ids) => self.queue.remove(&ids),
@@ -400,7 +413,8 @@ impl Worker {
             }
             Command::Jump { id, autoplay } => {
                 if self.queue.jump(id) {
-                    self.load(Dir::Forward, self.start_state(autoplay));
+                    let state = self.start_state(autoplay);
+                    self.load(Dir::Forward, state);
                 }
             }
             Command::Next => {
@@ -466,8 +480,38 @@ impl Worker {
                     self.apply(Event::DeviceChanged);
                 }
             }
+            Command::Remote(cmd) => self.remote(cmd),
+            Command::HoldRemote(on) => self.remote_held = on,
             Command::Shutdown => {}
         }
+    }
+
+    /// Lệnh từ ngoài cửa sổ app. Chỉ lệnh Phát làm ra tiếng khi đang im: các lệnh khác giữ trạng
+    /// thái, như trong app.
+    fn remote(&mut self, cmd: RemoteCmd) {
+        match cmd {
+            RemoteCmd::Play if self.state() == PlayState::Playing => {}
+            RemoteCmd::Play if self.awaiting_play || self.remote_held || self.lost => {
+                self.remote_refused = true;
+                self.refusals += 1;
+            }
+            RemoteCmd::Play => self.play_pressed(false),
+            RemoteCmd::Pause => self.command(Command::Pause),
+            RemoteCmd::Stop => self.command(Command::Stop),
+            RemoteCmd::Next => self.command(Command::Next),
+            RemoteCmd::Previous => self.command(Command::Previous),
+            RemoteCmd::Seek { item, secs } => {
+                if self.queue.current() == Some(item) {
+                    self.command(Command::Seek(secs));
+                }
+            }
+        }
+    }
+
+    /// Người dùng vừa cho phát trong app: lệnh Phát từ ngoài lại có tác dụng.
+    fn trust_remote(&mut self) {
+        self.lost = false;
+        self.remote_refused = false;
     }
 
     /// Người dùng bấm Phát (hoặc nút phát/tạm dừng nếu `toggle`).
@@ -476,6 +520,7 @@ impl Worker {
             return;
         }
         self.awaiting_play = false;
+        self.trust_remote();
         if let Some(s) = self.waiting_state() {
             *s = if toggle && *s == PlayState::Playing {
                 PlayState::Paused
@@ -512,8 +557,9 @@ impl Worker {
         waiting.or(resting).unwrap_or_else(|| self.core.state())
     }
 
-    fn start_state(&self, autoplay: bool) -> PlayState {
+    fn start_state(&mut self, autoplay: bool) -> PlayState {
         if autoplay && !self.awaiting_play {
+            self.trust_remote();
             PlayState::Playing
         } else {
             PlayState::Stopped
@@ -547,6 +593,7 @@ impl Worker {
     }
 
     fn apply(&mut self, ev: Event) {
+        self.lost |= matches!(ev, Event::OutputLost | Event::OutputFailed(_));
         for eff in self.core.handle(ev) {
             self.effect(eff);
         }
@@ -1267,7 +1314,11 @@ impl Worker {
                 self.core.output_opened();
             }
             Err(OutputError::DeviceLost) => self.apply(Event::OutputLost),
-            Err(e) => self.apply(Event::OutputOpenFailed(e.to_string())),
+            Err(e) => {
+                // Rút ra lúc không phát thì bây giờ mới biết.
+                self.lost |= matches!(e, OutputError::DeviceNotFound(_));
+                self.apply(Event::OutputOpenFailed(e.to_string()));
+            }
         }
     }
 
@@ -1597,6 +1648,8 @@ impl Worker {
         st.underruns = underruns;
         st.volume = self.gain();
         st.awaiting_play = self.awaiting_play;
+        st.remote_refused = self.remote_refused;
+        st.refusals = self.refusals;
         st.opening = self.opening.is_some() || self.switching.is_some();
         st.resume = self.resume.as_ref().map(|r| r.spot);
         st.restored = self.restored;

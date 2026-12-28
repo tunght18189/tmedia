@@ -18,6 +18,8 @@ mod core;
 pub mod position;
 mod preload;
 mod queue;
+#[cfg(test)]
+mod remote_tests;
 mod timeline;
 mod worker;
 
@@ -147,7 +149,40 @@ pub enum Command {
         device_id: Option<String>,
         config: OutputConfig,
     },
+    /// Lệnh từ ngoài cửa sổ app, xem [`Remote`].
+    Remote(RemoteCmd),
+    /// Lệnh Phát từ ngoài có đang bị chặn không. Bật từ lúc tạo player: app chỉ tắt khi đã biết
+    /// thiết bị. Lệnh Phát trong app không bị ảnh hưởng.
+    HoldRemote(bool),
     Shutdown,
+}
+
+/// Lệnh từ phím media và bảng điều khiển nhạc của Windows: người bấm có thể không nhìn thấy cửa sổ
+/// app, nên không thấy lời nhắc vặn nhỏ âm lượng.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RemoteCmd {
+    /// Bị từ chối khi người dùng cần bấm Phát trong app trước ([`PlayerStatus::remote_refused`]).
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous,
+    /// Tua trong đúng bài `item`; đã sang bài khác thì bỏ.
+    Seek {
+        item: ItemId,
+        secs: f64,
+    },
+}
+
+/// Tay cầm cho mọi thứ điều khiển từ ngoài cửa sổ: chỉ gửi được [`RemoteCmd`], không mở file,
+/// không đổi âm lượng hay thiết bị được.
+#[derive(Clone)]
+pub struct Remote(mpsc::Sender<Command>);
+
+impl Remote {
+    pub fn send(&self, cmd: RemoteCmd) {
+        let _ = self.0.send(Command::Remote(cmd));
+    }
 }
 
 impl Command {
@@ -161,13 +196,16 @@ impl Command {
                 | Command::Jump { .. }
                 | Command::Next
                 | Command::Previous
+                | Command::Remote(RemoteCmd::Next | RemoteCmd::Previous)
         )
     }
 }
 
-/// Nhiều lệnh Seek dồn trong một lô: với mỗi bài chỉ giữ lệnh cuối, ở đúng vị trí của nó.
+/// Nhiều lệnh Seek dồn trong một lô: với mỗi bài chỉ giữ lệnh cuối, ở đúng vị trí của nó. Lệnh tua
+/// từ ngoài có thể sẽ bị bỏ vì nhầm bài, nên nó chỉ thay những lệnh tua từ ngoài cho cùng bài đó.
 pub fn coalesce_seeks(batch: Vec<Command>) -> Vec<Command> {
     let mut later_seek = false;
+    let mut later_remote = None;
     let mut out: Vec<Command> = batch
         .into_iter()
         .rev()
@@ -175,7 +213,12 @@ pub fn coalesce_seeks(batch: Vec<Command>) -> Vec<Command> {
             if matches!(c, Command::Seek(_)) {
                 return !std::mem::replace(&mut later_seek, true);
             }
-            later_seek &= !c.may_change_track();
+            if let Command::Remote(RemoteCmd::Seek { item, .. }) = c {
+                return !later_seek && later_remote.replace(*item) != Some(*item);
+            }
+            if c.may_change_track() {
+                (later_seek, later_remote) = (false, None);
+            }
             true
         })
         .collect();
@@ -216,6 +259,10 @@ pub struct PlayerStatus {
     /// Đã nhận [`Command::RestoreSession`]. Trước đó hàng đợi trống không có nghĩa là người dùng
     /// không có danh sách nào: đừng lưu nó đè lên phiên cũ.
     pub restored: bool,
+    /// Lệnh Phát từ ngoài vừa bị từ chối, và từ đó tới giờ chưa ai cho phát trong app.
+    pub remote_refused: bool,
+    /// Tăng mỗi lần từ chối một lệnh Phát từ ngoài.
+    pub refusals: u64,
 }
 
 /// Mẫu của nguồn tới thiết bị đúng từng bit (ngoài các đoạn ramp 5 ms khi mở, seek, pause).
@@ -301,6 +348,10 @@ impl Player {
         let _ = self.tx.send(cmd);
     }
 
+    pub fn remote(&self) -> Remote {
+        Remote(self.tx.clone())
+    }
+
     pub fn status(&self) -> PlayerStatus {
         lock(&self.status).clone()
     }
@@ -379,5 +430,26 @@ mod coalesce_tests {
             coalesce_seeks(b),
             vec![Command::Seek(9.0), Command::Previous, Command::Seek(3.0)]
         );
+    }
+
+    #[test]
+    fn a_seek_from_outside_never_swallows_one_for_another_track() {
+        let mut queue = Queue::new(1);
+        queue.append(vec!["a".into(), "b".into()]);
+        let items = queue.snapshot().items;
+        let far = |i: usize, secs| {
+            let item = items[i].id;
+            Command::Remote(RemoteCmd::Seek { item, secs })
+        };
+        let b = vec![far(0, 1.0), far(0, 2.0), far(1, 3.0)];
+        assert_eq!(coalesce_seeks(b), vec![far(0, 2.0), far(1, 3.0)]);
+        // Lệnh trong app thì chắc chắn có hiệu lực nên thay được cả hai loại.
+        let b = vec![Command::Seek(1.0), far(0, 2.0)];
+        assert_eq!(coalesce_seeks(b.clone()), b);
+        let b = vec![far(0, 2.0), Command::Seek(1.0)];
+        assert_eq!(coalesce_seeks(b), vec![Command::Seek(1.0)]);
+        let next = Command::Remote(RemoteCmd::Next);
+        let b = vec![far(0, 1.0), next, far(0, 2.0)];
+        assert_eq!(coalesce_seeks(b.clone()), b);
     }
 }
