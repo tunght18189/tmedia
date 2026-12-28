@@ -27,6 +27,8 @@ const VERSION: u32 = 1;
 const KEEP_VERSIONS: usize = 3;
 const KEEP_DELETED: usize = 20;
 const RETRY: Duration = Duration::from_secs(5);
+/// Lúc đóng app, chờ ghi nốt tối đa chừng này.
+pub const LAST_WRITE: Duration = Duration::from_secs(5);
 
 // ---------- nội dung ----------
 
@@ -443,6 +445,8 @@ pub struct Store {
     shared: Arc<Shared>,
     /// Số thay đổi đã gửi.
     sent: u64,
+    /// [`LAST_WRITE`]; test đặt dài hơn để không phụ thuộc tốc độ máy.
+    pub last_write: Duration,
 }
 
 impl Store {
@@ -460,6 +464,7 @@ impl Store {
             tx: Some(tx),
             shared,
             sent: 0,
+            last_write: LAST_WRITE,
         }
     }
 
@@ -526,11 +531,10 @@ impl Store {
         self.tx = None;
         let guard = self.shared.lock();
         let waiting = |s: &mut State| !s.ended && s.saved != self.sent;
-        let limit = Duration::from_secs(5);
         let _ = self
             .shared
             .changed
-            .wait_timeout_while(guard, limit, waiting);
+            .wait_timeout_while(guard, self.last_write, waiting);
     }
 }
 
@@ -601,7 +605,9 @@ mod tests {
     }
 
     fn open(temp: tempfile::TempDir) -> Desk {
-        let store = Store::spawn(temp.path().join("playlists"), false);
+        let mut store = Store::spawn(temp.path().join("playlists"), false);
+        assert_eq!(store.last_write, Duration::from_secs(5), "app thật");
+        store.last_write = Duration::from_secs(60);
         let loaded = wait_loaded(&store);
         assert_eq!(loaded.blocked, None);
         Desk {

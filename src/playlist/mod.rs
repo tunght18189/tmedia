@@ -124,6 +124,11 @@ impl Shelf {
         self.store.finish();
     }
 
+    /// Thời gian [`Self::close`] chờ ghi nốt.
+    pub fn last_write(&mut self) -> &mut Duration {
+        &mut self.store.last_write
+    }
+
     pub fn is_checking(&self) -> bool {
         self.checker.is_busy()
     }

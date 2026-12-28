@@ -34,7 +34,7 @@ const RETRY: Duration = Duration::from_secs(10);
 /// Vị trí lệch quá chừng này giây so với đồng hồ là đã tua.
 const JUMP_SECS: f64 = 2.0;
 /// Đóng app thì chờ lần ghi cuối không quá chừng này.
-const LAST_WRITE: Duration = Duration::from_secs(2);
+pub const LAST_WRITE: Duration = Duration::from_secs(2);
 
 // ---------- file ----------
 
@@ -395,6 +395,8 @@ pub struct Saver {
     stop: Option<mpsc::Sender<()>>,
     finished: mpsc::Receiver<()>,
     error: Arc<Mutex<Option<String>>>,
+    /// [`LAST_WRITE`]; test đặt dài hơn để không phụ thuộc tốc độ máy.
+    pub last_write: Duration,
 }
 
 fn lock(error: &Mutex<Option<String>>) -> MutexGuard<'_, Option<String>> {
@@ -436,6 +438,7 @@ impl Saver {
             stop: Some(stop),
             finished,
             error,
+            last_write: LAST_WRITE,
         })
     }
 
@@ -447,7 +450,7 @@ impl Saver {
     /// Ghi nốt những gì chưa ghi. Đĩa treo thì thôi, không giữ cửa sổ lại.
     pub fn finish(&mut self) {
         if self.stop.take().is_some() {
-            let _ = self.finished.recv_timeout(LAST_WRITE);
+            let _ = self.finished.recv_timeout(self.last_write);
         }
     }
 }
@@ -1155,6 +1158,8 @@ mod tests {
         let mut app = App::launch(&loaded.session, 0);
         let (status, reader) = shared(&app);
         let mut saver = Saver::spawn(files.clone(), &loaded, reader).expect("được ghi");
+        assert_eq!(saver.last_write, Duration::from_secs(2), "app thật");
+        saver.last_write = Duration::from_secs(60);
         app.add("moi");
         *status.lock().expect("khoá") = app.status();
         saver.finish();
@@ -1194,6 +1199,7 @@ mod tests {
         let (_status, reader) = shared(&app);
         fs::create_dir(dir.path().join("session.json.tmp")).expect("mkdir");
         let mut saver = Saver::spawn(files, &loaded, reader).expect("được ghi");
+        saver.last_write = Duration::from_secs(60);
         saver.finish();
         assert!(saver.error().is_some_and(|e| e.starts_with("Chưa lưu")));
     }
