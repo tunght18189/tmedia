@@ -256,6 +256,15 @@ pub fn hold_notice(s: &PlayerStatus) -> Option<&'static str> {
     }
 }
 
+/// Lời nhắc khi phím Phát trên bàn phím hoặc trong bảng của Windows vừa bị bỏ qua. Đang có
+/// [`hold_notice`] thì thôi: câu đó nói rõ hơn.
+pub fn refused_notice(s: &PlayerStatus) -> Option<&'static str> {
+    (s.remote_refused && !s.awaiting_play).then_some(
+        "Phím Phát trên bàn phím vừa được bỏ qua để tránh phát ra âm lượng bất ngờ. \
+         Kiểm tra thiết bị và âm lượng rồi bấm Phát ở đây.",
+    )
+}
+
 /// Màn hình đang xem.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -393,7 +402,7 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         {
             ui.colored_label(warn, n);
         }
-        if let Some(t) = hold_notice(s) {
+        if let Some(t) = hold_notice(s).or(refused_notice(s)) {
             ui.colored_label(warn, t);
         }
         ui.add_space(6.0);
@@ -903,16 +912,27 @@ mod tests {
     #[test]
     fn hold_notice_is_shown_on_every_tab() {
         let ctx = egui::Context::default();
-        let status = PlayerStatus {
+        let waiting = PlayerStatus {
             awaiting_play: true,
+            remote_refused: true,
             ..Default::default()
         };
-        let notice = hold_notice(&status).expect("có lời nhắc");
-        for tab in [Tab::Playing, Tab::Playlists, Tab::Library] {
+        assert_eq!(refused_notice(&waiting), None, "một lời nhắc là đủ");
+        let refused = PlayerStatus {
+            remote_refused: true,
+            ..Default::default()
+        };
+        let cases = [
+            (&waiting, hold_notice(&waiting)),
+            (&refused, refused_notice(&refused)),
+        ];
+        let tabs = [Tab::Playing, Tab::Playlists, Tab::Library];
+        for (tab, (status, notice)) in tabs.into_iter().flat_map(|t| cases.map(|c| (t, c))) {
+            let notice = notice.expect("có lời nhắc");
             let mut state = UiState::new(0.3);
             state.tab = tab;
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                assert_eq!(draw_main(ui, &mut state, &view_of(&status)), []);
+                assert_eq!(draw_main(ui, &mut state, &view_of(status)), []);
             });
             out.textures_delta.clear();
             let seen = out

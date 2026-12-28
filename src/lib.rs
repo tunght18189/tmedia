@@ -8,5 +8,6 @@ pub mod paths;
 pub mod playlist;
 pub mod session;
 pub mod settings;
+pub mod smtc;
 pub mod store;
 pub mod ui;

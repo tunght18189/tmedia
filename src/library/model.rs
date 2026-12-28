@@ -230,6 +230,13 @@ impl Library {
         self.by_path.get(&path_key(path)).map(|&i| &self.tracks[i])
     }
 
+    /// Bìa của album chứa bài này.
+    pub fn cover_at(&self, path: &Path) -> Option<&Cover> {
+        let i = *self.by_path.get(&path_key(path))?;
+        let album = self.albums.get(*self.album_of.get(i)?)?;
+        Some(&album.cover)
+    }
+
     /// `covers`: file ảnh theo [`Album::key`].
     pub fn set_covers(&mut self, covers: &HashMap<String, CoverRow>) {
         for a in &mut self.albums {

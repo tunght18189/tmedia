@@ -27,6 +27,7 @@ use crate::playlist::m3u::{self, M3u, is_m3u};
 use crate::playlist::model::{PlaylistCmd, PlaylistId, Song};
 use crate::session;
 use crate::settings::{DeviceProfile, LibraryFolder, Settings};
+use crate::smtc::{Links, Smtc};
 use crate::store::{self, Claim};
 use crate::ui::about::{self, About};
 use crate::ui::devices::{DeviceLoader, DeviceSel, resolve};
@@ -61,6 +62,10 @@ const NO_PLAYLIST_SHOWN: &str = "Mở một playlist rồi mới thả file nh�
 
 /// Đóng app mà playlist chưa ghi xong thì chờ chừng này rồi mới hỏi người dùng.
 const LAST_SAVE: Duration = Duration::from_millis(1500);
+
+/// Lệnh Phát từ phím media bị từ chối nhiều lần, lần sau cách lần trước chưa tới chừng này: vẫn là
+/// một lần, không hiện cửa sổ lại.
+const REFUSAL_GAP: Duration = Duration::from_secs(5);
 
 /// Những gì đọc từ đĩa trước khi mở cửa sổ.
 pub struct Startup {
@@ -252,6 +257,7 @@ pub struct TMediaApp {
     about: Option<About>,
     tone: Option<ToneJob>,
     library: LibraryHandle,
+    covers_dir: PathBuf,
     shelf: Shelf,
     /// Cửa sổ đang được chọn ở khung hình trước.
     was_focused: bool,
@@ -264,6 +270,16 @@ pub struct TMediaApp {
     /// Phiên bản thư viện đã đối chiếu với cài đặt.
     library_seen: u64,
     startup_scan: StartupScan,
+    /// Đã từng có danh sách thiết bị.
+    devices_listed: bool,
+    /// Đang chặn lệnh Phát từ ngoài: giá trị đã gửi player lần gần nhất.
+    remote_held: bool,
+    /// Số lần từ chối đã xử lý, và lúc của lần gần nhất.
+    refusals_seen: u64,
+    refused_at: Option<Instant>,
+    /// Có ứng dụng khác đang chiếm toàn màn hình không.
+    fullscreen: fn() -> bool,
+    smtc: Option<Smtc>,
 }
 
 impl TMediaApp {
@@ -301,7 +317,7 @@ impl TMediaApp {
             Access::real(),
         );
         let mut ui = UiState::new(settings.volume);
-        ui.library = LibraryView::new(covers_dir, settings.library_as_list);
+        ui.library = LibraryView::new(covers_dir.clone(), settings.library_as_list);
         let mut app = Self {
             claim,
             not_saving,
@@ -309,6 +325,7 @@ impl TMediaApp {
             session: Some(session.session),
             saver,
             library,
+            covers_dir,
             shelf,
             was_focused: true,
             closing: false,
@@ -334,6 +351,13 @@ impl TMediaApp {
             dop_test: None,
             about: None,
             tone: None,
+            devices_listed: false,
+            // Như player lúc mới tạo.
+            remote_held: true,
+            refusals_seen: 0,
+            refused_at: None,
+            fullscreen: fullscreen_app,
+            smtc: None,
         };
         if !files.is_empty() {
             // Kể cả khi đang trộn bài: người dùng vừa chỉ đích danh file này.
@@ -342,6 +366,51 @@ impl TMediaApp {
         }
         app.notice = app.notice.or(session.notice);
         app
+    }
+
+    /// Hiện TMedia trong bảng điều khiển nhạc của Windows. Không được thì thôi.
+    fn start_smtc(&mut self, window: isize, ctx: egui::Context) {
+        let links = Links {
+            status: self.player.status_reader(),
+            library: self.library.state_reader(),
+            covers: self.covers_dir.clone(),
+            remote: self.player.remote(),
+            wake: move || ctx.request_repaint(),
+        };
+        self.smtc = Smtc::spawn(window, links);
+    }
+
+    /// Báo player khi điều kiện nhận lệnh Phát từ ngoài đổi. Cùng điều kiện với phím Space, và phải
+    /// đã biết có những thiết bị nào.
+    fn sync_remote(&mut self) {
+        let held = !(self.devices_listed && self.autoplay());
+        if held != self.remote_held {
+            self.remote_held = held;
+            self.player.send(Command::HoldRemote(held));
+        }
+    }
+
+    /// Lệnh Phát từ ngoài bị từ chối: hiện cửa sổ để người dùng thấy lời nhắc và bấm Phát ở đó.
+    fn show_refusal(&mut self, ctx: &egui::Context, now: Instant) {
+        let refusals = self.player.status().refusals;
+        if refusals == self.refusals_seen {
+            return;
+        }
+        self.refusals_seen = refusals;
+        let last = self.refused_at.replace(now);
+        if last.is_some_and(|t| now.duration_since(t) < REFUSAL_GAP) {
+            return;
+        }
+        if (self.fullscreen)() {
+            let blink = egui::UserAttentionType::Informational;
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(blink));
+            return;
+        }
+        if ctx.input(|i| i.viewport().minimized) == Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
     fn save_settings(&self) {
@@ -363,6 +432,8 @@ impl TMediaApp {
 
     /// Ghi nốt cài đặt, playlist và phiên, rồi nhường quyền ghi cho cửa sổ mở sau.
     fn close(&mut self) {
+        // Bảng của Windows gắn với cửa sổ sắp bị huỷ.
+        self.smtc = None;
         self.save_settings();
         self.shelf.close();
         self.saver = None;
@@ -791,6 +862,7 @@ impl TMediaApp {
         match result {
             Ok(list) => {
                 self.devices = list;
+                self.devices_listed = true;
                 self.device_list_error = None;
                 match resolve(
                     self.settings.output_device_id.as_deref(),
@@ -957,6 +1029,7 @@ impl TMediaApp {
         if let Some(wait) = self.save_volume(Instant::now()) {
             ctx.request_repaint_after(wait);
         }
+        self.show_refusal(ctx, Instant::now());
         if ctx.input(|i| i.viewport().close_requested()) && !self.may_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             // Đang thu nhỏ thì hộp hỏi không hiện ra được.
@@ -1150,6 +1223,7 @@ impl TMediaApp {
             self.handle(a);
         }
 
+        self.sync_remote();
         self.closing_dialog(&ctx);
         self.export_dialog(&ctx);
         self.dop_dialog(&ctx, device_free(&status));
@@ -1304,6 +1378,44 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// HWND của cửa sổ chính.
+#[cfg(windows)]
+fn main_window(cc: &eframe::CreationContext) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn main_window(_: &eframe::CreationContext) -> Option<isize> {
+    None
+}
+
+/// Đang có trò chơi, phim hay bài thuyết trình toàn màn hình. Không hỏi được thì coi là không.
+#[cfg(windows)]
+fn fullscreen_app() -> bool {
+    use windows_sys::Win32::UI::Shell::{
+        QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+        SHQueryUserNotificationState,
+    };
+    let mut state = 0;
+    // SAFETY: `state` là nơi nhận hợp lệ.
+    let asked = unsafe { SHQueryUserNotificationState(&mut state) } >= 0;
+    let full = [
+        QUNS_BUSY,
+        QUNS_RUNNING_D3D_FULL_SCREEN,
+        QUNS_PRESENTATION_MODE,
+    ];
+    asked && full.contains(&state)
+}
+
+#[cfg(not(windows))]
+fn fullscreen_app() -> bool {
+    false
+}
+
 pub fn run(startup: Startup) -> anyhow::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("TMedia")
@@ -1327,7 +1439,11 @@ pub fn run(startup: Startup) -> anyhow::Result<()> {
         options,
         Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
-            Ok(Box::new(TMediaApp::new(startup, Backends::real())))
+            let mut app = TMediaApp::new(startup, Backends::real());
+            if let Some(window) = main_window(cc) {
+                app.start_smtc(window, cc.egui_ctx.clone());
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
@@ -1341,7 +1457,8 @@ mod tests {
 
     use crate::engine::decode::DecodeError;
     use crate::engine::output::OutputError;
-    use crate::engine::player::Spot;
+    use crate::engine::player::{RemoteCmd, Spot};
+    use egui::ViewportCommand as V;
 
     /// Thời gian chờ ghi đĩa lúc đóng app, dài hơn hẳn mọi lần ghi.
     const PATIENT: Duration = Duration::from_secs(60);
@@ -1785,6 +1902,103 @@ mod tests {
         commands.remove(&egui::ViewportId::ROOT).unwrap_or_default()
     }
 
+    /// Một nhịp `logic()` lúc `now`; trả các lệnh gửi cho cửa sổ.
+    fn refusal_tick(app: &mut TMediaApp, minimized: bool, now: Instant) -> Vec<V> {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        window.minimized = Some(minimized);
+        let out = ctx.run_logic(&input, |ctx| app.show_refusal(ctx, now));
+        let mut commands = out.viewport_commands;
+        commands.remove(&egui::ViewportId::ROOT).unwrap_or_default()
+    }
+
+    /// Bấm phím Phát trên bàn phím và chờ player từ chối.
+    fn refuse(app: &mut TMediaApp) {
+        let before = app.player.status().refusals;
+        app.player.remote().send(RemoteCmd::Play);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while app.player.status().refusals == before {
+            assert!(Instant::now() < deadline, "không bị từ chối");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_refused_media_key_brings_the_window_up_once() {
+        let desk = Desk::new();
+        desk.save_session();
+        let mut app = desk.launch(&[]);
+        app.fullscreen = || false;
+        let t = Instant::now();
+        assert_eq!(refusal_tick(&mut app, true, t), []);
+        refuse(&mut app);
+        let up = [V::Minimized(false), V::Focus];
+        assert_eq!(refusal_tick(&mut app, true, t), up);
+        assert_eq!(refusal_tick(&mut app, true, t), [], "đã xử lý");
+        // Bấm liên tục, kể cả kéo dài: không hiện lại dù người dùng vừa thu nhỏ.
+        let step = REFUSAL_GAP * 4 / 5;
+        for i in 1..=4 {
+            refuse(&mut app);
+            assert_eq!(refusal_tick(&mut app, true, t + step * i), [], "lần {i}");
+        }
+        // Lát sau bấm lại thì hiện lại. Không thu nhỏ thì không đụng kích thước cửa sổ.
+        refuse(&mut app);
+        let later = t + step * 4 + REFUSAL_GAP;
+        assert_eq!(refusal_tick(&mut app, false, later), [V::Focus]);
+
+        // Đang chơi game toàn màn hình: chỉ nhấp nháy, cũng một lần.
+        app.fullscreen = || true;
+        let blink = egui::UserAttentionType::Informational;
+        let later = later + REFUSAL_GAP;
+        for want in [vec![V::RequestUserAttention(blink)], vec![]] {
+            refuse(&mut app);
+            assert_eq!(refusal_tick(&mut app, true, later), want);
+        }
+        assert!(desk.opened().is_empty(), "không mở file nào");
+        exit(app);
+    }
+
+    /// Lệnh Phát từ ngoài chỉ được nhận khi phím Space cũng được, và đã có danh sách thiết bị.
+    #[test]
+    fn media_play_is_held_until_devices_are_known() {
+        let desk = Desk::new();
+        desk.save_session();
+        desk.save_settings(|s| {
+            (s.output_device_id, s.output_device_name) = (Some("dac".into()), Some("DAC".into()));
+        });
+        let mut app = desk.launch(&[]);
+        run_until(&mut app, |_| true);
+        assert!(app.remote_held, "chưa có danh sách");
+        app.on_devices(Err("lỗi".into()));
+        run_until(&mut app, |s| s.restored);
+        assert!(app.remote_held, "không liệt kê được");
+        app.on_devices(Ok(vec![]));
+        run_until(&mut app, |_| true);
+        assert!(app.remote_held, "thiết bị đã lưu chưa cắm");
+        refuse(&mut app);
+        assert!(desk.opened().is_empty());
+
+        app.on_devices(Ok(vec![dac()]));
+        run_until(&mut app, |_| true);
+        assert!(!app.remote_held);
+        app.handle(UiAction::TestDop);
+        run_until(&mut app, |_| true);
+        assert!(app.remote_held, "đang thử DoP");
+        refuse(&mut app);
+        assert!(desk.opened().is_empty());
+        app.dop_test = None;
+        run_until(&mut app, |_| true);
+
+        app.player.remote().send(RemoteCmd::Play);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while desk.opened().is_empty() {
+            assert!(Instant::now() < deadline, "phím Phát phải có tác dụng");
+            thread::sleep(Duration::from_millis(2));
+        }
+        exit(app);
+    }
+
     /// Các test khác chờ lâu hơn; app thật thì không được đổi.
     #[test]
     fn the_real_app_waits_only_briefly_when_closing() {
@@ -1801,7 +2015,6 @@ mod tests {
     /// Việc ghi treo hẳn, không báo lỗi: hết giờ thì giữ cửa sổ lại, ghi xong thì tự đóng.
     #[test]
     fn a_write_that_hangs_keeps_the_window_open() {
-        use egui::ViewportCommand as V;
         let desk = Desk::new();
         let mut app = launch_ready(&desk);
         app.handle(create(&desk, "A", &["a.flac"]));
@@ -1849,7 +2062,6 @@ mod tests {
 
     #[test]
     fn a_playlist_that_cannot_be_saved_keeps_the_window_open() {
-        use egui::ViewportCommand as V;
         let desk = Desk::new();
         let mut app = launch_ready(&desk);
         app.handle(create(&desk, "A", &["a.flac"]));

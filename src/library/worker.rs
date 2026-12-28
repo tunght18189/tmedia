@@ -177,6 +177,12 @@ impl LibraryHandle {
     pub fn state(&self) -> LibraryState {
         self.shared.lock().clone()
     }
+
+    /// Như [`Self::state`], để đưa cho luồng khác.
+    pub fn state_reader(&self) -> impl Fn() -> LibraryState + Send + use<> {
+        let shared = self.shared.clone();
+        move || shared.lock().clone()
+    }
 }
 
 impl Drop for LibraryHandle {

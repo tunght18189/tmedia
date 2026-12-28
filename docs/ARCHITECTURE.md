@@ -18,6 +18,8 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5, giai
 - `src/playlist/`: `model.rs` (playlist, lệnh sửa, hoàn tác, thuần), `store.rs` (mỗi playlist một file, luồng `tmedia-playlist`), `check.rs` (bài còn truy cập được không), `m3u.rs` (đọc M3U), `export.rs` (xuất M3U8), `mod.rs` (`Shelf`: gộp cả ba cho app). `src/ui/playlist_view.rs`: thẻ Playlist
 - `src/app.rs` (vòng đời cửa sổ), `src/session.rs` (lưu và đọc phiên), `src/store.rs` (ghi file nguyên vẹn, khoá cửa sổ), `src/paths.rs` (portable/APPDATA/TEMP), `src/crash.rs`, `src/settings.rs`
 
+- `src/smtc.rs`: bảng điều khiển nhạc của Windows và phím media; xem mục Điều khiển từ ngoài. Test của các lệnh từ ngoài ở `src/engine/player/remote_tests.rs`
+
 ## Hàng đợi
 - Hàng đợi: bài cùng `FormatKey` (tần số, số kênh, tốc độ DSD nếu muốn DoP) giữ nguyên output, chỉ flush; output đã chết thì không dùng lại mà tạm dừng như mất thiết bị. `push()` kiểm tra loại nguồn khớp `wire` trước khi đẩy. File lỗi: mỗi vòng lặp thử một file, theo hướng đang đi, tối đa một vòng hàng đợi. Xoá bài đang phát thì phát nốt; Kế/Trước giữ trạng thái; kéo thả là thêm vào cuối. Nhấp đúp/Enter/mở/thêm chỉ tự phát khi `TMediaApp::autoplay()` cho phép (thiết bị đã lưu đang cắm, không ở hộp "Thử DoP").
 - `Command::Open { start }`: có `start` thì phát đúng bài đó kể cả khi đang trộn; `None` thì như mở thường. `Queue` nhớ MỘT danh sách vừa bị thay (được lưu cùng phiên) cho `Command::RestoreQueue`; thêm, xoá, đổi chỗ, xoá hết thì bỏ bản cũ. Khôi phục không ngắt bài đang nghe (phát nốt rồi phát lại từ đầu bài từng bị ngắt), không đụng output, `gain()` hay `awaiting_play`; bài kế đã vào ring được gỡ bằng `stop_at`.
@@ -26,6 +28,17 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5, giai
 - Còn `resume` thì mọi thao tác không phải Phát đều không mở file: Kế/Trước chỉ chọn bài (từ đầu bài, giữ Tạm dừng), tua chỉ đổi số, Dừng thì về đầu bài. Bài đang chờ bị xoá thì bài đứng sau nó chờ thay (`follow_resume`, chạy sau MỌI lệnh); không còn bài nào phía sau thì Phát bắt đầu lại từ đầu danh sách. Nhấp đúp và mở danh sách khác thì bỏ `resume`, phát từ đầu bài.
 - Mở hỏng khi còn `resume` thì đứng yên, không sang bài kế: ổ mạng chưa nối mà cứ nhảy bài thì cả danh sách lần lượt lỗi và mất chỗ đang nghe. `resume` chỉ bị bỏ khi file đã mở được.
 - `Spot` là vị trí đếm bằng frame kèm tần số, không phải giây. Lưu khi phát DoP mà mở lại phát PCM (hay ngược lại) thì đổi theo tần số, lệch không quá một frame của bản PCM. File nay ngắn hơn chỗ đã lưu thì phát từ đầu. `PlayerStatus::spot()` dùng được cả khi bài chưa mở; `restored` = false thì hàng đợi trống chưa có nghĩa gì.
+
+## Điều khiển từ ngoài (phím media, SMTC)
+- Mọi thứ ngoài cửa sổ app chỉ cầm `Remote`, chỉ gửi được `RemoteCmd`: không mở file, không đổi âm lượng hay thiết bị. Chốt chặn nằm trong `Worker::remote`, không ở phía gửi, nên không có khe hở giữa lúc kiểm tra và lúc phát.
+- `RemoteCmd::Play` bị từ chối khi `awaiting_play`, khi `remote_held`, hoặc khi `lost`. Bị từ chối thì không gỡ cờ nào, chỉ tăng `PlayerStatus::refusals` và bật `remote_refused` (giao diện hiện lời nhắc). Các lệnh khác giữ trạng thái nên không làm ra tiếng khi đang im.
+- `lost`: bật khi thiết bị bị ngắt, luồng output chết, hoặc mở mà không thấy thiết bị. Tắt khi người dùng bấm Phát trong app hoặc mở/chọn bài trong app mà được tự phát. Không ảnh hưởng nút Phát trong app.
+- `remote_held`: bật từ lúc tạo player. App tắt (`sync_remote`) khi đã có danh sách thiết bị VÀ `autoplay()` cho phép, tức là cùng điều kiện với phím Space.
+- `Seek` mang `ItemId` của bài mà bảng đang hiện; player đã sang bài khác thì bỏ.
+- Luồng `tmedia-smtc` chép `PlayerStatus` mỗi 250 ms, `Mirror` (thuần) chỉ gửi những gì đổi; vị trí báo mỗi 5 giây và khi tua. Bìa đọc từ `covers/`, đưa cho Windows bản sao trong bộ nhớ. Thấy `refusals` tăng thì gọi `request_repaint`, để `logic()` chạy cả khi thu nhỏ.
+- `show_refusal` (trong `logic()`): hiện cửa sổ; đang có ứng dụng toàn màn hình thì chỉ nhấp nháy thanh tác vụ. Các lần từ chối cách nhau dưới 5 giây tính là một lần.
+- `TMediaApp::close` gỡ SMTC trước khi cửa sổ bị huỷ, chờ tối đa 1 giây.
+- Giới hạn: máy ngủ rồi thức mà Windows không ngắt thiết bị, hoặc lúc ngủ app đang dừng (không giữ thiết bị), thì không có gì báo là đã mất thiết bị, nên phím Phát vẫn có tác dụng.
 
 ## Lưu phiên và cài đặt
 - Hai file trong thư mục dữ liệu. `session.json`: danh sách, thứ tự trộn, lặp, danh sách trước, bài và chỗ đang nghe; 10.000 bài khoảng 0,9 MB (đường dẫn dài chừng 60 ký tự) nên chỉ ghi khi danh sách đổi. `session-pos.json`: chỉ bài và chỗ đang nghe, dưới 100 byte, ghi khi đang phát. Mỗi lần ghi `session.json` thì số `list` tăng; file vị trí mang số khác là của danh sách khác, bỏ qua. File vị trí còn sót lại mang số lớn hơn thì lần ghi đầu tiên là cả phiên với số mới, để các vị trí ghi sau đó không bị bỏ qua. Đo bản release với 10.000 bài và danh sách trước cũng 10.000 bài: đọc lúc mở app 15 đến 19 ms, ghi cả phiên khoảng 20 ms, ghi vị trí 4 ms.
@@ -151,13 +164,13 @@ Nhánh `feat/windows`, làm trước giai đoạn 7. 3 lát; xong mỗi lát th�
 Quyết định của người dùng: nhấp đúp một file thì chỉ phát file đó; không có biểu tượng ở khay; cửa sổ chính treo thì sau 3 giây mở cửa sổ thứ hai (không lưu) kèm dòng báo; mini player có thanh âm lượng; chấp nhận giới hạn khoảng 100 file mỗi lần mở từ Explorer.
 
 Lát 1, phím media và SMTC (bảng điều khiển nhạc của Windows):
-- [ ] **1.** Phát/Tạm dừng, Dừng, Kế, Trước bằng phím media, kể cả khi app thu nhỏ hoặc không được chọn. Bảng của Windows hiện tên bài, nghệ sĩ, album, ảnh bìa, vị trí, và tua được.
-- [ ] **2.** Khi `awaiting_play` đang bật: lệnh Phát từ bên ngoài KHÔNG được phát. Hiện cửa sổ app với lời nhắc vặn nhỏ, chờ bấm Phát trong app. Giữ nguyên `gain()` và mọi quy tắc an toàn âm lượng. Có test.
-- [ ] **3.** Lệnh từ SMTC đi qua hàng lệnh của player, không qua `ui()`. Không làm gì thêm ở luồng output.
-- [ ] **4.** Ảnh bìa lấy từ `covers/` đã có, không mở file nhạc. SMTC không dùng được thì app vẫn chạy.
-- [ ] **5.** Sau khi mất thiết bị (rút DAC, máy ngủ rồi thức), lệnh Phát từ ngoài cũng bị từ chối tới khi người dùng bấm Phát trong app. Phát trong app giữ như cũ. Có test.
-- [ ] **6.** Khi lệnh Phát bị từ chối mà đang có ứng dụng toàn màn hình (`SHQueryUserNotificationState`): không giành focus, chỉ nhấp nháy ở thanh tác vụ. Bấm phím nhiều lần liên tiếp cũng chỉ hiện cửa sổ một lần.
-- [ ] **7.** `HoldRemote` mặc định bật từ lúc app khởi động, chỉ tắt khi đã có danh sách thiết bị.
+- [x] **1.** Phát/Tạm dừng, Dừng, Kế, Trước bằng phím media, kể cả khi app thu nhỏ hoặc không được chọn. Bảng của Windows hiện tên bài, nghệ sĩ, album, ảnh bìa, vị trí, và tua được.
+- [x] **2.** Khi `awaiting_play` đang bật: lệnh Phát từ bên ngoài KHÔNG được phát. Hiện cửa sổ app với lời nhắc vặn nhỏ, chờ bấm Phát trong app. Giữ nguyên `gain()` và mọi quy tắc an toàn âm lượng. Có test.
+- [x] **3.** Lệnh từ SMTC đi qua hàng lệnh của player, không qua `ui()`. Không làm gì thêm ở luồng output.
+- [x] **4.** Ảnh bìa lấy từ `covers/` đã có, không mở file nhạc. SMTC không dùng được thì app vẫn chạy.
+- [x] **5.** Sau khi mất thiết bị (rút DAC, máy ngủ rồi thức), lệnh Phát từ ngoài cũng bị từ chối tới khi người dùng bấm Phát trong app. Phát trong app giữ như cũ. Có test.
+- [x] **6.** Khi lệnh Phát bị từ chối mà đang có ứng dụng toàn màn hình (`SHQueryUserNotificationState`): không giành focus, chỉ nhấp nháy ở thanh tác vụ. Bấm phím nhiều lần liên tiếp cũng chỉ hiện cửa sổ một lần.
+- [x] **7.** `HoldRemote` mặc định bật từ lúc app khởi động, chỉ tắt khi đã có danh sách thiết bị.
 
 Lát 2, một cửa sổ và mở file từ Explorer:
 - [ ] **8.** TMedia đang chạy mà mở thêm file: chuyển file sang cửa sổ đang chạy, đưa nó lên trước, tiến trình mới thoát. Chỉ nhận từ cùng người dùng Windows, dữ liệu nhận có giới hạn và được kiểm tra. Cửa sổ kia treo thì không được treo theo.
@@ -178,6 +191,7 @@ Lát 3, mini player:
 - Nhớ phiên: đã chạy bản release ở chế độ Shared với file im lặng, âm lượng 0: tắt ngang khi thu nhỏ, mở rồi đóng nhiều lần, bấm Phát tới đúng chỗ, mất file rồi có lại, mở bằng một file, hai cửa sổ, lưu âm lượng khi thu nhỏ. Người dùng đã thử tay đạt (nghe tiếp sau khi mở lại, DoP, tắt ngang, mất file, mở bằng một file, bài trên đám mây, hai cửa sổ). CHƯA thử: NAS thật chưa nối, Windows tắt máy khi đang phát, nghe riêng đường DSD sang PCM sau khi mở lại (đã có test).
 - Playlist: đã chạy bản release với dữ liệu riêng: tạo, nhân bản rồi đóng ngay, mở lại, hai cửa sổ, đóng khi đang thu nhỏ mà ghi lỗi. Đo với 10.000 bài (chưa tính GPU): đọc 24 ms ở luồng nền, file 768 KB; đổi chỗ một bài 2 ms ở luồng giao diện, ghi xong sau 18 ms; khung dài nhất khi kéo 7 ms, khi cuộn 2 ms, khung đầu tiên 10 ms; kiểm tra 10.000 file 0,3 giây ở luồng nền. Người dùng đã thử tay đạt. CHƯA thử: NAS thật.
 - M3U: đã chạy bản release với hộp thoại thật của Windows: nhập, xuất, gõ trúng tên file nhạc rồi đồng ý ghi đè (file nhạc còn nguyên), ghi đè file có sẵn. Người dùng đã thử tay đạt (file của phần mềm khác, .m3u cũ tên tiếng Việt, thả từ Explorer, dòng lệnh, xuất tương đối rồi chép sang ổ khác, xuất từ cửa sổ thứ hai). CHƯA thử: bài trên NAS.
+- Phím media và SMTC: đã chạy bản release (Shared, file im lặng, âm lượng 0) và lái qua API phiên nhạc của Windows: phát, tạm dừng, dừng, kế, trước, tua khi đang thu nhỏ; tên, album, bìa đúng; lệnh Phát bị từ chối thì cửa sổ hiện lên, bấm liên tiếp chỉ hiện một lần; đóng app thì biến khỏi bảng. CHƯA thử: phím thật trên bàn phím, tên app trong bảng, có tiếng thật trên DAC, Exclusive và DoP, ứng dụng toàn màn hình thật, rút DAC, ngủ rồi thức, chạy cùng trình duyệt hay Spotify.
 - DSD64, kể cả qua DoP: mới thử bằng file sin tự tạo (`examples/gapless_gen.rs`), CHƯA thử bằng nhạc thật.
 - .dff: CHƯA thử bằng file thật, kể cả thẻ và ảnh nhúng; test chỉ dùng file tự tạo.
 - Thư viện, CHƯA thử: thư mục trên NAS (nhận loại ổ, tốc độ quét, NAS treo, underrun khi vừa quét vừa phát từ NAS); rút ổ khi đang quét (test chỉ giả lập gốc biến mất và lỗi đọc).

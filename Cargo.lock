@@ -3558,6 +3558,7 @@ dependencies = [
  "eframe",
  "image",
  "lofty",
+ "raw-window-handle",
  "rfd",
  "rtrb",
  "rusqlite",
@@ -3567,6 +3568,7 @@ dependencies = [
  "tempfile",
  "unicode-normalization",
  "wasapi",
+ "windows",
  "windows-sys 0.101.0",
  "winresource",
 ]
