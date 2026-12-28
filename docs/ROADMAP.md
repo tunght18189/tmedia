@@ -24,10 +24,12 @@ Giai đoạn 5 còn chưa thử: thư mục trên NAS, rút ổ khi đang quét,
 Giai đoạn 6 còn chưa thử: playlist và M3U có bài trên NAS, Windows tắt máy khi đang phát.
 
 ## v0.3 - Gần với JRiver
+Làm giai đoạn 8 TRƯỚC giai đoạn 7 (người dùng quyết định ngày 2026-12-28); số giai đoạn giữ nguyên.
+
 | Giai đoạn | Việc |
 |---|---|
-| 7. DSP | EQ tham số, ReplayGain, resample, crossfade (chỉ cho đường PCM) |
 | 8. Tiện ích Windows | Phím media, SMTC, mini player, mở file bằng TMedia |
+| 7. DSP | EQ tham số, ReplayGain, resample, crossfade (chỉ cho đường PCM) |
 | 9. Smartlist, sửa tag | Playlist theo điều kiện; sửa tag có sao lưu và hỏi trước |
 
 ## Để sau, mỗi mục cần quyết định riêng

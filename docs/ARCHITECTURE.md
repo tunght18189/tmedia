@@ -145,6 +145,33 @@ Lát 3, M3U:
 - [x] **17.** Xuất `.m3u8` UTF-8, chọn đường dẫn tương đối hoặc tuyệt đối. Ghi đè file có sẵn thì hỏi. Chỉ ghi vào chỗ người dùng chọn trong hộp thoại.
 - [x] **18.** Thả `.m3u`/`.m3u8` vào thẻ Đang phát: thêm vào cuối như file nhạc, danh sách trống thì phát luôn. "Mở file…" và dòng lệnh thì thay danh sách.
 
+## Giai đoạn 8, yêu cầu đã duyệt
+Nhánh `feat/windows`, làm trước giai đoạn 7. 3 lát; xong mỗi lát thì push nhánh, dừng cho người dùng thử tay. Không push main, không merge. Ô đánh dấu là đã làm.
+
+Quyết định của người dùng: nhấp đúp một file thì chỉ phát file đó; không có biểu tượng ở khay; cửa sổ chính treo thì sau 3 giây mở cửa sổ thứ hai (không lưu) kèm dòng báo; mini player có thanh âm lượng; chấp nhận giới hạn khoảng 100 file mỗi lần mở từ Explorer.
+
+Lát 1, phím media và SMTC (bảng điều khiển nhạc của Windows):
+- [ ] **1.** Phát/Tạm dừng, Dừng, Kế, Trước bằng phím media, kể cả khi app thu nhỏ hoặc không được chọn. Bảng của Windows hiện tên bài, nghệ sĩ, album, ảnh bìa, vị trí, và tua được.
+- [ ] **2.** Khi `awaiting_play` đang bật: lệnh Phát từ bên ngoài KHÔNG được phát. Hiện cửa sổ app với lời nhắc vặn nhỏ, chờ bấm Phát trong app. Giữ nguyên `gain()` và mọi quy tắc an toàn âm lượng. Có test.
+- [ ] **3.** Lệnh từ SMTC đi qua hàng lệnh của player, không qua `ui()`. Không làm gì thêm ở luồng output.
+- [ ] **4.** Ảnh bìa lấy từ `covers/` đã có, không mở file nhạc. SMTC không dùng được thì app vẫn chạy.
+- [ ] **5.** Sau khi mất thiết bị (rút DAC, máy ngủ rồi thức), lệnh Phát từ ngoài cũng bị từ chối tới khi người dùng bấm Phát trong app. Phát trong app giữ như cũ. Có test.
+- [ ] **6.** Khi lệnh Phát bị từ chối mà đang có ứng dụng toàn màn hình (`SHQueryUserNotificationState`): không giành focus, chỉ nhấp nháy ở thanh tác vụ. Bấm phím nhiều lần liên tiếp cũng chỉ hiện cửa sổ một lần.
+- [ ] **7.** `HoldRemote` mặc định bật từ lúc app khởi động, chỉ tắt khi đã có danh sách thiết bị.
+
+Lát 2, một cửa sổ và mở file từ Explorer:
+- [ ] **8.** TMedia đang chạy mà mở thêm file: chuyển file sang cửa sổ đang chạy, đưa nó lên trước, tiến trình mới thoát. Chỉ nhận từ cùng người dùng Windows, dữ liệu nhận có giới hạn và được kiểm tra. Cửa sổ kia treo thì không được treo theo.
+- [ ] **9.** Chọn nhiều file rồi mở cùng lúc: gom thành một danh sách, đúng thứ tự tên, phát từ bài đầu. Danh sách cũ lấy lại được bằng nút khôi phục.
+- [ ] **10.** Bản cài: đăng ký vào "Open with" cho các đuôi nhạc và M3U đang hỗ trợ, chỉ trong HKCU, không đổi app mặc định. Gỡ cài đặt thì xoá sạch phần đăng ký. Bản portable không ghi registry.
+- [ ] **11.** Bản cài và bản portable chạy cùng lúc là hai app độc lập: khoá và đường nhận file theo thư mục dữ liệu, không chuyển file cho nhau.
+- [ ] **12.** Mỗi lần gửi file có đúng một kết cục: cửa sổ chính nhận, hoặc bên gửi tự xử lý; không bao giờ cả hai hay không bên nào. Quyết định nhận và quyết định huỷ là một bước nguyên tử. Có test với thời điểm hết giờ rơi đúng lúc xác nhận.
+- [ ] **13.** Tiến trình mới gọi `AllowSetForegroundWindow` cho cửa sổ chính trước khi gửi, để cửa sổ lên trước mà không cần giả lập phím Alt.
+- [ ] **14.** Bộ cài: phần "Open with" là một ô chọn, bật sẵn, bỏ chọn được. Cài lại mà bỏ chọn thì xoá phần đăng ký cũ. Báo cho Windows biết liên kết file đã đổi.
+
+Lát 3, mini player:
+- [ ] **15.** Cửa sổ nhỏ, luôn nằm trên, có bìa, tên bài, nút điều khiển, thanh thời gian, âm lượng; nhớ vị trí. Màn hình đã rút thì hiện lại ở chỗ nhìn thấy được. Mọi cảnh báo âm lượng và lỗi thiết bị vẫn phải hiện ở đây.
+- [ ] **16.** Đóng app khi đang ở mini player rồi mở lại: cửa sổ lớn đúng kích thước cũ, kể cả khi app bị tắt ngang.
+
 ## Tình trạng thử
 - Đã nghe thử đạt trên HiBy FC4: PCM 44,1/48/96 kHz; DSF DSD128 thật, cả sang PCM lẫn DoP (352800 Hz, 24 bit 3 byte, đèn DAC báo DSD, underrun 0, trễ 0); nối bài PCM, DoP và DSD sang PCM. Bộ cài v0.1.0 đã cài và gỡ thử.
 - Thư viện: người dùng đã thử tay đạt cả 4 lát.
