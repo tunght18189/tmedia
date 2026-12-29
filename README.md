@@ -32,6 +32,13 @@ cũ và giữ nguyên thư mục `TMedia-data`.
 cửa sổ để thêm vào cuối. Nhấp đúp để phát một bài, kéo để đổi thứ tự, Delete để xoá khỏi danh sách, Space để phát
 hoặc tạm dừng. Lỡ thay mất danh sách thì bấm **Khôi phục danh sách trước**.
 
+**Mở từ Explorer.** Bộ cài thêm TMedia vào menu **Open with** (Mở bằng) của file nhạc và playlist, không đổi app
+mặc định của bạn. Chọn nhiều file (tối đa khoảng 100) rồi mở thì TMedia gom thành một danh sách theo thứ tự tên.
+TMedia đang chạy thì file mở ngay trong cửa sổ đó. Bản portable không thêm gì vào menu.
+
+**Phím media.** Phím Phát, Dừng, Kế, Trước trên bàn phím và bảng điều khiển nhạc của Windows dùng được cả khi
+TMedia thu nhỏ. Sau khi đổi đầu ra, bật DoP, rút thiết bị hoặc máy ngủ, bạn phải bấm **Phát** trong TMedia trước.
+
 **Mở lại app.** TMedia hiện lại danh sách, bài và vị trí của lần trước nhưng không tự phát: bấm **Phát** để nghe
 tiếp.
 
@@ -119,7 +126,6 @@ nhưng chưa thử bằng file hoặc thiết bị thật:
 ## Chưa hỗ trợ
 
 - EQ, ReplayGain, crossfade, sửa thẻ nhạc
-- Phím media, mở file nhạc bằng TMedia từ Explorer (nháy đúp)
 - ASIO, DSD native, DoP trên DSD256
 - DFF nén DST, SACD ISO, file .dsd thô, Opus
 

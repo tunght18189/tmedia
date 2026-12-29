@@ -17,6 +17,7 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - `src/playlist/`: playlist, hoàn tác, lưu mỗi playlist một file, kiểm tra bài mất, đọc và xuất M3U; không mở file nhạc
 - `src/smtc.rs`: phím media và bảng điều khiển nhạc của Windows, luồng riêng, không mở file nhạc
 - `src/power.rs`: tín hiệu máy ngủ/thức của Windows, chỉ báo cho player
+- `src/instance/`: một cửa sổ, nhận file từ tiến trình khác, gom nhiều file; không mở file nhạc
 - `src/app.rs`, `src/session.rs` (nhớ phiên), `src/store.rs` (ghi file dữ liệu, khoá cửa sổ), `src/paths.rs`, `src/crash.rs`, `src/settings.rs`; `examples/`: công cụ thử (nghe thử, sinh file thử)
 
 ## Lệnh
@@ -48,6 +49,7 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - Exclusive: thử 32 bit, 24 trong 32, 24 gói 3 byte, 16; chỉ `FormatRejected` (gồm E_INVALIDARG) mới sang Shared, bận/bị cấm/đã rút thì báo lỗi; bận thử lại 5 lần cách 100 ms; mono nhân đôi thành 2 kênh; "mặc định của Windows" luôn Shared. "bit-perfect" không tính các đoạn ramp 5 ms.
 - `push()` của worker kiểm tra loại nguồn khớp `wire` trước khi đẩy mẫu. Output đã chết thì không dùng lại mà tạm dừng như mất thiết bị.
 - Lệnh từ ngoài cửa sổ (phím media, SMTC) chỉ đi qua `Remote`. Lệnh Phát từ ngoài không bao giờ được gỡ `awaiting_play`; nó cũng bị từ chối sau khi mất thiết bị, sau khi máy ngủ/thức và khi `HoldRemote` bật, tới khi người dùng bấm Phát trong app.
+- File mở từ ngoài cửa sổ (Explorer, dòng lệnh, tiến trình khác) chỉ đi qua `Inbox` và `Command::OpenOutside`/`JoinOutside`: sau khi mất thiết bị hoặc máy ngủ thì chỉ nạp danh sách, chờ bấm Phát trong app. Đường này chỉ mang đường dẫn, không mang lệnh nào khác. Mỗi lần gửi đúng một bên xử lý: ai lấy được vé.
 - Máy sắp ngủ: player trả thiết bị, giữ vị trí, tạm dừng ở mọi chế độ; chỉ phát lại khi người dùng cho phát trong app. Tín hiệu thức không bao giờ làm phát nhạc.
 - Nhấp đúp/Enter/mở/thêm chỉ tự phát khi `TMediaApp::autoplay()` cho phép (thiết bị đã lưu đang cắm, không ở hộp "Thử DoP").
 
@@ -61,6 +63,7 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - eframe không gọi `ui()` khi cửa sổ thu nhỏ, chỉ gọi `logic()` và `on_exit()`: việc phải chạy đều thì đặt ở luồng riêng hoặc `logic()`.
 - Quét thư viện không được làm tải file đám mây: file chưa tải về và thư mục "Không đọc thẻ" thì không mở file nào, kể cả ảnh bìa. Không xoá gì ngoài `covers/`; riêng playlist chỉ được chuyển file của nó vào `playlists/backup/` và dọn file do TMedia đặt tên nằm ngay trong đó. Ghi ra ngoài thư mục dữ liệu chỉ có `playlist/export.rs`: chỉ file `.m3u8`, đúng chỗ người dùng chọn.
 - Dữ liệu: `TMedia-data` cạnh exe (portable) hoặc `%APPDATA%\TMedia` (bản cài). Thử tay không đụng dữ liệu thật: đặt biến `APPDATA` sang thư mục khác rồi chạy exe.
+- Đuôi nhạc hoặc playlist đổi thì sửa cả `installer/TMedia.iss` (hai chỗ, có test so). Bộ cài chỉ ghi HKCU, không đụng app mặc định; bản portable và mã Rust không ghi registry.
 - Không dùng tên, logo, icon hay skin của JRiver.
 
 ## Phát hành
@@ -71,7 +74,7 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - Merge và push main là hai lệnh riêng. Chỉ push sau khi merge thành công và đã xem `git log origin/main..main` đúng những commit dự định.
 
 ## Tiến độ
-- Xong giai đoạn 0 đến 6, người dùng đã thử tay đạt (âm thanh trên HiBy FC4). Đang làm giai đoạn 8 trên nhánh `feat/windows` (làm trước giai đoạn 7).
+- Xong giai đoạn 0 đến 6, người dùng đã thử tay đạt (âm thanh trên HiBy FC4). Đang làm giai đoạn 8 trên nhánh `feat/windows` (làm trước giai đoạn 7): lát 1 (phím media, SMTC, ngủ/thức) người dùng đã thử tay đạt; lát 2 (một cửa sổ, "Open with") đã làm, chờ thử tay; lát 3 (mini player) chưa làm.
 - Đã phát hành v0.1.0 ngày 2026-12-24 (tag `v0.1.0`, giấy phép MIT) và v0.2.0 ngày 2026-12-28 (tag `v0.2.0`, giai đoạn 4 đến 6).
 - CHƯA thử: DSD64 bằng nhạc thật (mới có file sin tự tạo), .dff thật, DSD256 trở lên, file nhiều kênh, DAC thứ hai, thư viện trên NAS, rút ổ khi đang quét. Chi tiết: `docs/ARCHITECTURE.md`, mục "Tình trạng thử".
 - Hở khi nối bài theo thiết kế: hai bài khác định dạng; sửa danh sách làm đổi bài kế đã nạp (khoảng 0,1 s).
