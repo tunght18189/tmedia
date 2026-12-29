@@ -256,16 +256,24 @@ pub fn hold_notice(s: &PlayerStatus) -> Option<&'static str> {
     }
 }
 
-/// Lời nhắc sau khi máy ngủ. Đang có [`hold_notice`] thì thôi.
+/// Danh sách mở từ Explorer đã nạp mà chưa phát. Đang có [`hold_notice`] thì thôi.
+pub fn open_held_notice(s: &PlayerStatus) -> Option<&'static str> {
+    (s.open_held && !s.awaiting_play).then_some(
+        "Đã nạp danh sách nhưng chưa phát, vì máy vừa ngủ hoặc thiết bị vừa bị ngắt. \
+         Kiểm tra thiết bị và âm lượng rồi bấm Phát.",
+    )
+}
+
+/// Lời nhắc sau khi máy ngủ. Đang có [`hold_notice`] hoặc [`open_held_notice`] thì thôi.
 pub fn slept_notice(s: &PlayerStatus) -> Option<&'static str> {
-    (s.slept && !s.awaiting_play)
+    (s.slept && !s.awaiting_play && !s.open_held)
         .then_some("Đã tạm dừng vì máy vừa ngủ. Kiểm tra âm lượng rồi bấm Phát.")
 }
 
 /// Lời nhắc khi phím Phát trên bàn phím hoặc trong bảng của Windows vừa bị bỏ qua. Đang có
 /// [`hold_notice`] hoặc [`slept_notice`] thì thôi: các câu đó nói rõ hơn.
 pub fn refused_notice(s: &PlayerStatus) -> Option<&'static str> {
-    (s.remote_refused && !s.awaiting_play && !s.slept).then_some(
+    (s.remote_refused && !s.awaiting_play && !s.slept && !s.open_held).then_some(
         "Phím Phát trên bàn phím vừa được bỏ qua để tránh phát ra âm lượng bất ngờ. \
          Kiểm tra thiết bị và âm lượng rồi bấm Phát ở đây.",
     )
@@ -408,7 +416,11 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         {
             ui.colored_label(warn, n);
         }
-        if let Some(t) = hold_notice(s).or(slept_notice(s)).or(refused_notice(s)) {
+        let notice = hold_notice(s)
+            .or(open_held_notice(s))
+            .or(slept_notice(s))
+            .or(refused_notice(s));
+        if let Some(t) = notice {
             ui.colored_label(warn, t);
         }
         ui.add_space(6.0);
@@ -933,9 +945,15 @@ mod tests {
             ..refused.clone()
         };
         assert_eq!(refused_notice(&slept), None, "một lời nhắc là đủ");
+        let held = PlayerStatus {
+            open_held: true,
+            ..slept.clone()
+        };
+        assert_eq!((slept_notice(&held), refused_notice(&held)), (None, None));
         let cases = [
             (&waiting, hold_notice(&waiting)),
             (&slept, slept_notice(&slept)),
+            (&held, open_held_notice(&held)),
             (&refused, refused_notice(&refused)),
         ];
         let tabs = [Tab::Playing, Tab::Playlists, Tab::Library];

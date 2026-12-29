@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::library::scan::natural_cmp;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ItemId(u64);
 
@@ -169,7 +171,12 @@ pub struct Queue {
     rng: Rng,
     /// Danh sách bị thay gần nhất, tới khi danh sách hiện tại bị sửa.
     replaced: Option<Arc<Replaced>>,
+    /// Danh sách mở từ Explorer và chưa ai sửa: file tới muộn chèn vào đúng chỗ.
+    from_outside: bool,
 }
+
+/// Nhiều hơn chừng này file tới muộn (thả cả thư mục) thì nối vào cuối: chèn từng file sẽ chậm.
+const MAX_SORTED: usize = 500;
 
 fn index_of(order: &[ItemId], id: ItemId) -> Option<usize> {
     order.iter().position(|&o| o == id)
@@ -199,6 +206,7 @@ impl Queue {
             next_id: 0,
             rng: Rng::new(seed),
             replaced: None,
+            from_outside: false,
         }
     }
 
@@ -313,12 +321,39 @@ impl Queue {
         };
     }
 
+    /// Như [`Self::replace`] từ bài đầu, cho file mở từ ngoài app.
+    pub fn replace_from_outside(&mut self, paths: Vec<PathBuf>) {
+        self.replace(paths, Some(0));
+        self.from_outside = true;
+    }
+
+    /// File tới muộn của lần mở từ ngoài vừa rồi: vào đúng chỗ theo tên, và danh sách trước vẫn
+    /// lấy lại được. Danh sách đã bị sửa hay thay thì chỉ nối vào cuối.
+    pub fn join_from_outside(&mut self, paths: Vec<PathBuf>) {
+        if !self.from_outside || paths.len() > MAX_SORTED {
+            return self.append(paths);
+        }
+        let replaced = self.replaced.take();
+        for path in paths {
+            let name = path.to_string_lossy().into_owned();
+            let after = |x: &&QueueItem| natural_cmp(&x.path.to_string_lossy(), &name).is_gt();
+            let before = self.items.iter().find(after).map(|x| x.id);
+            self.append(vec![path]);
+            if let (Some(_), Some(new)) = (before, self.items.last().map(|x| x.id)) {
+                self.move_before(&[new], before);
+            }
+        }
+        self.replaced = replaced;
+        self.from_outside = true;
+    }
+
     /// Lấy lại danh sách trước. Bài đang nghe không thuộc danh sách đó nên không còn là bài hiện
     /// tại; hết nó thì tới bài từng bị ngắt. Trộn và lặp theo chế độ đang bật.
     pub fn restore(&mut self) -> bool {
         let Some(old) = self.replaced.take() else {
             return false;
         };
+        self.from_outside = false;
         let old = Arc::unwrap_or_clone(old);
         let mode = self.shuffle;
         self.items = old.items;
@@ -341,6 +376,7 @@ impl Queue {
 
     pub fn clear(&mut self) {
         self.replaced = None;
+        self.from_outside = false;
         self.items = Arc::default();
         self.order.clear();
         self.cursor = Cursor::Gap(0);
@@ -351,6 +387,7 @@ impl Queue {
     /// Nối vào cuối danh sách. Shuffle thì bài mới vào chỗ ngẫu nhiên trong phần chưa phát.
     pub fn append(&mut self, paths: Vec<PathBuf>) {
         self.replaced = None;
+        self.from_outside = false;
         let items = Arc::make_mut(&mut self.items);
         for path in paths {
             let id = ItemId(self.next_id);
@@ -380,6 +417,7 @@ impl Queue {
     /// Xoá các bài. Xoá bài đang phát thì bài kế vẫn là bài từng đứng ngay sau nó.
     pub fn remove(&mut self, ids: &[ItemId]) {
         self.replaced = None;
+        self.from_outside = false;
         let ids: HashSet<ItemId> = ids.iter().copied().collect();
         let (Cursor::At(i) | Cursor::Gap(i)) = self.cursor;
         let before = self.order[..i].iter().filter(|x| ids.contains(x)).count();
@@ -418,6 +456,7 @@ impl Queue {
             },
         };
         self.replaced = None;
+        self.from_outside = false;
         let current = self.current();
         // Bài đang phát đã bị xoá: giữ chỗ theo bài đứng yên kế tiếp.
         let anchor = self.order[self.cursor.next_index().min(self.order.len())..]
@@ -1010,6 +1049,40 @@ mod tests {
         assert_eq!((list(&q), q.current()), (old.clone(), None));
         assert_eq!(drain(&mut q), old[2..]);
         assert!(!q.snapshot().can_restore && !q.restore());
+    }
+
+    #[test]
+    fn late_files_find_their_place_and_keep_the_previous_list() {
+        for shuffle in [false, true] {
+            let (mut q, old) = queue(3);
+            q.set_shuffle(shuffle);
+            q.replace_from_outside(["2", "4", "10"].map(PathBuf::from).to_vec());
+            let playing = q.current();
+            q.join_from_outside(["3", "1", "11"].map(PathBuf::from).to_vec());
+            let all = list_names(&q);
+            assert_eq!(all, ["1", "2", "3", "4", "10", "11"]);
+            assert_eq!(q.current(), playing, "không ngắt bài đang phát");
+            let left = drain(&mut q).len();
+            assert_eq!(left, if shuffle { 5 } else { 4 });
+            assert!(q.restore());
+            assert_eq!(list(&q), old);
+        }
+        // Người dùng đã sửa hoặc đã mở danh sách khác: chỉ nối vào cuối.
+        for replace in [false, true] {
+            let (mut q, _) = queue(1);
+            q.replace_from_outside(vec!["5".into()]);
+            if replace {
+                q.replace(vec!["6".into()], None);
+            } else {
+                q.append(vec!["6".into()]);
+            }
+            q.join_from_outside(vec!["1".into()]);
+            assert_eq!(list_names(&q).last().map(String::as_str), Some("1"));
+        }
+    }
+
+    fn list_names(q: &Queue) -> Vec<String> {
+        names(q, &list(q))
     }
 
     #[test]

@@ -247,6 +247,7 @@ pub(super) struct Worker {
     lost: bool,
     /// Đã tạm dừng vì máy ngủ.
     slept: bool,
+    open_held: bool,
     remote_refused: bool,
     refusals: u64,
 }
@@ -310,6 +311,7 @@ impl Worker {
             remote_held: true,
             lost: false,
             slept: false,
+            open_held: false,
             remote_refused: false,
             refusals: 0,
         }
@@ -389,6 +391,29 @@ impl Worker {
                     self.queue.replace(paths, start);
                     let state = self.start_state(autoplay);
                     self.load(Dir::Forward, state);
+                }
+            }
+            Command::OpenOutside {
+                paths,
+                autoplay,
+                slept,
+            } => {
+                if !paths.is_empty() {
+                    self.queue.replace_from_outside(paths);
+                    // Người mở có thể chưa nhìn thấy cửa sổ app. Quyết định ở đây chứ không ở bên
+                    // gửi, để không có khe hở giữa lúc kiểm tra và lúc phát.
+                    self.lost |= slept;
+                    let held = self.lost;
+                    let state = self.start_state(autoplay && !held);
+                    self.load(Dir::Forward, state);
+                    self.open_held = held;
+                }
+            }
+            Command::JoinOutside(paths) => {
+                let idle = self.queue.is_empty() && self.state() == PlayState::Stopped;
+                self.queue.join_from_outside(paths);
+                if idle && self.queue.advance(false) {
+                    self.load(Dir::Forward, PlayState::Stopped);
                 }
             }
             Command::Enqueue { paths, autoplay } => {
@@ -526,6 +551,7 @@ impl Worker {
     fn trust_remote(&mut self) {
         self.lost = false;
         self.slept = false;
+        self.open_held = false;
         self.remote_refused = false;
     }
 
@@ -1664,6 +1690,7 @@ impl Worker {
         st.volume = self.gain();
         st.awaiting_play = self.awaiting_play;
         st.slept = self.slept;
+        st.open_held = self.open_held;
         st.remote_refused = self.remote_refused;
         st.refusals = self.refusals;
         st.opening = self.opening.is_some() || self.switching.is_some();

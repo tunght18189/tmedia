@@ -106,6 +106,16 @@ pub enum Command {
         start: Option<usize>,
         autoplay: bool,
     },
+    /// Như [`Command::Open`] từ bài đầu, cho file mở từ ngoài cửa sổ (Explorer, dòng lệnh). Máy vừa
+    /// ngủ hoặc vừa mất thiết bị mà chưa ai cho phát trong app thì chỉ nạp, không phát.
+    OpenOutside {
+        paths: Vec<PathBuf>,
+        autoplay: bool,
+        /// Máy đã ngủ trong lúc file đang được chuyển tới.
+        slept: bool,
+    },
+    /// File tới muộn của lần [`Command::OpenOutside`] vừa rồi. Không đổi trạng thái phát.
+    JoinOutside(Vec<PathBuf>),
     /// Nối vào cuối hàng đợi. Hàng đợi đang trống và không có bài nào đang phát hay tạm dừng
     /// thì nạp luôn bài đầu, và phát nếu `autoplay`.
     Enqueue {
@@ -247,6 +257,8 @@ impl Command {
         matches!(
             self,
             Command::Open { .. }
+                | Command::OpenOutside { .. }
+                | Command::JoinOutside(_)
                 | Command::RestoreSession(_)
                 | Command::Enqueue { .. }
                 | Command::Jump { .. }
@@ -319,6 +331,8 @@ pub struct PlayerStatus {
     pub remote_refused: bool,
     /// Máy vừa ngủ làm player tạm dừng, và từ đó tới giờ chưa phát lại.
     pub slept: bool,
+    /// Danh sách mở từ ngoài đã nạp mà không tự phát, vì máy vừa ngủ hoặc vừa mất thiết bị.
+    pub open_held: bool,
     /// Tăng mỗi lần từ chối một lệnh Phát từ ngoài.
     pub refusals: u64,
 }
@@ -429,6 +443,12 @@ impl Player {
         self.sleeps.load(Ordering::SeqCst)
     }
 
+    /// Như [`Self::sleeps`], để đưa cho luồng khác.
+    pub fn sleeps_reader(&self) -> impl Fn() -> u64 + Send + Sync + use<> {
+        let sleeps = self.sleeps.clone();
+        move || sleeps.load(Ordering::SeqCst)
+    }
+
     pub fn status(&self) -> PlayerStatus {
         lock(&self.status).clone()
     }
@@ -455,6 +475,8 @@ mod fakes;
 mod gapless_tests;
 #[cfg(test)]
 mod opening_tests;
+#[cfg(test)]
+mod outside_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(all(test, windows))]
