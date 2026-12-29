@@ -18,7 +18,7 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5, giai
 - `src/playlist/`: `model.rs` (playlist, lệnh sửa, hoàn tác, thuần), `store.rs` (mỗi playlist một file, luồng `tmedia-playlist`), `check.rs` (bài còn truy cập được không), `m3u.rs` (đọc M3U), `export.rs` (xuất M3U8), `mod.rs` (`Shelf`: gộp cả ba cho app). `src/ui/playlist_view.rs`: thẻ Playlist
 - `src/app.rs` (vòng đời cửa sổ), `src/session.rs` (lưu và đọc phiên), `src/store.rs` (ghi file nguyên vẹn, khoá cửa sổ), `src/paths.rs` (portable/APPDATA/TEMP), `src/crash.rs`, `src/settings.rs`
 
-- `src/smtc.rs`: bảng điều khiển nhạc của Windows và phím media; xem mục Điều khiển từ ngoài. Test của các lệnh từ ngoài ở `src/engine/player/remote_tests.rs`
+- `src/smtc.rs`: bảng điều khiển nhạc của Windows và phím media; xem mục Điều khiển từ ngoài. Test của các lệnh từ ngoài ở `src/engine/player/remote_tests.rs`, của ngủ/thức ở `sleep_tests.rs`
 - `src/power.rs`: tín hiệu máy sắp ngủ và vừa thức; xem mục Điều khiển từ ngoài
 
 ## Hàng đợi
@@ -39,8 +39,10 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5, giai
 - Luồng `tmedia-smtc` chép `PlayerStatus` mỗi 250 ms, `Mirror` (thuần) chỉ gửi những gì đổi; vị trí báo mỗi 5 giây và khi tua. Bìa đọc từ `covers/`, đưa cho Windows bản sao trong bộ nhớ. Thấy `refusals` tăng thì gọi `request_repaint`, để `logic()` chạy cả khi thu nhỏ.
 - `show_refusal` (trong `logic()`): hiện cửa sổ; đang có ứng dụng toàn màn hình thì chỉ nhấp nháy thanh tác vụ. Các lần từ chối cách nhau dưới 5 giây tính là một lần.
 - `TMediaApp::close` gỡ SMTC trước khi cửa sổ bị huỷ, chờ tối đa 1 giây.
-- Ngủ/thức: `src/power.rs` nghe `PowerRegisterSuspendResumeNotification`, gửi `Command::DistrustRemote` khi máy sắp ngủ VÀ khi thức. Lệnh này chỉ bật `lost`, kể cả khi đang dừng hay Windows không ngắt thiết bị. Gửi từ lúc sắp ngủ nên nó nằm trước mọi phím bấm sau khi thức. Callback chạy ở luồng của Windows: chỉ gửi rồi trả về. Dữ liệu của callback cố ý không giải phóng, vì Microsoft không nói hàm huỷ đăng ký có chờ callback đang chạy dở hay không.
-- Giới hạn: `lost` chỉ chặn lệnh Phát từ ngoài, không dừng nhạc. Lúc ngủ đang phát mà Windows không ngắt thiết bị thì khi thức nhạc tự phát tiếp, cả Shared, Exclusive lẫn DoP (Exclusive: trừ khi driver ngừng gọi 1 giây liền thì tạm dừng kèm báo lỗi). Đăng ký với Windows không được thì chỉ còn chặn khi thiết bị thật sự bị ngắt.
+- Ngủ/thức: `src/power.rs` nghe `PowerRegisterSuspendResumeNotification` và gọi `SleepBell`. Sắp ngủ (`PBT_APMSUSPEND`): gửi `Command::Slept`, chờ player trả thiết bị tối đa 500 ms, để không còn mẫu cũ trong bộ đệm phát ra lúc thức. Vừa thức (`PBT_APMRESUMEAUTOMATIC`): chỉ gửi khi lần đó chưa được báo sắp ngủ. `PBT_APMRESUMESUSPEND`: bỏ qua, vì nó có thể tới sau khi người dùng đã bấm Phát.
+- `Command::Slept`: bật `lost`; đang phát, đang tạm dừng hay đang mở file thì đi đường `Event::OutputHeld` như khi đổi cấu hình (trả thiết bị, giữ vị trí, Tạm dừng) và bật `PlayerStatus::slept` cho dòng nhắc. Không đụng `awaiting_play` và `gain()`. Lần quét file bắt đầu trước khi ngủ mà xong sau đó thì không tự phát (`Player::sleeps`).
+- Callback chờ không khoá chéo khi đóng app: nó chỉ chờ luồng decode, luồng này không chờ luồng giao diện; player đóng thì kênh báo lại đứt nên callback về ngay. Dữ liệu của callback cố ý không giải phóng, vì Microsoft không nói hàm huỷ đăng ký có chờ callback đang chạy dở hay không.
+- Giới hạn: driver nhả thiết bị lâu hơn 500 ms (hoặc player đang kẹt khi mở thiết bị) thì máy có thể ngủ trước khi trả xong, lúc thức có thể nghe một đoạn rất ngắn rồi mới im. Đăng ký với Windows không được thì chỉ còn dừng khi thiết bị thật sự bị ngắt. Tiếng sin của hộp "Thử DoP" (4 giây, mức nhỏ) không đi qua player nên không dừng khi ngủ.
 
 ## Lưu phiên và cài đặt
 - Hai file trong thư mục dữ liệu. `session.json`: danh sách, thứ tự trộn, lặp, danh sách trước, bài và chỗ đang nghe; 10.000 bài khoảng 0,9 MB (đường dẫn dài chừng 60 ký tự) nên chỉ ghi khi danh sách đổi. `session-pos.json`: chỉ bài và chỗ đang nghe, dưới 100 byte, ghi khi đang phát. Mỗi lần ghi `session.json` thì số `list` tăng; file vị trí mang số khác là của danh sách khác, bỏ qua. File vị trí còn sót lại mang số lớn hơn thì lần ghi đầu tiên là cả phiên với số mới, để các vị trí ghi sau đó không bị bỏ qua. Đo bản release với 10.000 bài và danh sách trước cũng 10.000 bài: đọc lúc mở app 15 đến 19 ms, ghi cả phiên khoảng 20 ms, ghi vị trí 4 ms.
@@ -170,7 +172,7 @@ Lát 1, phím media và SMTC (bảng điều khiển nhạc của Windows):
 - [x] **2.** Khi `awaiting_play` đang bật: lệnh Phát từ bên ngoài KHÔNG được phát. Hiện cửa sổ app với lời nhắc vặn nhỏ, chờ bấm Phát trong app. Giữ nguyên `gain()` và mọi quy tắc an toàn âm lượng. Có test.
 - [x] **3.** Lệnh từ SMTC đi qua hàng lệnh của player, không qua `ui()`. Không làm gì thêm ở luồng output.
 - [x] **4.** Ảnh bìa lấy từ `covers/` đã có, không mở file nhạc. SMTC không dùng được thì app vẫn chạy.
-- [x] **5.** Sau khi mất thiết bị (rút DAC, máy ngủ rồi thức), lệnh Phát từ ngoài cũng bị từ chối tới khi người dùng bấm Phát trong app. Phát trong app giữ như cũ. Ngủ/thức được chặn cả khi Windows không ngắt thiết bị. Có test; chưa thử trên máy ngủ thật.
+- [x] **5.** Sau khi mất thiết bị (rút DAC, máy ngủ rồi thức), lệnh Phát từ ngoài cũng bị từ chối tới khi người dùng bấm Phát trong app. Phát trong app giữ như cũ. Máy sắp ngủ thì tự tạm dừng và trả thiết bị, kể cả khi Windows không ngắt thiết bị. Có test; chưa thử trên máy ngủ thật.
 - [x] **6.** Khi lệnh Phát bị từ chối mà đang có ứng dụng toàn màn hình (`SHQueryUserNotificationState`): không giành focus, chỉ nhấp nháy ở thanh tác vụ. Bấm phím nhiều lần liên tiếp cũng chỉ hiện cửa sổ một lần.
 - [x] **7.** `HoldRemote` mặc định bật từ lúc app khởi động, chỉ tắt khi đã có danh sách thiết bị.
 

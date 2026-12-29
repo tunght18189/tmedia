@@ -1,5 +1,6 @@
-//! Báo cho player khi máy sắp ngủ và khi vừa thức: từ đó lệnh Phát từ ngoài bị từ chối tới khi người
-//! dùng bấm Phát trong app. Không đăng ký được thì app vẫn chạy, chỉ thiếu tín hiệu này.
+//! Báo cho player khi máy sắp ngủ, và khi vừa thức mà trước đó không được báo: player tạm dừng, trả
+//! thiết bị, chờ người dùng bấm Phát trong app. Không đăng ký được thì app vẫn chạy, chỉ thiếu tín
+//! hiệu này.
 
 use crate::engine::player::SleepBell;
 
@@ -28,26 +29,28 @@ mod sys {
         PowerUnregisterSuspendResumeNotification,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+        DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
     };
 
     use super::{PowerWatch, SleepBell};
 
-    /// Windows gọi ở luồng của nó và chờ trả về: chỉ gửi lệnh, không chờ gì.
+    /// Windows gọi ở luồng của nó và chờ trả về. Chỉ lúc sắp ngủ mới chờ player, có giới hạn.
+    /// `PBT_APMRESUMESUSPEND` bị bỏ qua: nó có thể tới sau khi người dùng đã bấm Phát.
     pub(super) unsafe extern "system" fn notify(
         context: *const c_void,
         event: u32,
         _setting: *const c_void,
     ) -> u32 {
-        if matches!(
-            event,
-            PBT_APMSUSPEND | PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND
-        ) {
+        // Panic không được đi qua ranh giới FFI.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: `context` là `SleepBell` do `start` cấp, không bao giờ bị giải phóng.
             let bell = unsafe { &*context.cast::<SleepBell>() };
-            // Panic không được đi qua ranh giới FFI.
-            let _ = catch_unwind(AssertUnwindSafe(|| bell.ring()));
-        }
+            match event {
+                PBT_APMSUSPEND => bell.sleeping(),
+                PBT_APMRESUMEAUTOMATIC => bell.woke(),
+                _ => {}
+            }
+        }));
         ERROR_SUCCESS
     }
 
@@ -90,44 +93,24 @@ mod sys {
     }
 }
 
+/// Như khi Windows báo `event`.
+#[cfg(all(test, windows))]
+pub(crate) fn fire(bell: &SleepBell, event: u32) {
+    // SAFETY: `bell` sống qua lời gọi.
+    let code = unsafe { sys::notify((&raw const *bell).cast(), event, std::ptr::null()) };
+    assert_eq!(code, 0);
+}
+
 #[cfg(all(test, windows))]
 mod tests {
-    use std::ptr;
-    use std::sync::mpsc;
-
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
-    };
-
     use super::*;
-    use crate::engine::player::Command;
-
-    #[test]
-    fn sleep_and_wake_each_send_one_command() {
-        let (tx, rx) = mpsc::channel();
-        let bell = SleepBell::new(tx);
-        let fire = |event| {
-            // SAFETY: `bell` sống qua lời gọi.
-            let code = unsafe { sys::notify((&raw const bell).cast(), event, ptr::null()) };
-            assert_eq!(code, 0);
-        };
-        for event in [PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND] {
-            fire(event);
-            assert_eq!(rx.try_recv(), Ok(Command::DistrustRemote));
-        }
-        // Cắm hay rút sạc thì không liên quan.
-        fire(PBT_APMPOWERSTATUSCHANGE);
-        assert!(rx.try_recv().is_err());
-        // Player đã đóng.
-        drop(rx);
-        fire(PBT_APMSUSPEND);
-    }
+    use crate::engine::player::{Backends, OutputConfig, Player};
 
     #[test]
     fn windows_accepts_the_registration() {
+        let p = Player::new(Backends::real(), 0.0, None, OutputConfig::default());
         for _ in 0..3 {
-            let (tx, _rx) = mpsc::channel();
-            assert!(PowerWatch::start(SleepBell::new(tx)).is_some());
+            assert!(PowerWatch::start(p.sleep_bell()).is_some());
         }
     }
 }

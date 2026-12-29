@@ -5,9 +5,11 @@
 //! [`Backends`] để test bằng bản giả.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::engine::decode::{self, DecodeError, Source, StreamInfo};
 use crate::engine::output::{
@@ -154,9 +156,9 @@ pub enum Command {
     /// Lệnh Phát từ ngoài có đang bị chặn không. Bật từ lúc tạo player: app chỉ tắt khi đã biết
     /// thiết bị. Lệnh Phát trong app không bị ảnh hưởng.
     HoldRemote(bool),
-    /// Máy sắp ngủ hoặc vừa thức, xem [`SleepBell`]: từ chối lệnh Phát từ ngoài như sau khi mất
-    /// thiết bị. Không đổi trạng thái phát, output hay âm lượng.
-    DistrustRemote,
+    /// Máy sắp ngủ, hoặc vừa thức mà trước đó không báo; xem [`SleepBell`]. Đang phát hay tạm dừng
+    /// thì trả thiết bị và đứng ở Tạm dừng tới khi người dùng cho phát trong app.
+    Slept(Option<Ack>),
     Shutdown,
 }
 
@@ -188,18 +190,54 @@ impl Remote {
     }
 }
 
-/// Tay cầm cho tín hiệu ngủ/thức của Windows: chỉ gửi được [`Command::DistrustRemote`].
-pub struct SleepBell(mpsc::Sender<Command>);
+/// Lúc máy sắp ngủ, chờ player trả thiết bị không quá chừng này.
+const SLEEP_WAIT: Duration = Duration::from_millis(500);
+
+/// Báo lại là lệnh đã làm xong. Lệnh bị bỏ (player đóng) thì bên chờ cũng biết ngay.
+#[derive(Clone, Debug)]
+pub struct Ack(mpsc::SyncSender<()>);
+
+impl Ack {
+    fn done(self) {
+        let _ = self.0.try_send(());
+    }
+}
+
+/// Mỗi lần báo là của riêng một lệnh.
+impl PartialEq for Ack {
+    fn eq(&self, _: &Self) -> bool {
+        false
+    }
+}
+
+/// Tay cầm cho tín hiệu ngủ/thức của Windows: chỉ gửi được [`Command::Slept`].
+pub struct SleepBell {
+    tx: mpsc::Sender<Command>,
+    sleeps: Arc<AtomicU64>,
+    /// Đã báo player về lần ngủ này.
+    told: AtomicBool,
+}
 
 impl SleepBell {
-    #[cfg(all(test, windows))]
-    pub(crate) fn new(tx: mpsc::Sender<Command>) -> Self {
-        Self(tx)
+    /// Máy sắp ngủ. Chờ player trả thiết bị, để không còn mẫu nào nằm trong bộ đệm mà phát ra lúc
+    /// thức. Chỉ chờ luồng decode, nó không chờ ngược lại luồng nào của app.
+    pub fn sleeping(&self) {
+        self.told.store(true, Ordering::SeqCst);
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.tell(Some(Ack(tx)));
+        let _ = rx.recv_timeout(SLEEP_WAIT);
     }
 
-    /// Không chờ. Player đã đóng thì thôi.
-    pub fn ring(&self) {
-        let _ = self.0.send(Command::DistrustRemote);
+    /// Máy vừa thức. Đã báo lúc sắp ngủ thì thôi: người dùng có thể đã bấm Phát rồi.
+    pub fn woke(&self) {
+        if !self.told.swap(false, Ordering::SeqCst) {
+            self.tell(None);
+        }
+    }
+
+    fn tell(&self, ack: Option<Ack>) {
+        self.sleeps.fetch_add(1, Ordering::SeqCst);
+        let _ = self.tx.send(Command::Slept(ack));
     }
 }
 
@@ -279,6 +317,8 @@ pub struct PlayerStatus {
     pub restored: bool,
     /// Lệnh Phát từ ngoài vừa bị từ chối, và từ đó tới giờ chưa ai cho phát trong app.
     pub remote_refused: bool,
+    /// Máy vừa ngủ làm player tạm dừng, và từ đó tới giờ chưa phát lại.
+    pub slept: bool,
     /// Tăng mỗi lần từ chối một lệnh Phát từ ngoài.
     pub refusals: u64,
 }
@@ -332,6 +372,7 @@ pub(crate) fn lock(status: &Mutex<PlayerStatus>) -> MutexGuard<'_, PlayerStatus>
 pub struct Player {
     tx: mpsc::Sender<Command>,
     status: Arc<Mutex<PlayerStatus>>,
+    sleeps: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -359,7 +400,12 @@ impl Player {
                 "không tạo được luồng decode".into(),
             ));
         }
-        Self { tx, status, thread }
+        Self {
+            tx,
+            status,
+            sleeps: Arc::default(),
+            thread,
+        }
     }
 
     pub fn send(&self, cmd: Command) {
@@ -371,7 +417,16 @@ impl Player {
     }
 
     pub fn sleep_bell(&self) -> SleepBell {
-        SleepBell(self.tx.clone())
+        SleepBell {
+            tx: self.tx.clone(),
+            sleeps: self.sleeps.clone(),
+            told: AtomicBool::new(false),
+        }
+    }
+
+    /// Số lần máy đã ngủ. Đổi giữa lúc người dùng yêu cầu và lúc làm được thì không tự phát nữa.
+    pub fn sleeps(&self) -> u64 {
+        self.sleeps.load(Ordering::SeqCst)
     }
 
     pub fn status(&self) -> PlayerStatus {
@@ -402,6 +457,8 @@ mod gapless_tests;
 mod opening_tests;
 #[cfg(test)]
 mod session_tests;
+#[cfg(all(test, windows))]
+mod sleep_tests;
 #[cfg(test)]
 mod tests;
 

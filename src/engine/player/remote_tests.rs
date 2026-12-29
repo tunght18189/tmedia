@@ -160,59 +160,6 @@ fn play_from_outside_is_refused_after_the_device_is_lost() {
     });
 }
 
-/// Máy ngủ rồi thức mà thiết bị vẫn còn: chỉ lệnh Phát từ ngoài bị chặn, mọi thứ khác giữ nguyên.
-#[test]
-fn play_from_outside_is_refused_after_sleep() {
-    with_timeout(30, || {
-        for state in [PlayState::Stopped, PlayState::Paused, PlayState::Playing] {
-            let (p, ctl) = new_player(0.25);
-            ctl.record.store(true, Ordering::SeqCst);
-            open_all(&p, &["a.flac", "b.flac"], state != PlayState::Stopped);
-            wait_for(&p, "mở", |s| s.info.is_some());
-            if state != PlayState::Stopped {
-                is_playing(&p, "a.flac");
-            }
-            if state == PlayState::Paused {
-                p.send(Command::Pause);
-            }
-            let before = wait_for(&p, "trạng thái đầu", |s| s.state == state);
-            let opened = opens(&ctl);
-
-            p.sleep_bell().ring();
-            if state == PlayState::Playing {
-                // Không ngắt nhạc; phím Phát lúc đang phát thì không làm gì.
-                p.remote().send(RemoteCmd::Play);
-                let from = before.position_frames;
-                wait_for(&p, "vẫn phát", |s| {
-                    s.position_frames > from + u64::from(RATE)
-                });
-            } else {
-                thread::sleep(Duration::from_millis(60));
-            }
-            let s = p.status();
-            assert_eq!((s.state, opens(&ctl)), (state, opened));
-            assert_eq!(s.negotiated, before.negotiated);
-            assert_eq!((s.volume, s.awaiting_play), (before.volume, false));
-            assert!(s.error.is_none() && !s.remote_refused && s.refusals == 0);
-
-            if state == PlayState::Playing {
-                p.remote().send(RemoteCmd::Pause);
-                wait_for(&p, "tạm dừng", |s| s.state == PlayState::Paused);
-                thread::sleep(Duration::from_millis(60));
-            }
-            nothing_from_outside_makes_sound(&p, &ctl, "vừa thức");
-
-            p.send(Command::Play);
-            let s = wait_for(&p, "phát", |s| s.state == PlayState::Playing);
-            assert!(!s.remote_refused);
-            p.remote().send(RemoteCmd::Pause);
-            wait_for(&p, "tạm dừng", |s| s.state == PlayState::Paused);
-            p.remote().send(RemoteCmd::Play);
-            wait_for(&p, "phát từ ngoài", |s| s.state == PlayState::Playing);
-        }
-    });
-}
-
 /// Rút DAC lúc đang dừng: lần phát từ ngoài đầu tiên lỗi, cắm lại rồi bấm nữa thì vẫn im.
 #[test]
 fn a_device_missing_when_opened_counts_as_lost() {

@@ -256,10 +256,16 @@ pub fn hold_notice(s: &PlayerStatus) -> Option<&'static str> {
     }
 }
 
+/// Lời nhắc sau khi máy ngủ. Đang có [`hold_notice`] thì thôi.
+pub fn slept_notice(s: &PlayerStatus) -> Option<&'static str> {
+    (s.slept && !s.awaiting_play)
+        .then_some("Đã tạm dừng vì máy vừa ngủ. Kiểm tra âm lượng rồi bấm Phát.")
+}
+
 /// Lời nhắc khi phím Phát trên bàn phím hoặc trong bảng của Windows vừa bị bỏ qua. Đang có
-/// [`hold_notice`] thì thôi: câu đó nói rõ hơn.
+/// [`hold_notice`] hoặc [`slept_notice`] thì thôi: các câu đó nói rõ hơn.
 pub fn refused_notice(s: &PlayerStatus) -> Option<&'static str> {
-    (s.remote_refused && !s.awaiting_play).then_some(
+    (s.remote_refused && !s.awaiting_play && !s.slept).then_some(
         "Phím Phát trên bàn phím vừa được bỏ qua để tránh phát ra âm lượng bất ngờ. \
          Kiểm tra thiết bị và âm lượng rồi bấm Phát ở đây.",
     )
@@ -402,7 +408,7 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         {
             ui.colored_label(warn, n);
         }
-        if let Some(t) = hold_notice(s).or(refused_notice(s)) {
+        if let Some(t) = hold_notice(s).or(slept_notice(s)).or(refused_notice(s)) {
             ui.colored_label(warn, t);
         }
         ui.add_space(6.0);
@@ -922,8 +928,14 @@ mod tests {
             remote_refused: true,
             ..Default::default()
         };
+        let slept = PlayerStatus {
+            slept: true,
+            ..refused.clone()
+        };
+        assert_eq!(refused_notice(&slept), None, "một lời nhắc là đủ");
         let cases = [
             (&waiting, hold_notice(&waiting)),
+            (&slept, slept_notice(&slept)),
             (&refused, refused_notice(&refused)),
         ];
         let tabs = [Tab::Playing, Tab::Playlists, Tab::Library];

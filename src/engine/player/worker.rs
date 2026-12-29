@@ -245,6 +245,8 @@ pub(super) struct Worker {
     /// Thiết bị đã mất, hoặc máy đã ngủ, và từ đó chưa ai cho phát trong app: âm lượng của DAC có
     /// thể đã khác. Chỉ chặn lệnh Phát từ ngoài.
     lost: bool,
+    /// Đã tạm dừng vì máy ngủ.
+    slept: bool,
     remote_refused: bool,
     refusals: u64,
 }
@@ -307,6 +309,7 @@ impl Worker {
             awaiting_play: config.locks_gain(),
             remote_held: true,
             lost: false,
+            slept: false,
             remote_refused: false,
             refusals: 0,
         }
@@ -482,7 +485,17 @@ impl Worker {
             }
             Command::Remote(cmd) => self.remote(cmd),
             Command::HoldRemote(on) => self.remote_held = on,
-            Command::DistrustRemote => self.lost = true,
+            Command::Slept(ack) => {
+                self.lost = true;
+                if self.state() != PlayState::Stopped {
+                    self.slept = true;
+                    self.hold_waiting();
+                    self.apply(Event::OutputHeld);
+                }
+                if let Some(ack) = ack {
+                    ack.done();
+                }
+            }
             Command::Shutdown => {}
         }
     }
@@ -512,6 +525,7 @@ impl Worker {
     /// Người dùng vừa cho phát trong app: lệnh Phát từ ngoài lại có tác dụng.
     fn trust_remote(&mut self) {
         self.lost = false;
+        self.slept = false;
         self.remote_refused = false;
     }
 
@@ -1649,6 +1663,7 @@ impl Worker {
         st.underruns = underruns;
         st.volume = self.gain();
         st.awaiting_play = self.awaiting_play;
+        st.slept = self.slept;
         st.remote_refused = self.remote_refused;
         st.refusals = self.refusals;
         st.opening = self.opening.is_some() || self.switching.is_some();

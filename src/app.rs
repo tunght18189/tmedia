@@ -246,8 +246,8 @@ pub struct TMediaApp {
     devices_ready: bool,
     dialog: Option<Picker>,
     export: Option<Export>,
-    /// Các lần quét đang chạy; gửi player theo đúng thứ tự.
-    scans: VecDeque<(Dest, Scan)>,
+    /// Các lần quét đang chạy, kèm [`Player::sleeps`] lúc bắt đầu; gửi player theo đúng thứ tự.
+    scans: VecDeque<(Dest, Scan, u64)>,
     /// Báo nhẹ, hiện tới lần mở bài kế tiếp.
     notice: Option<String>,
     was_device_lost: bool,
@@ -435,6 +435,7 @@ impl TMediaApp {
 
     /// Ghi nốt cài đặt, playlist và phiên, rồi nhường quyền ghi cho cửa sổ mở sau.
     fn close(&mut self) {
+        // Đang chờ callback thì chỉ chờ player, có giới hạn; player đóng sau.
         self.power = None;
         // Bảng của Windows gắn với cửa sổ sắp bị huỷ.
         self.smtc = None;
@@ -546,7 +547,7 @@ impl TMediaApp {
             self.drop_player_scans();
         }
         match Scan::spawn(inputs, origin) {
-            Ok(s) => self.scans.push_back((dest, s)),
+            Ok(s) => self.scans.push_back((dest, s, self.player.sleeps())),
             Err(e) => self.notice = Some(format!("Không quét được: {e}")),
         }
     }
@@ -554,14 +555,14 @@ impl TMediaApp {
     /// Bỏ các lần quét dành cho danh sách đang phát, vì người dùng vừa chọn danh sách khác. Bài
     /// đang thêm vào playlist thì vẫn phải tới nơi.
     fn drop_player_scans(&mut self) {
-        self.scans.retain(|(dest, _)| dest.is_playlist());
+        self.scans.retain(|(dest, ..)| dest.is_playlist());
     }
 
     /// Người dùng bấm "Huỷ quét": bỏ hết, và nói rõ playlist nào chưa nhận được bài.
     fn cancel_scans(&mut self) {
         let mut names: Vec<String> = Vec::new();
         let mut parts = Vec::new();
-        for (dest, _) in self.scans.drain(..) {
+        for (dest, ..) in self.scans.drain(..) {
             if dest == Dest::NewPlaylist && parts.is_empty() {
                 parts.push("file M3U chưa được nhập thành playlist".to_string());
             }
@@ -587,16 +588,17 @@ impl TMediaApp {
 
     /// Lần quét kế tiếp đã xong. Playlist và danh sách đang phát mỗi bên giữ thứ tự riêng, không
     /// chờ nhau; playlist cũng không phải chờ danh sách thiết bị.
-    fn next_found(&mut self) -> Option<(Dest, Found)> {
+    fn next_found(&mut self) -> Option<(Dest, Found, u64)> {
         for playlist in [true, false] {
             if !playlist && !self.devices_ready {
                 continue;
             }
             let mut scans = self.scans.iter();
-            if let Some(i) = scans.position(|(d, _)| d.is_playlist() == playlist)
+            if let Some(i) = scans.position(|(d, ..)| d.is_playlist() == playlist)
                 && let Some(found) = self.scans[i].1.poll()
             {
-                return self.scans.remove(i).map(|(dest, _)| (dest, found));
+                let scan = self.scans.remove(i);
+                return scan.map(|(dest, _, sleeps)| (dest, found, sleeps));
             }
         }
         None
@@ -604,7 +606,7 @@ impl TMediaApp {
 
     /// Dùng các lần quét đã xong, theo thứ tự người dùng yêu cầu.
     fn poll_scans(&mut self) {
-        while let Some((dest, mut found)) = self.next_found() {
+        while let Some((dest, mut found, sleeps)) = self.next_found() {
             if dest.is_playlist() && !found.lists.is_empty() {
                 self.import(found);
                 continue;
@@ -616,7 +618,8 @@ impl TMediaApp {
             if paths.is_empty() {
                 continue;
             }
-            let autoplay = self.autoplay();
+            // Máy đã ngủ trong lúc quét thì thôi tự phát.
+            let autoplay = self.autoplay() && sleeps == self.player.sleeps();
             if dest == Dest::NewPlaylist {
                 self.notice = Some(NO_PLAYLIST_SHOWN.to_string());
                 continue;
@@ -977,7 +980,7 @@ impl TMediaApp {
     /// Còn file vừa thả vào playlist chưa quét xong.
     fn is_adding(&self) -> bool {
         let mut scans = self.scans.iter();
-        scans.any(|(dest, _)| dest.is_playlist())
+        scans.any(|(dest, ..)| dest.is_playlist())
     }
 
     /// Mọi thay đổi của playlist đã nằm trên đĩa, và không đang xuất dở.
@@ -1211,7 +1214,7 @@ impl TMediaApp {
             selected_id: self.settings.output_device_id.as_deref(),
             profile: self.profile(),
             scanning: (!self.scans.is_empty())
-                .then(|| self.scans.iter().map(|(_, s)| s.count()).sum()),
+                .then(|| self.scans.iter().map(|(_, s, _)| s.count()).sum()),
             notice: self.notice.as_deref(),
             not_saving: self.not_saving.as_deref().or(save_error.as_deref()),
             dialog_open: self.dop_test.is_some()
@@ -2176,6 +2179,28 @@ mod tests {
         app.ui.playlists.selected = None;
         app.drop_on_playlist(desk.music(&["c.flac"]));
         assert!(app.notice.is_some() && !app.is_adding());
+        exit(app);
+    }
+
+    /// Mở file rồi máy ngủ ngay khi còn đang quét: quét xong thì nạp bài mà không tự phát.
+    #[test]
+    fn a_scan_that_spans_a_sleep_does_not_start_playing() {
+        let desk = Desk::new();
+        desk.stall.store(true, Ordering::SeqCst);
+        let mut app = launch_ready(&desk);
+        for (slept, state) in [(true, PlayState::Stopped), (false, PlayState::Playing)] {
+            let files = desk.music(&["y.flac"]);
+            app.scan(files, Dest::Replace { start: None }, Origin::Drop);
+            if slept {
+                app.player.sleep_bell().sleeping();
+            }
+            run_until(&mut app, |s| !s.queue.items.is_empty() && s.opening);
+            while !app.scans.is_empty() {
+                run_until(&mut app, |_| true);
+            }
+            run_until(&mut app, |s| s.opening && s.state == state);
+        }
+        desk.stall.store(false, Ordering::SeqCst);
         exit(app);
     }
 
