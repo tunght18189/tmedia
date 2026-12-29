@@ -242,8 +242,8 @@ pub(super) struct Worker {
     awaiting_play: bool,
     /// App chưa cho lệnh Phát từ ngoài: chưa biết thiết bị, thiết bị đã lưu chưa cắm, đang thử DoP.
     remote_held: bool,
-    /// Thiết bị đã mất và từ đó chưa ai cho phát trong app: cắm lại thì âm lượng của DAC có thể đã
-    /// khác. Chỉ chặn lệnh Phát từ ngoài.
+    /// Thiết bị đã mất, hoặc máy đã ngủ, và từ đó chưa ai cho phát trong app: âm lượng của DAC có
+    /// thể đã khác. Chỉ chặn lệnh Phát từ ngoài.
     lost: bool,
     remote_refused: bool,
     refusals: u64,
@@ -482,6 +482,7 @@ impl Worker {
             }
             Command::Remote(cmd) => self.remote(cmd),
             Command::HoldRemote(on) => self.remote_held = on,
+            Command::DistrustRemote => self.lost = true,
             Command::Shutdown => {}
         }
     }

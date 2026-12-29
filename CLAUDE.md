@@ -16,6 +16,7 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - `src/library/`: quét file/thư mục ở luồng nền, thư viện SQLite, đọc thẻ, ảnh bìa. `src/ui/`: giao diện egui, không chứa logic âm thanh, chỉ trả `UiAction`
 - `src/playlist/`: playlist, hoàn tác, lưu mỗi playlist một file, kiểm tra bài mất, đọc và xuất M3U; không mở file nhạc
 - `src/smtc.rs`: phím media và bảng điều khiển nhạc của Windows, luồng riêng, không mở file nhạc
+- `src/power.rs`: tín hiệu máy ngủ/thức, chỉ báo player chặn lệnh Phát từ ngoài
 - `src/app.rs`, `src/session.rs` (nhớ phiên), `src/store.rs` (ghi file dữ liệu, khoá cửa sổ), `src/paths.rs`, `src/crash.rs`, `src/settings.rs`; `examples/`: công cụ thử (nghe thử, sinh file thử)
 
 ## Lệnh
@@ -46,7 +47,7 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - DoP: thử 24 gói 3 byte, 24 trong 32, 32 bit. File luôn mở bản PCM trước; worker đổi sang nguồn DoP lúc mở output nếu `OutputConfig.dop_max` cho phép. Định dạng bị từ chối hoặc lỗi WASAPI khác thì phát PCM tại chỗ; bận/bị cấm/đã rút thì báo lỗi. `wire` luôn suy ra từ `StreamKind` của nguồn, không đặt riêng: từ DoP lọt vào đường PCM là tiếng ồn cực lớn.
 - Exclusive: thử 32 bit, 24 trong 32, 24 gói 3 byte, 16; chỉ `FormatRejected` (gồm E_INVALIDARG) mới sang Shared, bận/bị cấm/đã rút thì báo lỗi; bận thử lại 5 lần cách 100 ms; mono nhân đôi thành 2 kênh; "mặc định của Windows" luôn Shared. "bit-perfect" không tính các đoạn ramp 5 ms.
 - `push()` của worker kiểm tra loại nguồn khớp `wire` trước khi đẩy mẫu. Output đã chết thì không dùng lại mà tạm dừng như mất thiết bị.
-- Lệnh từ ngoài cửa sổ (phím media, SMTC) chỉ đi qua `Remote`. Lệnh Phát từ ngoài không bao giờ được gỡ `awaiting_play`; nó cũng bị từ chối sau khi mất thiết bị và khi `HoldRemote` bật, tới khi người dùng bấm Phát trong app.
+- Lệnh từ ngoài cửa sổ (phím media, SMTC) chỉ đi qua `Remote`. Lệnh Phát từ ngoài không bao giờ được gỡ `awaiting_play`; nó cũng bị từ chối sau khi mất thiết bị, sau khi máy ngủ/thức và khi `HoldRemote` bật, tới khi người dùng bấm Phát trong app.
 - Nhấp đúp/Enter/mở/thêm chỉ tự phát khi `TMediaApp::autoplay()` cho phép (thiết bị đã lưu đang cắm, không ở hộp "Thử DoP").
 
 ## Quy ước và cạm bẫy

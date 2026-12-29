@@ -25,6 +25,7 @@ use crate::playlist::check::Probe;
 use crate::playlist::export::{self, SaveError};
 use crate::playlist::m3u::{self, M3u, is_m3u};
 use crate::playlist::model::{PlaylistCmd, PlaylistId, Song};
+use crate::power::PowerWatch;
 use crate::session;
 use crate::settings::{DeviceProfile, LibraryFolder, Settings};
 use crate::smtc::{Links, Smtc};
@@ -280,6 +281,7 @@ pub struct TMediaApp {
     /// Có ứng dụng khác đang chiếm toàn màn hình không.
     fullscreen: fn() -> bool,
     smtc: Option<Smtc>,
+    power: Option<PowerWatch>,
 }
 
 impl TMediaApp {
@@ -358,6 +360,7 @@ impl TMediaApp {
             refused_at: None,
             fullscreen: fullscreen_app,
             smtc: None,
+            power: None,
         };
         if !files.is_empty() {
             // Kể cả khi đang trộn bài: người dùng vừa chỉ đích danh file này.
@@ -432,6 +435,7 @@ impl TMediaApp {
 
     /// Ghi nốt cài đặt, playlist và phiên, rồi nhường quyền ghi cho cửa sổ mở sau.
     fn close(&mut self) {
+        self.power = None;
         // Bảng của Windows gắn với cửa sổ sắp bị huỷ.
         self.smtc = None;
         self.save_settings();
@@ -1440,6 +1444,7 @@ pub fn run(startup: Startup) -> anyhow::Result<()> {
         Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
             let mut app = TMediaApp::new(startup, Backends::real());
+            app.power = PowerWatch::start(app.player.sleep_bell());
             if let Some(window) = main_window(cc) {
                 app.start_smtc(window, cc.egui_ctx.clone());
             }

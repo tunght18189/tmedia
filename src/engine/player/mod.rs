@@ -154,6 +154,9 @@ pub enum Command {
     /// Lệnh Phát từ ngoài có đang bị chặn không. Bật từ lúc tạo player: app chỉ tắt khi đã biết
     /// thiết bị. Lệnh Phát trong app không bị ảnh hưởng.
     HoldRemote(bool),
+    /// Máy sắp ngủ hoặc vừa thức, xem [`SleepBell`]: từ chối lệnh Phát từ ngoài như sau khi mất
+    /// thiết bị. Không đổi trạng thái phát, output hay âm lượng.
+    DistrustRemote,
     Shutdown,
 }
 
@@ -182,6 +185,21 @@ pub struct Remote(mpsc::Sender<Command>);
 impl Remote {
     pub fn send(&self, cmd: RemoteCmd) {
         let _ = self.0.send(Command::Remote(cmd));
+    }
+}
+
+/// Tay cầm cho tín hiệu ngủ/thức của Windows: chỉ gửi được [`Command::DistrustRemote`].
+pub struct SleepBell(mpsc::Sender<Command>);
+
+impl SleepBell {
+    #[cfg(all(test, windows))]
+    pub(crate) fn new(tx: mpsc::Sender<Command>) -> Self {
+        Self(tx)
+    }
+
+    /// Không chờ. Player đã đóng thì thôi.
+    pub fn ring(&self) {
+        let _ = self.0.send(Command::DistrustRemote);
     }
 }
 
@@ -350,6 +368,10 @@ impl Player {
 
     pub fn remote(&self) -> Remote {
         Remote(self.tx.clone())
+    }
+
+    pub fn sleep_bell(&self) -> SleepBell {
+        SleepBell(self.tx.clone())
     }
 
     pub fn status(&self) -> PlayerStatus {

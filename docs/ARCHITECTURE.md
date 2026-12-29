@@ -19,6 +19,7 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5, giai
 - `src/app.rs` (vòng đời cửa sổ), `src/session.rs` (lưu và đọc phiên), `src/store.rs` (ghi file nguyên vẹn, khoá cửa sổ), `src/paths.rs` (portable/APPDATA/TEMP), `src/crash.rs`, `src/settings.rs`
 
 - `src/smtc.rs`: bảng điều khiển nhạc của Windows và phím media; xem mục Điều khiển từ ngoài. Test của các lệnh từ ngoài ở `src/engine/player/remote_tests.rs`
+- `src/power.rs`: tín hiệu máy sắp ngủ và vừa thức; xem mục Điều khiển từ ngoài
 
 ## Hàng đợi
 - Hàng đợi: bài cùng `FormatKey` (tần số, số kênh, tốc độ DSD nếu muốn DoP) giữ nguyên output, chỉ flush; output đã chết thì không dùng lại mà tạm dừng như mất thiết bị. `push()` kiểm tra loại nguồn khớp `wire` trước khi đẩy. File lỗi: mỗi vòng lặp thử một file, theo hướng đang đi, tối đa một vòng hàng đợi. Xoá bài đang phát thì phát nốt; Kế/Trước giữ trạng thái; kéo thả là thêm vào cuối. Nhấp đúp/Enter/mở/thêm chỉ tự phát khi `TMediaApp::autoplay()` cho phép (thiết bị đã lưu đang cắm, không ở hộp "Thử DoP").
@@ -32,13 +33,14 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5, giai
 ## Điều khiển từ ngoài (phím media, SMTC)
 - Mọi thứ ngoài cửa sổ app chỉ cầm `Remote`, chỉ gửi được `RemoteCmd`: không mở file, không đổi âm lượng hay thiết bị. Chốt chặn nằm trong `Worker::remote`, không ở phía gửi, nên không có khe hở giữa lúc kiểm tra và lúc phát.
 - `RemoteCmd::Play` bị từ chối khi `awaiting_play`, khi `remote_held`, hoặc khi `lost`. Bị từ chối thì không gỡ cờ nào, chỉ tăng `PlayerStatus::refusals` và bật `remote_refused` (giao diện hiện lời nhắc). Các lệnh khác giữ trạng thái nên không làm ra tiếng khi đang im.
-- `lost`: bật khi thiết bị bị ngắt, luồng output chết, hoặc mở mà không thấy thiết bị. Tắt khi người dùng bấm Phát trong app hoặc mở/chọn bài trong app mà được tự phát. Không ảnh hưởng nút Phát trong app.
+- `lost`: bật khi thiết bị bị ngắt, luồng output chết, hoặc mở mà không thấy thiết bị; và khi máy ngủ/thức. Tắt khi người dùng bấm Phát trong app hoặc mở/chọn bài trong app mà được tự phát. Không ảnh hưởng nút Phát trong app.
 - `remote_held`: bật từ lúc tạo player. App tắt (`sync_remote`) khi đã có danh sách thiết bị VÀ `autoplay()` cho phép, tức là cùng điều kiện với phím Space.
 - `Seek` mang `ItemId` của bài mà bảng đang hiện; player đã sang bài khác thì bỏ.
 - Luồng `tmedia-smtc` chép `PlayerStatus` mỗi 250 ms, `Mirror` (thuần) chỉ gửi những gì đổi; vị trí báo mỗi 5 giây và khi tua. Bìa đọc từ `covers/`, đưa cho Windows bản sao trong bộ nhớ. Thấy `refusals` tăng thì gọi `request_repaint`, để `logic()` chạy cả khi thu nhỏ.
 - `show_refusal` (trong `logic()`): hiện cửa sổ; đang có ứng dụng toàn màn hình thì chỉ nhấp nháy thanh tác vụ. Các lần từ chối cách nhau dưới 5 giây tính là một lần.
 - `TMediaApp::close` gỡ SMTC trước khi cửa sổ bị huỷ, chờ tối đa 1 giây.
-- Giới hạn: máy ngủ rồi thức mà Windows không ngắt thiết bị, hoặc lúc ngủ app đang dừng (không giữ thiết bị), thì không có gì báo là đã mất thiết bị, nên phím Phát vẫn có tác dụng.
+- Ngủ/thức: `src/power.rs` nghe `PowerRegisterSuspendResumeNotification`, gửi `Command::DistrustRemote` khi máy sắp ngủ VÀ khi thức. Lệnh này chỉ bật `lost`, kể cả khi đang dừng hay Windows không ngắt thiết bị. Gửi từ lúc sắp ngủ nên nó nằm trước mọi phím bấm sau khi thức. Callback chạy ở luồng của Windows: chỉ gửi rồi trả về. Dữ liệu của callback cố ý không giải phóng, vì Microsoft không nói hàm huỷ đăng ký có chờ callback đang chạy dở hay không.
+- Giới hạn: `lost` chỉ chặn lệnh Phát từ ngoài, không dừng nhạc. Lúc ngủ đang phát mà Windows không ngắt thiết bị thì khi thức nhạc tự phát tiếp, cả Shared, Exclusive lẫn DoP (Exclusive: trừ khi driver ngừng gọi 1 giây liền thì tạm dừng kèm báo lỗi). Đăng ký với Windows không được thì chỉ còn chặn khi thiết bị thật sự bị ngắt.
 
 ## Lưu phiên và cài đặt
 - Hai file trong thư mục dữ liệu. `session.json`: danh sách, thứ tự trộn, lặp, danh sách trước, bài và chỗ đang nghe; 10.000 bài khoảng 0,9 MB (đường dẫn dài chừng 60 ký tự) nên chỉ ghi khi danh sách đổi. `session-pos.json`: chỉ bài và chỗ đang nghe, dưới 100 byte, ghi khi đang phát. Mỗi lần ghi `session.json` thì số `list` tăng; file vị trí mang số khác là của danh sách khác, bỏ qua. File vị trí còn sót lại mang số lớn hơn thì lần ghi đầu tiên là cả phiên với số mới, để các vị trí ghi sau đó không bị bỏ qua. Đo bản release với 10.000 bài và danh sách trước cũng 10.000 bài: đọc lúc mở app 15 đến 19 ms, ghi cả phiên khoảng 20 ms, ghi vị trí 4 ms.
@@ -168,7 +170,7 @@ Lát 1, phím media và SMTC (bảng điều khiển nhạc của Windows):
 - [x] **2.** Khi `awaiting_play` đang bật: lệnh Phát từ bên ngoài KHÔNG được phát. Hiện cửa sổ app với lời nhắc vặn nhỏ, chờ bấm Phát trong app. Giữ nguyên `gain()` và mọi quy tắc an toàn âm lượng. Có test.
 - [x] **3.** Lệnh từ SMTC đi qua hàng lệnh của player, không qua `ui()`. Không làm gì thêm ở luồng output.
 - [x] **4.** Ảnh bìa lấy từ `covers/` đã có, không mở file nhạc. SMTC không dùng được thì app vẫn chạy.
-- [x] **5.** Sau khi mất thiết bị (rút DAC, máy ngủ rồi thức), lệnh Phát từ ngoài cũng bị từ chối tới khi người dùng bấm Phát trong app. Phát trong app giữ như cũ. Có test.
+- [x] **5.** Sau khi mất thiết bị (rút DAC, máy ngủ rồi thức), lệnh Phát từ ngoài cũng bị từ chối tới khi người dùng bấm Phát trong app. Phát trong app giữ như cũ. Ngủ/thức được chặn cả khi Windows không ngắt thiết bị. Có test; chưa thử trên máy ngủ thật.
 - [x] **6.** Khi lệnh Phát bị từ chối mà đang có ứng dụng toàn màn hình (`SHQueryUserNotificationState`): không giành focus, chỉ nhấp nháy ở thanh tác vụ. Bấm phím nhiều lần liên tiếp cũng chỉ hiện cửa sổ một lần.
 - [x] **7.** `HoldRemote` mặc định bật từ lúc app khởi động, chỉ tắt khi đã có danh sách thiết bị.
 

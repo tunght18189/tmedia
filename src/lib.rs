@@ -6,6 +6,7 @@ pub mod engine;
 pub mod library;
 pub mod paths;
 pub mod playlist;
+pub mod power;
 pub mod session;
 pub mod settings;
 pub mod smtc;
