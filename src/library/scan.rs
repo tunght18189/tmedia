@@ -27,8 +27,10 @@ pub fn is_audio(path: &Path) -> bool {
 /// Danh sách đầu vào đến từ đâu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
-    /// Dòng lệnh: giữ thứ tự người dùng gõ, nhận mọi đuôi.
-    CommandLine,
+    /// Các bài đang có trong app (thư viện, playlist): giữ nguyên thứ tự, nhận mọi đuôi.
+    App,
+    /// Dòng lệnh, Explorer, tiến trình khác: giữ nguyên thứ tự, bỏ file không phải nhạc.
+    Outside,
     /// Hộp chọn file: sắp lại, nhận mọi đuôi (người dùng chỉ đích danh).
     Dialog,
     /// Thả từ Explorer: sắp lại, bỏ file không phải nhạc (bìa, .cue, .log đi kèm album).
@@ -69,7 +71,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-fn sort_paths(paths: &mut [PathBuf]) {
+pub fn sort_paths(paths: &mut [PathBuf]) {
     paths.sort_by_cached_key(|p| NaturalKey(p.to_string_lossy().into_owned()));
 }
 
@@ -115,7 +117,7 @@ impl Found {
 }
 
 /// Đi hết `inputs`. File chỉ định đích danh được nhận kể cả khi không tồn tại (player sẽ báo
-/// lỗi), và với mọi đuôi trừ khi được thả vào. `None` nếu bị huỷ.
+/// lỗi), và với mọi đuôi trừ khi tới từ ngoài app. `None` nếu bị huỷ.
 fn collect(
     mut inputs: Vec<PathBuf>,
     origin: Origin,
@@ -123,9 +125,10 @@ fn collect(
     count: &AtomicUsize,
 ) -> Option<Found> {
     // Explorer trả các mục đã chọn theo thứ tự khó đoán.
-    if origin != Origin::CommandLine {
+    if matches!(origin, Origin::Dialog | Origin::Drop) {
         sort_paths(&mut inputs);
     }
+    let only_music = matches!(origin, Origin::Drop | Origin::Outside);
     let mut found = Found::default();
     let mut lists = Vec::new();
     let mut with_music = false;
@@ -135,9 +138,9 @@ fn collect(
             lists.push(input);
             continue;
         }
-        with_music |= is_dir || origin != Origin::Drop || is_audio(&input);
+        with_music |= is_dir || !only_music || is_audio(&input);
         if !is_dir {
-            if origin == Origin::Drop && !is_audio(&input) {
+            if only_music && !is_audio(&input) {
                 found.not_audio += 1;
                 continue;
             }
@@ -242,7 +245,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn run(inputs: Vec<PathBuf>) -> Found {
-        run_from(inputs, Origin::CommandLine)
+        run_from(inputs, Origin::App)
     }
     fn run_from(inputs: Vec<PathBuf>, origin: Origin) -> Found {
         collect(
@@ -306,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn only_dropped_files_are_filtered_by_extension() {
+    fn files_from_outside_are_filtered_by_extension() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let d = tmp.path();
         let song = touch(d, "a.DSF");
@@ -316,11 +319,13 @@ mod tests {
         let mut inputs = vec![song.clone(), d.join("cd")];
         inputs.extend(extra.clone());
 
-        let found = run_from(inputs.clone(), Origin::Drop);
-        assert_eq!(found.files, [song.clone(), inner]);
-        // File lạ nằm trong thư mục là chuyện bình thường, không tính.
-        assert_eq!(found.not_audio, 3);
-        for origin in [Origin::Dialog, Origin::CommandLine] {
+        for origin in [Origin::Drop, Origin::Outside] {
+            let found = run_from(inputs.clone(), origin);
+            assert_eq!(found.files, [song.clone(), inner.clone()]);
+            // File lạ nằm trong thư mục là chuyện bình thường, không tính.
+            assert_eq!(found.not_audio, 3);
+        }
+        for origin in [Origin::Dialog, Origin::App] {
             let found = run_from(inputs.clone(), origin);
             assert!(extra.iter().all(|x| found.files.contains(x)), "{origin:?}");
             assert_eq!(found.not_audio, 0);

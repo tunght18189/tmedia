@@ -3,6 +3,7 @@
 pub mod app;
 pub mod crash;
 pub mod engine;
+pub mod instance;
 pub mod library;
 pub mod paths;
 pub mod playlist;

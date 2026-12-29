@@ -51,6 +51,11 @@ impl AppPaths {
         }
     }
 
+    /// Bản do bộ cài đặt vào máy, không phải bản portable hay file exe chạy lẻ.
+    pub fn is_installed(&self) -> bool {
+        !self.portable && self.exe_dir.join("unins000.exe").is_file()
+    }
+
     /// Cửa sổ nào khoá được file này thì được ghi cài đặt và phiên.
     pub fn lock_file(&self) -> PathBuf {
         self.data_dir.join("tmedia.lock")
