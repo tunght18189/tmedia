@@ -522,3 +522,48 @@ mod real {
         assert_eq!(first.inbox.collect(Instant::now() + LONGEST), []);
     }
 }
+
+/// Đuôi đăng ký "Open with" trong bộ cài, cả phần dọn khi cài lại, phải khớp những gì app mở được.
+#[test]
+fn installer_lists_the_same_types() {
+    use crate::library::scan::AUDIO_EXTS;
+    use crate::playlist::m3u;
+    let iss = include_str!("../../installer/TMedia.iss");
+    let mut want: Vec<(String, &str)> = Vec::new();
+    want.extend(AUDIO_EXTS.iter().map(|e| (e.to_string(), "TMedia.Audio")));
+    want.extend(m3u::EXTS.iter().map(|e| (e.to_string(), "TMedia.Playlist")));
+    want.sort();
+
+    let between = |line: &str, a: &str, b: &str| {
+        let rest = line.split_once(a)?.1;
+        Some(rest.split_once(b)?.0.to_string())
+    };
+    let collect = |ext: [&str; 2], id: [&str; 2]| {
+        let lines = iss.lines().filter_map(|l| {
+            let ext = between(l, ext[0], ext[1])?;
+            Some((ext, between(l, id[0], id[1]).expect("có ProgID")))
+        });
+        let mut found: Vec<_> = lines.collect();
+        found.sort();
+        found
+    };
+    let want: Vec<_> = want.into_iter().map(|(e, p)| (e, p.to_string())).collect();
+    let written = collect(
+        [r#"Subkey: "Software\Classes\."#, r"\OpenWithProgids"],
+        ["ValueName: \"", "\""],
+    );
+    assert_eq!(written, want);
+    assert_eq!(collect(["  RemoveType('", "'"], ["', '", "'"]), want);
+
+    // Mọi dòng registry chỉ cho người dùng hiện tại, theo ô chọn, và không ở bản portable.
+    let registry = iss.split_once("[Registry]").expect("có").1;
+    let registry = registry.split_once("[Run]").expect("có").0;
+    for line in registry.lines().filter(|l| l.starts_with("Root:")) {
+        assert!(line.starts_with("Root: HKCU;"), "{line}");
+        assert!(
+            line.ends_with("Tasks: openwith; Check: not IsPortable"),
+            "{line}"
+        );
+    }
+    assert!(!iss.contains("HKLM") && !iss.contains("UserChoice"));
+}

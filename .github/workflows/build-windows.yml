@@ -74,6 +74,10 @@ jobs:
           }
           Get-ChildItem dist | Format-Table Name, Length
 
+      - name: Check installer (cài, cài lại, gỡ)
+        shell: pwsh
+        run: ./.github/check-installer.ps1 -Setup dist/TMedia-Setup.exe
+
       - uses: actions/upload-artifact@v7
         with:
           name: TMedia-windows
