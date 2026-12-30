@@ -39,6 +39,9 @@ TMedia đang chạy thì file mở ngay trong cửa sổ đó. Bản portable kh
 **Phím media.** Phím Phát, Dừng, Kế, Trước trên bàn phím và bảng điều khiển nhạc của Windows dùng được cả khi
 TMedia thu nhỏ. Sau khi đổi đầu ra, bật DoP, rút thiết bị hoặc máy ngủ, bạn phải bấm **Phát** trong TMedia trước.
 
+**Mini player.** Bấm **Mini player** ở góc trên phải để thu TMedia thành cửa sổ nhỏ luôn nằm trên các cửa sổ khác,
+có đủ nút, thanh thời gian, âm lượng và mọi lời nhắc. Bấm **Mở lớn** để quay lại. TMedia nhớ chỗ bạn đặt nó.
+
 **Mở lại app.** TMedia hiện lại danh sách, bài và vị trí của lần trước nhưng không tự phát: bấm **Phát** để nghe
 tiếp.
 

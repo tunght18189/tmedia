@@ -20,6 +20,7 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5, giai
 
 - `src/smtc.rs`: bảng điều khiển nhạc của Windows và phím media; xem mục Điều khiển từ ngoài. Test của các lệnh từ ngoài ở `src/engine/player/remote_tests.rs`, của ngủ/thức ở `sleep_tests.rs`
 - `src/power.rs`: tín hiệu máy sắp ngủ và vừa thức; xem mục Điều khiển từ ngoài
+- `src/shape.rs`: đổi cửa sổ giữa cỡ lớn và mini player, chỗ đặt mini trên các màn hình; `src/ui/mini.rs`: nội dung mini. Xem mục Mini player
 - `src/instance/`: một cửa sổ và nhận file từ ngoài: `mod.rs` (`enter`, `Inbox`, gom file), `packet.rs` (dạng dữ liệu, thuần), `pipe.rs` (named pipe, vé). Xem mục Một cửa sổ. Test phía player ở `src/engine/player/outside_tests.rs`
 - `installer/TMedia.iss`: bộ cài. `.github/check-installer.ps1`: cài, cài lại, gỡ thật trên máy ảo CI rồi so registry
 
@@ -58,6 +59,15 @@ Chi tiết cách làm của các phần đã xong (giai đoạn 0 đến 5, giai
 - Đưa cửa sổ lên: tiến trình gửi gọi `AllowSetForegroundWindow`, app gọi `SetForegroundWindow` ở luồng phụ; không dùng `ViewportCommand::Focus` vì winit giả lập phím Alt.
 - Bản cài đặt AppUserModelID "TMedia" cho tiến trình và lối tắt (`AppPaths::is_installed`), để bảng nhạc của Windows hiện tên TMedia thay vì "TMedia.exe". Icon đã ghim từ bản cũ có thể phải ghim lại. Bản portable không đặt.
 - Giới hạn: Explorer ẩn mục mở khi chọn quá khoảng 100 file; mở một file chậm thêm 0,4 giây; v0.2.0 đang chạy không có pipe nên bản mới thành cửa sổ thứ hai; nhận file lúc khởi động mà sau đó không tạo được cửa sổ thì file đó mất.
+
+## Mini player
+- Cùng một cửa sổ đổi cỡ, không phải cửa sổ thứ hai: SMTC gắn với HWND này, và eframe không gọi `ui()` của cửa sổ bị ẩn. `Shape` không biết gì về player; đổi qua lại không gửi lệnh nào cho player.
+- Winit làm các lệnh cửa sổ sau khung hình nên mỗi lần đổi mất vài khung. `Shape::normal_size` chỉ trả kích thước khi đang ở cửa sổ lớn, đã đổi xong, không phóng to và không thu nhỏ; đó là chỗ duy nhất ghi `window_width/height`. Cài đặt được lưu ngay trước khi vào mini, để tắt ngang vẫn đúng cỡ.
+- Về cửa sổ lớn: nhớ `WINDOWPLACEMENT` và chữ nhật thật lúc vào mini, đặt lại và kiểm tra tới khi đúng 3 khung liền (tối đa 30 lần), vì sang màn hình khác tỉ lệ thì winit tự đổi cỡ thêm một lần. Màn hình cũ đã rút thì về màn hình chính.
+- Chiều cao mini luôn bằng nội dung (trần và sàn bằng nhau), nên chỉ lưu vị trí (pixel thật) và bề rộng (điểm) ở `Settings.mini`. Cao thêm vì lời nhắc mà tràn khỏi màn hình thì đẩy lên, hết lời nhắc thì về chỗ người dùng đã đặt. Mỗi 2 giây xem lại còn thấy được không; đang kéo thì không giật cửa sổ.
+- `ui::notices` là danh sách lời báo duy nhất, cả hai chế độ cùng vẽ. Nút, thanh tua, âm lượng cũng là hàm chung (`transport`, `seek_bar`, `volume_bar`).
+- `TMediaApp::is_asking`: có hộp hỏi thì về cửa sổ lớn trước, và không cho vào mini. Đang chọn file hay đang xuất cũng không vào được.
+- Đang phát ở mini thì vẽ mỗi 250 ms (cửa sổ lớn 100 ms).
 
 ## Lưu phiên và cài đặt
 - Hai file trong thư mục dữ liệu. `session.json`: danh sách, thứ tự trộn, lặp, danh sách trước, bài và chỗ đang nghe; 10.000 bài khoảng 0,9 MB (đường dẫn dài chừng 60 ký tự) nên chỉ ghi khi danh sách đổi. `session-pos.json`: chỉ bài và chỗ đang nghe, dưới 100 byte, ghi khi đang phát. Mỗi lần ghi `session.json` thì số `list` tăng; file vị trí mang số khác là của danh sách khác, bỏ qua. File vị trí còn sót lại mang số lớn hơn thì lần ghi đầu tiên là cả phiên với số mới, để các vị trí ghi sau đó không bị bỏ qua. Đo bản release với 10.000 bài và danh sách trước cũng 10.000 bài: đọc lúc mở app 15 đến 19 ms, ghi cả phiên khoảng 20 ms, ghi vị trí 4 ms.
@@ -201,8 +211,8 @@ Lát 2, một cửa sổ và mở file từ Explorer:
 - [x] **14.** Bộ cài: phần "Open with" là một ô chọn, bật sẵn, bỏ chọn được. Cài lại mà bỏ chọn thì xoá phần đăng ký cũ. Báo cho Windows biết liên kết file đã đổi.
 
 Lát 3, mini player:
-- [ ] **15.** Cửa sổ nhỏ, luôn nằm trên, có bìa, tên bài, nút điều khiển, thanh thời gian, âm lượng; nhớ vị trí. Màn hình đã rút thì hiện lại ở chỗ nhìn thấy được. Mọi cảnh báo âm lượng và lỗi thiết bị vẫn phải hiện ở đây.
-- [ ] **16.** Đóng app khi đang ở mini player rồi mở lại: cửa sổ lớn đúng kích thước cũ, kể cả khi app bị tắt ngang.
+- [x] **15.** Cửa sổ nhỏ, luôn nằm trên, có bìa, tên bài, nút điều khiển, thanh thời gian, âm lượng; nhớ vị trí. Màn hình đã rút thì hiện lại ở chỗ nhìn thấy được. Mọi cảnh báo âm lượng và lỗi thiết bị vẫn phải hiện ở đây.
+- [x] **16.** Đóng app khi đang ở mini player rồi mở lại: cửa sổ lớn đúng kích thước cũ, kể cả khi app bị tắt ngang.
 
 ## Tình trạng thử
 - Đã nghe thử đạt trên HiBy FC4: PCM 44,1/48/96 kHz; DSF DSD128 thật, cả sang PCM lẫn DoP (352800 Hz, 24 bit 3 byte, đèn DAC báo DSD, underrun 0, trễ 0); nối bài PCM, DoP và DSD sang PCM. Bộ cài v0.1.0 đã cài và gỡ thử.
@@ -211,7 +221,8 @@ Lát 3, mini player:
 - Playlist: đã chạy bản release với dữ liệu riêng: tạo, nhân bản rồi đóng ngay, mở lại, hai cửa sổ, đóng khi đang thu nhỏ mà ghi lỗi. Đo với 10.000 bài (chưa tính GPU): đọc 24 ms ở luồng nền, file 768 KB; đổi chỗ một bài 2 ms ở luồng giao diện, ghi xong sau 18 ms; khung dài nhất khi kéo 7 ms, khi cuộn 2 ms, khung đầu tiên 10 ms; kiểm tra 10.000 file 0,3 giây ở luồng nền. Người dùng đã thử tay đạt. CHƯA thử: NAS thật.
 - M3U: đã chạy bản release với hộp thoại thật của Windows: nhập, xuất, gõ trúng tên file nhạc rồi đồng ý ghi đè (file nhạc còn nguyên), ghi đè file có sẵn. Người dùng đã thử tay đạt (file của phần mềm khác, .m3u cũ tên tiếng Việt, thả từ Explorer, dòng lệnh, xuất tương đối rồi chép sang ổ khác, xuất từ cửa sổ thứ hai). CHƯA thử: bài trên NAS.
 - Phím media và SMTC: đã chạy bản release (Shared, file im lặng, âm lượng 0) và lái qua API phiên nhạc của Windows: phát, tạm dừng, dừng, kế, trước, tua khi đang thu nhỏ; tên, album, bìa đúng; lệnh Phát bị từ chối thì cửa sổ hiện lên, bấm liên tiếp chỉ hiện một lần; đóng app thì biến khỏi bảng. Người dùng đã thử tay đạt cả lát 1, gồm ngủ/thức trên máy thật.
-- Một cửa sổ: đã chạy bản release (Shared, file im lặng, âm lượng 0): 15 tiến trình cùng lúc khi app tắt, khi đang chạy và thu nhỏ đều ra một danh sách đúng thứ tự; một file khi thu nhỏ thì cửa sổ lên trước, bên gửi thoát sau 0,5 giây; mở chính `TMedia.exe` không đổi danh sách; cửa sổ chính bị đóng băng thì hai file ra đúng một cửa sổ dự phòng, và cửa sổ chính tỉnh lại không phát thêm. Cài, cài lại bỏ chọn, gỡ, portable: chạy trên CI. CHƯA thử: menu "Open with" thật và chọn nhiều file thật trong Explorer, tên "TMedia" trong bảng nhạc của bản cài, có tiếng thật, bản cài và portable cùng lúc.
+- Một cửa sổ: đã chạy bản release (Shared, file im lặng, âm lượng 0): 15 tiến trình cùng lúc khi app tắt, khi đang chạy và thu nhỏ đều ra một danh sách đúng thứ tự; một file khi thu nhỏ thì cửa sổ lên trước, bên gửi thoát sau 0,5 giây; mở chính `TMedia.exe` không đổi danh sách; cửa sổ chính bị đóng băng thì hai file ra đúng một cửa sổ dự phòng, và cửa sổ chính tỉnh lại không phát thêm. Cài, cài lại bỏ chọn, gỡ, portable: chạy trên CI. Người dùng đã thử tay đạt lát 2 trên bản cài, gồm tên "TMedia" trong bảng nhạc của Windows.
+- Mini player: đã chạy bản release (Shared, file im lặng, âm lượng 0, hai màn hình cùng tỉ lệ 125%): vào rồi ra trả đúng từng pixel, cả khi phóng to và sau 8 lần đổi liền; nhạc không ngắt, underrun 0; nhớ chỗ, cả ở màn hình thứ hai; chỗ cũ nằm ngoài mọi màn hình thì về màn hình chính; tắt ngang khi ở mini rồi mở lại vẫn đúng cỡ lớn; mở file từ tiến trình khác thì giữ mini và đưa lên trước. CPU khi phát, đo 3 lần mỗi lần 20 giây, tính theo một nhân: cửa sổ lớn 3,0 đến 4,8%, mini 0,9 đến 1,6%. CHƯA thử: hai màn hình khác tỉ lệ, rút màn hình thật, kéo thả thật vào mini, có tiếng thật trên DAC.
 - DSD64, kể cả qua DoP: mới thử bằng file sin tự tạo (`examples/gapless_gen.rs`), CHƯA thử bằng nhạc thật.
 - .dff: CHƯA thử bằng file thật, kể cả thẻ và ảnh nhúng; test chỉ dùng file tự tạo.
 - Thư viện, CHƯA thử: thư mục trên NAS (nhận loại ổ, tốc độ quét, NAS treo, underrun khi vừa quét vừa phát từ NAS); rút ổ khi đang quét (test chỉ giả lập gốc biến mất và lỗi đọc).

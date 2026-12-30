@@ -17,6 +17,7 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - `src/playlist/`: playlist, hoàn tác, lưu mỗi playlist một file, kiểm tra bài mất, đọc và xuất M3U; không mở file nhạc
 - `src/smtc.rs`: phím media và bảng điều khiển nhạc của Windows, luồng riêng, không mở file nhạc
 - `src/power.rs`: tín hiệu máy ngủ/thức của Windows, chỉ báo cho player
+- `src/shape.rs`: đổi giữa cửa sổ lớn và mini player (`src/ui/mini.rs`), không đụng player
 - `src/instance/`: một cửa sổ, nhận file từ tiến trình khác, gom nhiều file; không mở file nhạc
 - `src/app.rs`, `src/session.rs` (nhớ phiên), `src/store.rs` (ghi file dữ liệu, khoá cửa sổ), `src/paths.rs`, `src/crash.rs`, `src/settings.rs`; `examples/`: công cụ thử (nghe thử, sinh file thử)
 
@@ -60,6 +61,7 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - `clipboard_shortcuts: false` làm mất Ctrl+C/X/V trong mọi ô nhập.
 - `settings.json` dùng `#[serde(default)]`. SQLite có số phiên bản schema và migration.
 - File JSON của app (cài đặt, phiên) chỉ ghi qua `store::write_atomic`, và chỉ ở cửa sổ giữ `Claim`: cửa sổ thứ hai không ghi. Có file mà không đọc được thì không ghi đè.
+- Lời báo mới cho người dùng thì thêm vào `ui::notices`, để cửa sổ lớn và mini player cùng hiện. Hộp hỏi mới thì thêm vào `TMediaApp::is_asking`. `window_width/height` chỉ ghi qua `Shape::normal_size`.
 - eframe không gọi `ui()` khi cửa sổ thu nhỏ, chỉ gọi `logic()` và `on_exit()`: việc phải chạy đều thì đặt ở luồng riêng hoặc `logic()`.
 - Quét thư viện không được làm tải file đám mây: file chưa tải về và thư mục "Không đọc thẻ" thì không mở file nào, kể cả ảnh bìa. Không xoá gì ngoài `covers/`; riêng playlist chỉ được chuyển file của nó vào `playlists/backup/` và dọn file do TMedia đặt tên nằm ngay trong đó. Ghi ra ngoài thư mục dữ liệu chỉ có `playlist/export.rs`: chỉ file `.m3u8`, đúng chỗ người dùng chọn.
 - Dữ liệu: `TMedia-data` cạnh exe (portable) hoặc `%APPDATA%\TMedia` (bản cài). Thử tay không đụng dữ liệu thật: đặt biến `APPDATA` sang thư mục khác rồi chạy exe.
@@ -74,7 +76,7 @@ Bản đồ từng file và lý do thiết kế: [docs/ARCHITECTURE.md](docs/ARC
 - Merge và push main là hai lệnh riêng. Chỉ push sau khi merge thành công và đã xem `git log origin/main..main` đúng những commit dự định.
 
 ## Tiến độ
-- Xong giai đoạn 0 đến 6, người dùng đã thử tay đạt (âm thanh trên HiBy FC4). Đang làm giai đoạn 8 trên nhánh `feat/windows` (làm trước giai đoạn 7): lát 1 (phím media, SMTC, ngủ/thức) người dùng đã thử tay đạt; lát 2 (một cửa sổ, "Open with") đã làm, chờ thử tay; lát 3 (mini player) chưa làm.
+- Xong giai đoạn 0 đến 6, người dùng đã thử tay đạt (âm thanh trên HiBy FC4). Đang làm giai đoạn 8 trên nhánh `feat/windows` (làm trước giai đoạn 7): lát 1 (phím media, SMTC, ngủ/thức) và lát 2 (một cửa sổ, "Open with", trên bản cài) người dùng đã thử tay đạt; lát 3 (mini player) đã làm, chờ thử tay.
 - Đã phát hành v0.1.0 ngày 2026-12-24 (tag `v0.1.0`, giấy phép MIT) và v0.2.0 ngày 2026-12-28 (tag `v0.2.0`, giai đoạn 4 đến 6).
 - CHƯA thử: DSD64 bằng nhạc thật (mới có file sin tự tạo), .dff thật, DSD256 trở lên, file nhiều kênh, DAC thứ hai, thư viện trên NAS, rút ổ khi đang quét. Chi tiết: `docs/ARCHITECTURE.md`, mục "Tình trạng thử".
 - Hở khi nối bài theo thiết kế: hai bài khác định dạng; sửa danh sách làm đổi bài kế đã nạp (khoảng 0,1 s).
