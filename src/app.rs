@@ -29,6 +29,7 @@ use crate::playlist::model::{PlaylistCmd, PlaylistId, Song};
 use crate::power::PowerWatch;
 use crate::session;
 use crate::settings::{DeviceProfile, LibraryFolder, Settings};
+use crate::shape::{MIN_SIZE, Shape};
 use crate::smtc::{Links, Smtc};
 use crate::store::Claim;
 use crate::ui::about::{self, About};
@@ -40,17 +41,14 @@ use crate::ui::{Tab, UiAction, UiState, UiView, slider_to_gain};
 /// Icon cửa sổ và thanh tác vụ (icon của file exe do `build.rs` nhúng).
 const WINDOW_ICON: &[u8] = include_bytes!("../assets/tmedia-256.png");
 
-/// Cửa sổ nhỏ nhất vẫn còn chỗ cho vài dòng của danh sách.
-const MIN_SIZE: [f32; 2] = [560.0, 520.0];
-
 /// Độ dài sin của hộp "Thử DoP".
 const TONE_SECS: f64 = 4.0;
 
 /// Chờ chừng này sau khung hình đầu tiên rồi mới tự quét thư viện.
 const STARTUP_SCAN_DELAY: Duration = Duration::from_secs(2);
 
-/// Thanh âm lượng đứng yên chừng này thì lưu.
-const VOLUME_DELAY: Duration = Duration::from_secs(2);
+/// Thanh âm lượng hoặc mini player đứng yên chừng này thì lưu.
+const SAVE_DELAY: Duration = Duration::from_secs(2);
 
 const SECOND_WINDOW: &str = "TMedia đang mở ở cửa sổ khác nhưng cửa sổ đó không phản hồi: \
      cửa sổ này không lưu cài đặt và danh sách phát.";
@@ -230,8 +228,8 @@ pub struct TMediaApp {
     /// `None`: không được ghi cài đặt.
     settings_path: Option<PathBuf>,
     not_saving: Option<String>,
-    /// Lần chỉnh âm lượng gần nhất, nếu chưa lưu.
-    volume_moved: Option<Instant>,
+    /// Lần chỉnh âm lượng hoặc kéo mini player gần nhất, nếu chưa lưu.
+    to_save: Option<Instant>,
     /// Phiên trước, chờ gửi player khi đã có danh sách thiết bị.
     session: Option<Session>,
     saver: Option<session::Saver>,
@@ -287,6 +285,8 @@ pub struct TMediaApp {
     opened_group: Option<u64>,
     /// HWND của cửa sổ này.
     window: Option<isize>,
+    /// Cửa sổ lớn hay mini player.
+    shape: Shape,
 }
 
 impl TMediaApp {
@@ -328,7 +328,7 @@ impl TMediaApp {
         let mut app = Self {
             claim,
             not_saving,
-            volume_moved: None,
+            to_save: None,
             session: Some(session.session),
             saver,
             library,
@@ -369,6 +369,7 @@ impl TMediaApp {
             inbox,
             opened_group: None,
             window: None,
+            shape: Shape::default(),
         };
         app.notice = app.notice.or(session.notice);
         app
@@ -427,10 +428,10 @@ impl TMediaApp {
 
     /// Lưu âm lượng khi thanh trượt đã đứng yên, để app bị tắt ngang thì lần sau không quay về
     /// mức to hơn. Trả thời gian còn phải chờ.
-    fn save_volume(&mut self, now: Instant) -> Option<Duration> {
-        let wait = VOLUME_DELAY.saturating_sub(now.duration_since(self.volume_moved?));
+    fn save_later(&mut self, now: Instant) -> Option<Duration> {
+        let wait = SAVE_DELAY.saturating_sub(now.duration_since(self.to_save?));
         if wait.is_zero() {
-            self.volume_moved = None;
+            self.to_save = None;
             self.save_settings();
         }
         (!wait.is_zero()).then_some(wait)
@@ -1094,9 +1095,38 @@ impl TMediaApp {
         }
     }
 
+    /// Có hộp hỏi đang chờ người dùng.
+    fn is_asking(&self) -> bool {
+        self.dop_test.is_some()
+            || self.about.is_some()
+            || self.closing
+            || self.asks_export()
+            || self.ui.queue.is_asking()
+            || self.ui.library.is_asking()
+            || self.ui.playlists.is_asking()
+    }
+
+    /// Đang chọn file hay đang xuất cũng không: việc đó có thể kết thúc bằng một hộp hỏi.
+    fn can_mini(&self) -> bool {
+        !self.is_asking() && self.dialog.is_none() && self.export.is_none()
+    }
+
+    /// Đổi giữa cửa sổ lớn và mini player. Không đụng tới player.
+    fn show_mini(&mut self, ctx: &egui::Context, on: bool) {
+        if !on {
+            self.shape.to_large(ctx);
+        } else if self.can_mini() {
+            // Lưu ngay: app bị tắt ngang khi đang ở mini thì lần sau cửa sổ lớn vẫn đúng cỡ.
+            self.save_settings();
+            let s = &self.settings;
+            let size = egui::vec2(s.window_width, s.window_height);
+            self.shape.to_mini(ctx, self.window, size);
+        }
+    }
+
     /// Việc phải chạy cả khi cửa sổ thu nhỏ.
     fn tick(&mut self, ctx: &egui::Context) {
-        if let Some(wait) = self.save_volume(Instant::now()) {
+        if let Some(wait) = self.save_later(Instant::now()) {
             ctx.request_repaint_after(wait);
         }
         self.show_refusal(ctx, Instant::now());
@@ -1118,6 +1148,8 @@ impl TMediaApp {
     fn handle(&mut self, action: UiAction) {
         match action {
             UiAction::About => self.about = Some(About::default()),
+            // Cần `Context`, nên `draw` đã xử lý.
+            UiAction::Mini(_) => {}
             UiAction::Player(cmd) => self.player.send(cmd),
             UiAction::Pick { folder, add } => {
                 self.pick(folder, if add { PickFor::Add } else { PickFor::Open });
@@ -1180,7 +1212,7 @@ impl TMediaApp {
             }
             UiAction::Volume(v) => {
                 self.settings.volume = v;
-                self.volume_moved = Some(Instant::now());
+                self.to_save = Some(Instant::now());
                 self.player.send(Command::SetVolume(slider_to_gain(v)));
             }
         }
@@ -1189,22 +1221,22 @@ impl TMediaApp {
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // Lưu lúc đóng app, mà lúc đó có thể đang thu nhỏ nên không còn hỏi được nữa.
-        if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
-            self.settings.window_width = r.width();
-            self.settings.window_height = r.height();
+        if let Some(size) = self.shape.normal_size(&ctx) {
+            self.settings.window_width = size.x;
+            self.settings.window_height = size.y;
         }
+        // Hộp hỏi không vừa mini player.
+        if self.is_asking() {
+            self.shape.to_large(&ctx);
+        }
+        let mini = self.shape.is_mini();
 
         // Space: phát/tạm dừng, trừ khi đang gõ trong ô nhập chữ; bỏ qua lặp khi giữ phím.
         // Lấy phím trước để nút đang focus không nhận thêm lần nữa.
         if !ctx.text_edit_focused()
             && ctx.input_mut(|i| crate::ui::take_space_press(&mut i.events))
             && self.autoplay()
-            && self.about.is_none()
-            && !self.ui.queue.is_asking()
-            && !self.ui.library.is_asking()
-            && !self.ui.playlists.is_asking()
-            && !self.closing
-            && !self.asks_export()
+            && !self.is_asking()
         {
             self.player.send(Command::TogglePause);
         }
@@ -1216,7 +1248,7 @@ impl TMediaApp {
         });
         // Đang thử DoP thì thiết bị phải để trống cho sin.
         if !dropped.is_empty() && self.dop_test.is_none() {
-            if self.ui.tab == Tab::Playlists {
+            if self.ui.tab == Tab::Playlists && !mini {
                 self.drop_on_playlist(dropped);
             } else {
                 self.scan(dropped, Dest::Append, Origin::Drop);
@@ -1290,15 +1322,31 @@ impl TMediaApp {
             library: &library,
             shelf: self.shelf.view(),
             library_can_play: self.library_can_play(),
+            can_mini: self.can_mini(),
         };
-        let actions = crate::ui::draw_main(ui, &mut self.ui, &view);
+        let (actions, height) = if mini {
+            let (actions, height) = crate::ui::mini::draw(ui, &mut self.ui, &view);
+            (actions, Some(height))
+        } else {
+            (crate::ui::draw_main(ui, &mut self.ui, &view), None)
+        };
+        let place = &mut self.settings.mini;
+        if self.shape.frame(&ctx, self.window, place, height) {
+            self.to_save = Some(Instant::now());
+        }
         for a in actions {
-            self.handle(a);
+            match a {
+                UiAction::Mini(on) => self.show_mini(&ctx, on),
+                a => self.handle(a),
+            }
         }
 
         self.sync_remote();
-        self.closing_dialog(&ctx);
-        self.export_dialog(&ctx);
+        // Đang ở mini thì chờ về cửa sổ lớn đã.
+        if self.shape.is_large() {
+            self.closing_dialog(&ctx);
+            self.export_dialog(&ctx);
+        }
         self.dop_dialog(&ctx, device_free(&status));
         if self.about.as_mut().is_some_and(|a| about::draw(&ctx, a)) {
             self.about = None;
@@ -1309,7 +1357,8 @@ impl TMediaApp {
             self.library.send(LibraryCmd::StartupScan);
         }
 
-        let busy = status.state == PlayState::Playing
+        // Mini chỉ có đồng hồ tính bằng giây: khi đang phát đều thì vẽ thưa hơn.
+        let busy = (status.state == PlayState::Playing && !mini)
             || self.loader.is_loading()
             || status.opening
             || self.dialog.is_some()
@@ -1529,8 +1578,8 @@ pub fn run(startup: Startup) -> anyhow::Result<()> {
         .with_title("TMedia")
         // Kích thước đã lưu có thể nhỏ hơn mức tối thiểu của bản này.
         .with_inner_size([
-            startup.settings.window_width.max(MIN_SIZE[0]),
-            startup.settings.window_height.max(MIN_SIZE[1]),
+            startup.settings.window_width.max(MIN_SIZE.x),
+            startup.settings.window_height.max(MIN_SIZE.y),
         ])
         .with_min_inner_size(MIN_SIZE)
         .with_drag_and_drop(true);
@@ -1866,7 +1915,7 @@ mod tests {
         assert_eq!(names(&s), [""; 0], "không lấy phiên của cửa sổ kia");
         // Mọi thứ thường làm app ghi cài đặt hoặc phiên.
         second.handle(UiAction::Volume(1.0));
-        assert_eq!(second.save_volume(Instant::now() + VOLUME_DELAY), None);
+        assert_eq!(second.save_later(Instant::now() + SAVE_DELAY), None);
         second.handle(UiAction::SelectDevice(Some(dac())));
         second.handle(UiAction::Exclusive(true));
         second.handle(UiAction::LibraryAsList(true));
@@ -1934,20 +1983,20 @@ mod tests {
     fn volume_is_saved_once_the_slider_rests() {
         let desk = Desk::new();
         let mut app = desk.launch(&[]);
-        assert_eq!(app.save_volume(Instant::now()), None);
+        assert_eq!(app.save_later(Instant::now()), None);
         app.handle(UiAction::Volume(0.9));
         app.handle(UiAction::Volume(0.1));
-        let moved = app.volume_moved.expect("chưa lưu");
-        let wait = app.save_volume(moved + VOLUME_DELAY / 4);
-        assert_eq!(wait, Some(VOLUME_DELAY / 4 * 3));
+        let moved = app.to_save.expect("chưa lưu");
+        let wait = app.save_later(moved + SAVE_DELAY / 4);
+        assert_eq!(wait, Some(SAVE_DELAY / 4 * 3));
         assert_eq!(
             desk.settings(),
             Settings::default(),
             "đang kéo thì chưa ghi"
         );
-        assert_eq!(app.save_volume(moved + VOLUME_DELAY), None);
+        assert_eq!(app.save_later(moved + SAVE_DELAY), None);
         assert_eq!(desk.settings().volume, 0.1);
-        assert_eq!(app.volume_moved, None, "chỉ một lần");
+        assert_eq!(app.to_save, None, "chỉ một lần");
         // Đóng app ngay sau khi kéo cũng không mất.
         app.handle(UiAction::Volume(0.3));
         exit(app);
@@ -2292,6 +2341,257 @@ mod tests {
         app.ui.playlists.selected = None;
         app.drop_on_playlist(desk.music(&["c.flac"]));
         assert!(app.notice.is_some() && !app.is_adding());
+        exit(app);
+    }
+
+    /// Một khung hình trong cửa sổ cỡ `size`; trả các lệnh gửi cho cửa sổ.
+    fn frame(
+        app: &mut TMediaApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        maximized: bool,
+        edit: impl FnOnce(&mut egui::RawInput),
+    ) -> Vec<V> {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut input = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        window.inner_rect = Some(rect);
+        window.maximized = Some(maximized);
+        edit(&mut input);
+        let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let root = out.viewport_output.remove(&egui::ViewportId::ROOT);
+        root.map(|v| v.commands).unwrap_or_default()
+    }
+
+    const BIG: egui::Vec2 = egui::vec2(1000.0, 700.0);
+    const SMALL: egui::Vec2 = egui::vec2(400.0, 160.0);
+
+    fn size_of_large(s: &Settings) -> egui::Vec2 {
+        egui::vec2(s.window_width, s.window_height)
+    }
+
+    /// Sang mini rồi vẽ vài khung hình ở cỡ nhỏ.
+    fn go_mini(app: &mut TMediaApp, ctx: &egui::Context) {
+        app.show_mini(ctx, true);
+        assert!(app.shape.is_mini());
+        for _ in 0..10 {
+            frame(app, ctx, SMALL, false, |_| {});
+        }
+    }
+
+    #[test]
+    fn the_large_size_survives_the_mini_player() {
+        let desk = Desk::new();
+        let mut app = launch_ready(&desk);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, BIG, false, |_| {});
+        go_mini(&mut app, &ctx);
+        // Như khi app bị tắt ngang lúc này: đĩa đã có đúng cỡ lớn.
+        assert_eq!(size_of_large(&desk.settings()), BIG);
+        assert_eq!(size_of_large(&app.settings), BIG);
+
+        // Về cửa sổ lớn: các khung hình đầu cửa sổ vẫn còn nhỏ.
+        app.show_mini(&ctx, false);
+        let back = frame(&mut app, &ctx, SMALL, false, |_| {});
+        assert!(!app.shape.is_large());
+        assert!(back.contains(&V::InnerSize(BIG)), "{back:?}");
+        let level = egui::WindowLevel::Normal;
+        assert!(back.contains(&V::WindowLevel(level)), "{back:?}");
+        assert_eq!(size_of_large(&app.settings), BIG);
+        while !app.shape.is_large() {
+            frame(&mut app, &ctx, SMALL, false, |_| {});
+            assert_eq!(size_of_large(&app.settings), BIG);
+        }
+        let now = egui::vec2(1200.0, 800.0);
+        frame(&mut app, &ctx, now, false, |_| {});
+        assert_eq!(size_of_large(&app.settings), now);
+        go_mini(&mut app, &ctx);
+        exit(app);
+        assert_eq!(size_of_large(&desk.settings()), now, "đóng khi đang ở mini");
+        let app = desk.launch(&[]);
+        assert!(app.shape.is_large(), "mở lại luôn ở cửa sổ lớn");
+        exit(app);
+    }
+
+    #[test]
+    fn a_maximized_window_comes_back_maximized_and_keeps_its_normal_size() {
+        let desk = Desk::new();
+        let mut app = launch_ready(&desk);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, BIG, false, |_| {});
+        let full = egui::vec2(1920.0, 1000.0);
+        frame(&mut app, &ctx, full, true, |_| {});
+        assert_eq!(size_of_large(&app.settings), BIG);
+        // Bấm nút trong khung hình phóng to thì lệnh đi cùng khung hình đó.
+        let mini = frame(&mut app, &ctx, full, true, |_| {});
+        assert_eq!(mini, []);
+        app.show_mini(&ctx, true);
+        let sent = frame(&mut app, &ctx, SMALL, false, |_| {});
+        let top = V::WindowLevel(egui::WindowLevel::AlwaysOnTop);
+        assert!(sent.contains(&V::Maximized(false)) && sent.contains(&top));
+        app.show_mini(&ctx, false);
+        let sent = frame(&mut app, &ctx, SMALL, false, |_| {});
+        assert!(sent.contains(&V::Maximized(true)), "{sent:?}");
+        for _ in 0..10 {
+            frame(&mut app, &ctx, full, true, |_| {});
+        }
+        assert!(app.shape.is_large());
+        assert_eq!(size_of_large(&app.settings), BIG);
+        exit(app);
+    }
+
+    #[test]
+    fn questions_are_only_asked_in_the_large_window() {
+        let desk = Desk::new();
+        let mut app = launch_ready(&desk);
+        let ctx = egui::Context::default();
+        type Ask = fn(&mut TMediaApp, bool);
+        let asks: [(Ask, &str); 3] = [
+            (|a, on| a.closing = on, "đóng app"),
+            (
+                |a, on| a.dop_test = on.then(|| DopTest::new(dac(), 64)),
+                "thử DoP",
+            ),
+            (
+                |a, on| {
+                    a.export = on.then(|| Export {
+                        name: "x".into(),
+                        songs: Vec::new(),
+                        absolute: false,
+                        step: ExportStep::Asking("x.m3u8".into()),
+                    });
+                },
+                "ghi đè",
+            ),
+        ];
+        for (ask, what) in asks {
+            ask(&mut app, true);
+            app.show_mini(&ctx, true);
+            assert!(app.shape.is_large(), "{what}: không cho vào mini");
+            ask(&mut app, false);
+            go_mini(&mut app, &ctx);
+            ask(&mut app, true);
+            frame(&mut app, &ctx, SMALL, false, |_| {});
+            assert!(!app.shape.is_mini(), "{what}: phải về cửa sổ lớn");
+            ask(&mut app, false);
+            while !app.shape.is_large() {
+                frame(&mut app, &ctx, BIG, false, |_| {});
+            }
+        }
+        // Hộp chọn file của Windows đang mở thì cũng chờ.
+        let (_tx, rx) = mpsc::channel();
+        app.dialog = Some(Picker {
+            target: PickFor::Open,
+            rx,
+        });
+        app.show_mini(&ctx, true);
+        assert!(app.shape.is_large());
+        exit(app);
+    }
+
+    /// Mini đứng yên thì không đòi vẽ liên tục, dù vẫn mở suốt buổi nghe.
+    #[test]
+    fn the_mini_player_rests_between_frames() {
+        let desk = Desk::new();
+        let mut app = launch_ready(&desk);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ctx = egui::Context::default();
+        go_mini(&mut app, &ctx);
+        loop {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.draw(ui));
+            out.textures_delta.clear();
+            let wait = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            if wait >= Duration::from_millis(200) {
+                break;
+            }
+            // Thư viện còn đang mở.
+            assert!(Instant::now() < deadline, "{wait:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+        exit(app);
+    }
+
+    /// Đóng app ở mini khi playlist chưa ghi được: hộp hỏi chỉ hiện khi đã về cửa sổ lớn, và đóng
+    /// luôn được khi ghi xong.
+    #[test]
+    fn closing_from_the_mini_player_still_works() {
+        let desk = Desk::new();
+        let mut app = launch_ready(&desk);
+        let ctx = egui::Context::default();
+        go_mini(&mut app, &ctx);
+        assert_eq!(ask_to_close(&mut app), [], "không có gì phải hỏi");
+        app.closing = true;
+        let mut sent = Vec::new();
+        for _ in 0..20 {
+            sent.extend(frame(&mut app, &ctx, BIG, false, |_| {}));
+        }
+        assert!(sent.contains(&V::Close), "{sent:?}");
+        exit(app);
+    }
+
+    /// Nút, Space, thả file và phím media bị từ chối đều dùng được ở mini, và đổi qua lại không
+    /// đụng tới player.
+    #[test]
+    fn the_mini_player_works_like_the_playing_tab() {
+        let desk = Desk::new();
+        desk.save_session();
+        desk.stall.store(true, Ordering::SeqCst);
+        let mut app = launch_ready(&desk);
+        app.fullscreen = || false;
+        run_until(&mut app, |s| s.restored);
+        app.ui.tab = Tab::Playlists;
+        let ctx = egui::Context::default();
+        app.settings.output_device_id = Some("dac".into());
+        app.edit_profile(|p| p.set_exclusive(true));
+        run_until(&mut app, |s| s.awaiting_play);
+        go_mini(&mut app, &ctx);
+
+        refuse(&mut app);
+        let up = refusal_tick(&mut app, true, Instant::now());
+        assert_eq!(up, [V::Minimized(false), V::Focus]);
+        send(&mut app, desk.music(&["y.flac"]));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while names(&app.player.status()) != ["y.flac"] {
+            frame(&mut app, &ctx, SMALL, false, |_| {});
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.shape.is_mini(), "giữ mini");
+        let s = app.player.status();
+        assert!(s.awaiting_play && s.state != PlayState::Playing);
+
+        for _ in 0..3 {
+            app.show_mini(&ctx, false);
+            while !app.shape.is_large() {
+                frame(&mut app, &ctx, BIG, false, |_| {});
+            }
+            go_mini(&mut app, &ctx);
+        }
+        let after = app.player.status();
+        assert_eq!((after.state, after.awaiting_play), (s.state, true));
+        assert_eq!((after.volume, after.underruns), (s.volume, s.underruns));
+        assert_eq!(names(&after), ["y.flac"]);
+        assert!(app.shape.is_mini());
+
+        // Space là bấm Phát trong app.
+        let space = |pressed| egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, &ctx, SMALL, false, |i| {
+            i.events = vec![space(true)]
+        });
+        while app.player.status().awaiting_play {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
         exit(app);
     }
 

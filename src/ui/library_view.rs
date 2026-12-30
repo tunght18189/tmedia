@@ -279,6 +279,20 @@ impl LibraryView {
         self.folders_open || self.confirm.is_some() || self.merging
     }
 
+    /// Một ảnh trong `covers/` cho mini player, dùng chung chỗ giữ ảnh với lưới bìa. Gọi thay cho
+    /// [`Self::draw`], không phải thêm vào.
+    pub fn cover(
+        &mut self,
+        ctx: &egui::Context,
+        version: u64,
+        name: &str,
+    ) -> Option<egui::TextureHandle> {
+        self.covers.begin(ctx, version);
+        let texture = self.covers.get(name).cloned();
+        self.covers.end(ctx);
+        texture
+    }
+
     /// `can_play`: đã có danh sách thiết bị và không đang thử DoP.
     pub fn draw(
         &mut self,

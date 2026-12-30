@@ -18,6 +18,7 @@ pub mod devices;
 pub mod dop_dialog;
 pub mod library_view;
 mod list;
+pub mod mini;
 pub mod playlist_view;
 pub mod queue_view;
 
@@ -33,6 +34,8 @@ const KEY_HINT: &str =
 
 const PLAYLIST_KEYS: &str = "Space: phát/tạm dừng · Enter: phát từ bài đang chọn · \
      Delete: xoá khỏi playlist · Kéo: đổi thứ tự";
+
+const TO_MINI: &str = "Mini player";
 
 const OPENING: &str = "Đang mở…";
 const RESTORE: &str = "Khôi phục danh sách trước";
@@ -98,6 +101,8 @@ pub enum UiAction {
     TestDop,
     /// Mở hộp "Giới thiệu".
     About,
+    /// Sang mini player (true) hoặc về cửa sổ lớn.
+    Mini(bool),
     /// Vị trí thanh âm lượng mới (0..=1, chưa qua đường cong).
     Volume(f32),
 }
@@ -337,6 +342,8 @@ pub struct UiView<'a> {
     pub shelf: ShelfView<'a>,
     /// Phát được từ thư viện: đã có danh sách thiết bị và không đang thử DoP.
     pub library_can_play: bool,
+    /// Sang mini player được: không có hộp hỏi hay hộp chọn file nào đang mở.
+    pub can_mini: bool,
 }
 
 /// Màn hình chính.
@@ -370,6 +377,15 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
             ui.selectable_value(&mut state.tab, Tab::Playing, "Đang phát");
             ui.selectable_value(&mut state.tab, Tab::Playlists, "Playlist");
             ui.selectable_value(&mut state.tab, Tab::Library, "Thư viện");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mini = ui
+                    .add_enabled(view.can_mini, egui::Button::new(TO_MINI))
+                    .on_hover_text("Cửa sổ nhỏ, luôn nằm trên các cửa sổ khác")
+                    .on_disabled_hover_text("Đóng hộp đang mở trước");
+                if mini.clicked() {
+                    actions.push(UiAction::Mini(true));
+                }
+            });
         });
         ui.separator();
         ui.heading(
@@ -391,66 +407,13 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         }
         ui.add_space(6.0);
 
-        // Thông báo.
-        let warn = WARN;
-        if let Some(name) = view.device_missing {
-            ui.colored_label(
-                warn,
-                format!("Thiết bị \"{name}\" chưa kết nối. Cắm lại rồi bấm Làm mới, hoặc chọn thiết bị khác."),
-            );
-        }
-        if let Some(e) = view.device_list_error {
-            ui.colored_label(warn, format!("Không liệt kê được thiết bị: {e}"));
-        }
-        if let Some(e) = &s.error {
-            ui.colored_label(warn, e.to_string());
-        }
-        if let Some(n) = &s.notice {
-            ui.colored_label(warn, n);
-        }
-        // Chưa lưu được playlist thì báo ở mọi thẻ.
-        let unsaved = view.shelf.error.as_deref();
-        for n in [view.notice, view.not_saving, unsaved]
-            .into_iter()
-            .flatten()
-        {
-            ui.colored_label(warn, n);
-        }
-        let notice = hold_notice(s)
-            .or(open_held_notice(s))
-            .or(slept_notice(s))
-            .or(refused_notice(s));
-        if let Some(t) = notice {
-            ui.colored_label(warn, t);
+        for n in notices(view) {
+            ui.colored_label(WARN, n);
         }
         ui.add_space(6.0);
 
-        // Nút điều khiển.
-        // Đang mở thì vẫn dừng hay đổi bài được; bài của phiên trước thì chưa mở file.
-        let has_track = s.info.is_some() || s.opening || s.resume.is_some();
-        let has_items = !s.queue.items.is_empty();
-        let can_play = (has_track || has_items) && view.device_missing.is_none();
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(has_track, egui::Button::new("Trước")).clicked() {
-                actions.push(UiAction::Player(Command::Previous));
-            }
-            let label = if s.state == PlayState::Playing {
-                "Tạm dừng"
-            } else {
-                "Phát"
-            };
-            if ui.add_enabled(can_play, egui::Button::new(label)).clicked() {
-                actions.push(UiAction::Player(Command::TogglePause));
-            }
-            if ui
-                .add_enabled(has_track && s.state != PlayState::Stopped, egui::Button::new("Dừng"))
-                .clicked()
-            {
-                actions.push(UiAction::Player(Command::Stop));
-            }
-            if ui.add_enabled(has_items, egui::Button::new("Kế")).clicked() {
-                actions.push(UiAction::Player(Command::Next));
-            }
+            transport(ui, view, &mut actions);
             ui.separator();
             if ui.selectable_label(s.queue.shuffle, "Trộn bài").clicked() {
                 actions.push(UiAction::Player(Command::SetShuffle(!s.queue.shuffle)));
@@ -472,53 +435,8 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
         });
         ui.add_space(6.0);
 
-        // Thanh seek.
-        let spot = s.spot().unwrap_or(Spot::START);
-        let dur = spot.total_secs().unwrap_or(0.0);
-        let now = Instant::now();
-        let mut v = state.seek.shown(fraction_of(spot.frame, spot.total), now);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = (ui.available_width() - 130.0).max(100.0);
-            let resp = ui.add_enabled(
-                has_track && dur > 0.0,
-                egui::Slider::new(&mut v, 0.0..=1.0).show_value(false),
-            );
-            if resp.dragged() {
-                state.seek.dragging(v);
-            }
-            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                let target = state.seek.release(v, now);
-                actions.push(UiAction::Player(Command::Seek(target * dur)));
-            }
-            let shown_secs = if state.seek.is_dragging() {
-                v * dur
-            } else {
-                spot.secs()
-            };
-            ui.label(format!("{} / {}", format_time(shown_secs), format_time(dur)));
-        });
-
-        // Âm lượng.
-        ui.horizontal(|ui| {
-            ui.label("Âm lượng");
-            ui.spacing_mut().slider_width = 200.0;
-            // DoP bật: khoá ở mức tối đa cho mọi bài, không đụng tới giá trị đã lưu.
-            let locked = s.config.locks_gain();
-            let mut vol = if locked { 1.0 } else { state.volume };
-            let resp = ui.add_enabled(
-                !locked,
-                egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false),
-            );
-            if locked {
-                ui.label("Chỉnh âm lượng trên DAC");
-                return;
-            }
-            ui.label(format!("{:.0}%", vol * 100.0));
-            if resp.changed() {
-                state.volume = vol;
-                actions.push(UiAction::Volume(vol));
-            }
-        });
+        seek_bar(ui, state, view, &mut actions);
+        volume_bar(ui, state, view, 200.0, &mut actions);
 
         match state.tab {
             Tab::Playing => {}
@@ -602,6 +520,123 @@ pub fn draw_main(ui: &mut egui::Ui, state: &mut UiState, view: &UiView) -> Vec<U
     });
     state.playlists.dialogs(ui.ctx(), &view.shelf, &mut actions);
     actions
+}
+
+/// Mọi điều phải báo cho người dùng, theo thứ tự hiện. Cửa sổ lớn và mini player cùng lấy ở đây để
+/// không chế độ nào sót một câu.
+fn notices(view: &UiView) -> Vec<String> {
+    let s = view.status;
+    let missing = view.device_missing.map(|name| {
+        format!(
+            "Thiết bị \"{name}\" chưa kết nối. Cắm lại rồi bấm Làm mới, hoặc chọn thiết bị khác."
+        )
+    });
+    let devices = view.device_list_error;
+    let volume = hold_notice(s)
+        .or(open_held_notice(s))
+        .or(slept_notice(s))
+        .or(refused_notice(s));
+    [
+        missing,
+        devices.map(|e| format!("Không liệt kê được thiết bị: {e}")),
+        s.error.as_ref().map(|e| e.to_string()),
+        s.notice.clone(),
+        view.notice.map(str::to_string),
+        view.not_saving.map(str::to_string),
+        view.shelf.error.as_deref().map(str::to_string),
+        volume.map(str::to_string),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Có bài để điều khiển. Đang mở thì vẫn dừng hay đổi bài được; bài của phiên trước thì chưa mở file.
+fn has_track(s: &PlayerStatus) -> bool {
+    s.info.is_some() || s.opening || s.resume.is_some()
+}
+
+/// Trước, Phát/Tạm dừng, Dừng, Kế.
+fn transport(ui: &mut egui::Ui, view: &UiView, actions: &mut Vec<UiAction>) {
+    let s = view.status;
+    let has_track = has_track(s);
+    let has_items = !s.queue.items.is_empty();
+    let can_play = (has_track || has_items) && view.device_missing.is_none();
+    let playing = s.state == PlayState::Playing;
+    let can_stop = has_track && s.state != PlayState::Stopped;
+    for (label, on, cmd) in [
+        ("Trước", has_track, Command::Previous),
+        (
+            if playing { "Tạm dừng" } else { "Phát" },
+            can_play,
+            Command::TogglePause,
+        ),
+        ("Dừng", can_stop, Command::Stop),
+        ("Kế", has_items, Command::Next),
+    ] {
+        if ui.add_enabled(on, egui::Button::new(label)).clicked() {
+            actions.push(UiAction::Player(cmd));
+        }
+    }
+}
+
+fn seek_bar(ui: &mut egui::Ui, state: &mut UiState, view: &UiView, actions: &mut Vec<UiAction>) {
+    let s = view.status;
+    let spot = s.spot().unwrap_or(Spot::START);
+    let dur = spot.total_secs().unwrap_or(0.0);
+    let now = Instant::now();
+    let mut v = state.seek.shown(fraction_of(spot.frame, spot.total), now);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() - 130.0).max(100.0);
+        let resp = ui.add_enabled(
+            has_track(s) && dur > 0.0,
+            egui::Slider::new(&mut v, 0.0..=1.0).show_value(false),
+        );
+        if resp.dragged() {
+            state.seek.dragging(v);
+        }
+        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+            let target = state.seek.release(v, now);
+            actions.push(UiAction::Player(Command::Seek(target * dur)));
+        }
+        let shown_secs = if state.seek.is_dragging() {
+            v * dur
+        } else {
+            spot.secs()
+        };
+        ui.label(format!(
+            "{} / {}",
+            format_time(shown_secs),
+            format_time(dur)
+        ));
+    });
+}
+
+fn volume_bar(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    view: &UiView,
+    width: f32,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.horizontal(|ui| {
+        ui.label("Âm lượng");
+        ui.spacing_mut().slider_width = width;
+        // DoP bật: khoá ở mức tối đa cho mọi bài, không đụng tới giá trị đã lưu.
+        let locked = view.status.config.locks_gain();
+        let mut vol = if locked { 1.0 } else { state.volume };
+        let slider = egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false);
+        let resp = ui.add_enabled(!locked, slider);
+        if locked {
+            ui.label("Chỉnh âm lượng trên DAC");
+            return;
+        }
+        ui.label(format!("{:.0}%", vol * 100.0));
+        if resp.changed() {
+            state.volume = vol;
+            actions.push(UiAction::Volume(vol));
+        }
+    });
 }
 
 /// Nhãn nút lặp, và chế độ kế tiếp khi bấm.
@@ -750,6 +785,7 @@ mod tests {
             library: &LIBRARY,
             shelf: shelf(),
             library_can_play: true,
+            can_mini: true,
             status,
             devices: &[],
             devices_loading: false,
@@ -924,6 +960,170 @@ mod tests {
             );
             assert_eq!(state.volume, 0.3, "khoá không đổi giá trị thanh trượt");
         }
+    }
+
+    /// Vẽ mini tới khi cửa sổ cao bằng nội dung, rồi trả lệnh, chữ và chiều cao.
+    fn draw_mini(
+        ctx: &egui::Context,
+        state: &mut UiState,
+        view: &UiView,
+        events: Vec<egui::Event>,
+    ) -> (Vec<UiAction>, Vec<(String, egui::Pos2)>, f32) {
+        let mut height = 150.0;
+        let mut last = Default::default();
+        for i in 0..4 {
+            let size = egui::vec2(crate::shape::MINI_WIDTH[0], height);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events: if i == 3 { events.clone() } else { Vec::new() },
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(input, |ui| {
+                // `run_ui` có thể vẽ lại khung hình khi cỡ chữ đổi.
+                (actions, height) = mini::draw(ui, state, view);
+            });
+            out.textures_delta.clear();
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape
+                    && i == 3
+                    && !t.galley.text().is_empty()
+                {
+                    let r = t.visual_bounding_rect();
+                    assert!(
+                        s.clip_rect.expand(1.0).contains_rect(r),
+                        "bị cắt: {:?}",
+                        t.galley.text()
+                    );
+                }
+            }
+            last = (actions, texts(&out), height);
+        }
+        last
+    }
+
+    /// Mọi lời báo của cửa sổ lớn đều có ở mini, đủ chữ, và mini cao thêm cho vừa.
+    #[test]
+    fn mini_shows_every_notice_in_full() {
+        let ctx = egui::Context::default();
+        let quiet = PlayerStatus::default();
+        let plain = draw_mini(&ctx, &mut UiState::new(0.3), &view_of(&quiet), vec![]).2;
+        let mut dop = DeviceProfile::default();
+        dop.confirm(64);
+        dop.set_dop(true);
+        let held = [
+            PlayerStatus {
+                awaiting_play: true,
+                config: dop.config(),
+                ..Default::default()
+            },
+            PlayerStatus {
+                awaiting_play: true,
+                ..Default::default()
+            },
+            PlayerStatus {
+                open_held: true,
+                ..Default::default()
+            },
+            PlayerStatus {
+                slept: true,
+                ..Default::default()
+            },
+            PlayerStatus {
+                remote_refused: true,
+                error: Some(crate::engine::player::PlayerError::DeviceLost),
+                notice: Some("Không mở được \"x.flac\": file hỏng".into()),
+                ..Default::default()
+            },
+        ];
+        for status in &held {
+            let view = UiView {
+                device_missing: Some("Loa phòng khách có tên rất dài"),
+                device_list_error: Some("lỗi liệt kê"),
+                notice: Some("Đã bỏ 2 file không phải nhạc"),
+                not_saving: Some("Không lưu được cài đặt: đĩa đầy"),
+                ..view_of(status)
+            };
+            let want = notices(&view);
+            assert!(want.len() >= 5, "{want:?}");
+            let mut state = UiState::new(0.3);
+            let (_, seen, height) = draw_mini(&ctx, &mut state, &view, vec![]);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                draw_main(ui, &mut state, &view);
+            });
+            out.textures_delta.clear();
+            let large = texts(&out);
+            for n in want {
+                assert!(seen.iter().any(|(t, _)| *t == n), "mini thiếu: {n}");
+                assert!(large.iter().any(|(t, _)| *t == n), "cửa sổ lớn thiếu: {n}");
+            }
+            assert!(height > plain + 50.0, "{height} so với {plain}");
+        }
+    }
+
+    #[test]
+    fn mini_buttons_send_the_same_actions() {
+        let ctx = egui::Context::default();
+        let status = PlayerStatus {
+            path: Some("D:/Nhạc/Diễm xưa.dsf".into()),
+            state: PlayState::Paused,
+            resume: Some(Spot {
+                frame: 83 * 88_200,
+                rate: 88_200,
+                total: Some(296 * 88_200),
+            }),
+            ..Default::default()
+        };
+        let mut state = UiState::new(0.3);
+        let view = view_of(&status);
+        let seen = draw_mini(&ctx, &mut state, &view, vec![]).1;
+        let find = |want: &str| seen.iter().find(|(t, _)| t == want).expect("có chữ").1;
+        find("Diễm xưa");
+        find("1:23 / 4:56");
+        find("30%");
+        let mut click = |view: &UiView, pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw_mini(&ctx, &mut state, view, vec![egui::Event::PointerMoved(pos)]);
+            draw_mini(&ctx, &mut state, view, vec![button(true)]);
+            draw_mini(&ctx, &mut state, view, vec![button(false)]).0
+        };
+        for (label, want) in [
+            ("Phát", UiAction::Player(Command::TogglePause)),
+            ("Trước", UiAction::Player(Command::Previous)),
+            ("Dừng", UiAction::Player(Command::Stop)),
+            ("Mở lớn", UiAction::Mini(false)),
+        ] {
+            assert_eq!(click(&view, find(label)), [want], "{label}");
+        }
+        // Thiết bị chưa cắm: không phát được, như cửa sổ lớn.
+        let missing = UiView {
+            device_missing: Some("DAC"),
+            ..view_of(&status)
+        };
+        assert_eq!(click(&missing, find("Phát")), []);
+    }
+
+    #[test]
+    fn mini_locks_the_volume_with_dop() {
+        let ctx = egui::Context::default();
+        let mut p = DeviceProfile::default();
+        p.confirm(64);
+        p.set_dop(true);
+        let status = PlayerStatus {
+            config: p.config(),
+            ..Default::default()
+        };
+        let mut state = UiState::new(0.3);
+        let (actions, seen, _) = draw_mini(&ctx, &mut state, &view_of(&status), vec![]);
+        assert_eq!(actions, []);
+        assert!(seen.iter().any(|(t, _)| t == "Chỉnh âm lượng trên DAC"));
+        assert!(!seen.iter().any(|(t, _)| t.ends_with('%')));
+        assert_eq!(state.volume, 0.3, "khoá không đổi giá trị thanh trượt");
     }
 
     /// Lời nhắc vặn nhỏ âm lượng phải thấy được ở mọi thẻ.

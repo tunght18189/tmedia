@@ -94,9 +94,29 @@ pub struct LibraryFolder {
     pub no_tags: bool,
 }
 
+/// Chỗ và bề rộng của mini player. Chiều cao luôn theo nội dung nên không lưu.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MiniPlace {
+    /// Góc trên trái, tính bằng pixel thật của Windows. `None`: chưa kéo đi đâu.
+    pub pos: Option<[i32; 2]>,
+    /// Tính bằng điểm, như kích thước cửa sổ lớn.
+    pub width: f32,
+}
+
+impl Default for MiniPlace {
+    fn default() -> Self {
+        Self {
+            pos: None,
+            width: 400.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Kích thước thường của cửa sổ lớn: không ghi khi phóng to hay đang ở mini player.
     pub window_width: f32,
     pub window_height: f32,
     /// Vị trí thanh âm lượng 0..=1 (chưa qua đường cong).
@@ -109,6 +129,7 @@ pub struct Settings {
     pub library_folders: Vec<LibraryFolder>,
     /// Xem album dạng danh sách chữ thay vì lưới bìa.
     pub library_as_list: bool,
+    pub mini: MiniPlace,
 }
 
 impl Default for Settings {
@@ -122,6 +143,7 @@ impl Default for Settings {
             device_profiles: Vec::new(),
             library_folders: Vec::new(),
             library_as_list: false,
+            mini: MiniPlace::default(),
         }
     }
 }
@@ -362,6 +384,24 @@ mod tests {
         assert!(p.is_dir());
     }
 
+    /// File có đúng các trường của v0.2.0: chưa có mini player.
+    #[test]
+    fn a_file_of_0_2_0_opens_with_a_default_mini_player() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("settings.json");
+        fs::write(&p, include_str!("fixtures/settings-v0.2.0.json")).expect("ghi");
+        let s = Settings::load(&p).expect("đọc");
+        assert_eq!((s.window_width, s.window_height), (1280.0, 720.5));
+        assert!(s.library_as_list && s.library_folders.len() == 1);
+        assert!(s.device_profiles[0].dop_allowed());
+        assert_eq!(s.mini, MiniPlace::default());
+        assert!(!with_suffix(&p, ".bak").exists());
+        // Thiếu một trường bên trong cũng đọc được.
+        fs::write(&p, r#"{ "mini": { "pos": [-5, 7] } }"#).expect("ghi");
+        let mini = Settings::load(&p).expect("đọc").mini;
+        assert_eq!((mini.pos, mini.width), (Some([-5, 7]), 400.0));
+    }
+
     #[test]
     fn save_then_load_round_trip() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -385,6 +425,10 @@ mod tests {
                 no_tags: true,
             }],
             library_as_list: true,
+            mini: MiniPlace {
+                pos: Some([-1500, 40]),
+                width: 420.5,
+            },
         };
         s.save(&p).expect("save");
         s.save(&p).expect("save đè file cũ");

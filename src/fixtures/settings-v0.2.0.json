@@ -1,0 +1,32 @@
+{
+  "window_width": 1280.0,
+  "window_height": 720.5,
+  "volume": 0.35,
+  "output_device_id": "{0.0.0.00000000}.{6f1c2a34-5b6d-4e7f-8a9b-0c1d2e3f4a5b}",
+  "output_device_name": "Loa (2- DAC thử)",
+  "device_profiles": [
+    {
+      "id": "{0.0.0.00000000}.{6f1c2a34-5b6d-4e7f-8a9b-0c1d2e3f4a5b}",
+      "name": "Loa (2- DAC thử)",
+      "exclusive": true,
+      "dop": true,
+      "dop_max": 128,
+      "dop_confirmed": 128
+    },
+    {
+      "id": "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}",
+      "name": "Speakers (Khác)",
+      "exclusive": true,
+      "dop": false,
+      "dop_max": 64,
+      "dop_confirmed": 0
+    }
+  ],
+  "library_folders": [
+    {
+      "path": "D:\\Nhạc",
+      "no_tags": true
+    }
+  ],
+  "library_as_list": true
+}
